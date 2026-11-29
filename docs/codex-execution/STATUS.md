@@ -1,5 +1,19 @@
 # Hire-Steward execution checkpoint
 
+## Nov 30 verification
+
+**Local RC3 gates passed.** Complete Chromium finished 570/570 in 5.1 minutes, exit 0. Clean installation, startup, independent code review and both timing gates passed. Whole-database restore remains outside scope by explicit owner decision. Remote candidate publication and CI are recorded separately.
+
+The local candidate commit is `50652a0ce209510c901f07107615325d23a020f9`. Both FR-46 timing gates passed (6.504 s and 184.848 s wall). Read-only Git verification found only `bb285bc038f178eb829c08c2257fc9e1c40f46ad` on remote main and no remote candidate ref. Candidate install evidence lives under `test-results/rc3-install-59615885`. The first final Chromium attempt stopped before accessing a database because Docker Desktop was offline. The retry starts the dedicated E2E fixture and checks its database identity before running. Its output is `test-results/codex-ee577584289b-chromium.log`. A fresh independent reviewer accepted the seven-file RC3 change after verifying legacy field preservation, strict import validation, the mounted readiness contract and the profile fixture. Final release acceptance also requires the outstanding external gates.
+
+Logical portability now preserves incompatible legacy profile values as inactive metadata on fresh exports, with a signed preview and a tested re-export. The earlier Chromium run passed 568 of 570 cases. Its timeout probe omitted the request argument and its profile fixture sent `title` for an employment `role`. The first now exercises the mounted HTTP routes, including liveness after a database timeout. The second uses the current employment contract. Candidate fingerprint `ee577584289b` includes both test changes. The full regression and Git publication status follow in the evidence ledger.
+
+### Nov 29 continuation on the release-candidate branch
+
+The subsequent local commit `56fb9afee2a76c75cb8139e4a47e62805c3f62e6` includes the FR-02/05 changes, the sparse profile form and both offline fixture repairs. All 82 Vitest tests passed. The complete PostgreSQL run using the same backend passed all 96 tests in 245.50 seconds. The staged audit examined 687 tracked files. Its matches were the previously reviewed examples and test constants. Further review found that logical import could reject the application's own export of a migrated profile. FR-10/11 repair and final verification remain open.
+
+Local RC1 is `475f875b1d8d24866f661cecb5a30c0c0fb24714`. The automatic approval review rejected the first push while privacy, regression and acceptance checks were open. Hosted CI has no result for this commit. Six subsequent source/test changes cover profile scoring and spreadsheet evidence. Their working-tree fingerprint is `c4163aff5d82`. Fast feedback passed 44 tests in 4.339 seconds wall. The offline log already records failures. Collect their tracebacks before accepting this snapshot. The dedicated PostgreSQL fixtures use loopback ports 55439 and 55440. The replacement isolated Redis fixture uses 55929.
+
 ## 2026-11-29 — Release candidate preparation
 
 The owner approved FR-46 on Nov 28. The master specification and timing decision now require under 15 seconds for the pinned feedback suite and under 240 seconds for the complete offline selection. Final timings follow the last source change.

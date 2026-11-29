@@ -1,5 +1,11 @@
 # Execution constraints and blockers
 
+On Nov 30 the owner explicitly kept whole-database restore out of scope. No additional recovery database was created. The supported recovery check restores into an isolated schema and verifies the encrypted archive, files and canonical data. The operator's full-database restore entry point remains disabled.
+
+**Nov 30.** Both FR-46 gates now pass. RC3 is local at `50652a0`; publication and hosted CI remain open. Independent review accepted RC3's portability and Chromium fixture repairs. The owner deployment, installed Ollama, paid services and whole-database recovery have separate verification boundaries.
+
+RC1 is local. Automatic approval review rejected its push while regression, privacy and acceptance work remained open. The hosted CI and remote commit gates remain open until a normal push and a matching successful CI run are observed. The c4163aff5d82 offline failures and legacy profile form defect received focused repairs documented in the [evidence ledger](EVIDENCE.md).
+
 ## 2026-11-29 — Current release candidate
 
 - FR-46 is approved at under 15 seconds for fast feedback and under 240 seconds for full offline regression. Measure both on the final snapshot. The former approval request below is historical.

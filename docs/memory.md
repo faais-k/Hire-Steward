@@ -1,6 +1,10 @@
 # Hire-steward — Project Memory and Current Status
 
-**Last updated:** 2026-11-29
+**Last updated:** 2026-11-30
+
+RC3 at `50652a0` passed its complete local verification. The latest evidence includes the 570-case Chromium run, clean installation from committed source and independent acceptance of the legacy-portability repair. The owner kept whole-database recovery out of scope. See the top of the [execution checkpoint](codex-execution/STATUS.md) for remote release status.
+
+The local release-candidate branch has RC1 at `475f875`. Final acceptance found an unrelated-edit regression on historical candidate profiles. The staged follow-up preserves unedited sections, corrects spreadsheet provenance and repairs two verification fixtures. Release evidence and remaining gates are in [STATUS](codex-execution/STATUS.md) and [EVIDENCE](codex-execution/EVIDENCE.md).
 **Purpose:** Single concise, reliable source of truth for what is decided, evidenced as complete, currently in progress, blocked, and next. Update this file after meaningful implementation or decision changes.
 
 ## 1. Current state

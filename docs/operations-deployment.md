@@ -1,6 +1,6 @@
 # Hire-steward — Operations and Deployment Runbook
 
-**Status (2026-11-21):** The local-first deployment uses a host FastAPI process and Compose-managed PostgreSQL and Redis. Dedicated test services exercised migrations, durable work and backup drills. The owner workspace launcher, hosted CI on the current snapshot, live providers and full-database restore have no current execution evidence. See the [release evidence](codex-execution/EVIDENCE.md).
+**Release-candidate operating scope (2026-11-29).** The Windows host runs one FastAPI process with persistent Chroma storage. Compose provides PostgreSQL and Redis. The isolated test environments exercise migrations, durable work and recovery. Greenhouse, Lever and Ashby each have a recorded public read. Installed Ollama inference, paid hosted inference, owner deployment and destructive whole-database recovery remain unverified. Consult the [release ledger](codex-execution/EVIDENCE.md) for the source revision and results of each check.
 
 ## 1. Deployment stages
 

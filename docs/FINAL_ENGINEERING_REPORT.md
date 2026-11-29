@@ -1,8 +1,16 @@
 # Hire-Steward Engineering Handover
 
-**2026-11-29 release candidate in progress.** The timing amendment is approved. Live read-only adapter checks passed on Greenhouse, Lever and Ashby. The Ashby salary sample was correctly withheld from INR eligibility. The material below describes the earlier frozen snapshot. Use the [current checkpoint](codex-execution/STATUS.md) and [verification ledger](codex-execution/EVIDENCE.md) for subsequent changes.
+**November 30 release candidate.** The application code and browser contracts are frozen at commit `50652a0ce209510c901f07107615325d23a020f9`, on `codex/release-candidate-20261128`. The verified destination is the public `faais-k/Hire-Steward` repository. See the [current checkpoint](codex-execution/STATUS.md) for publication and CI status.
 
-> **Current release verdict, 2026-11-28 — OPEN.** The package version is `0.1.0` and Git remains at `bb285bc` on `main`. The approved incident rollback reproduced the Nov 22 verification fingerprint `f4f05fef77ab9b44b8a44770eacaedba7d92f678a5c0a26cc3904c8d05ed11f5`. The fresh full offline suite passed functionally in 153.004 s wall with phase instrumentation. FR-46 requires under 15 s and the proposed amendment awaits approval. Live Ashby verification awaits an approved board and confirmation.
+The local gates include 1,309 offline passes, 96 PostgreSQL passes covering the 91 mounted operations, seven real Redis passes, a persisted delivery after Redis restart, and the combined worker/scheduler/Chroma lifecycle. All 82 Vitest cases and all 570 Chromium cases passed. Fast feedback took 6.504 seconds wall and the complete offline selection took 184.848 seconds. A clean locked installation from the commit served the built workbench over loopback and stopped cleanly. See [execution evidence](codex-execution/EVIDENCE.md), [the 82-identifier matrix](PRODUCT_COMPLETION_MATRIX.md), and the [Windows runbook](operations-deployment.md).
+
+Greenhouse, Lever and Ashby returned live public posting data. The sampled Ashby salary was in EUR and remained ineligible for INR approval. Local contract coverage is available for hosted AI adapters. Hosted paid inference and installed Ollama inference have no live result. The owner kept whole-database restore out of scope; encrypted backup and isolated schema recovery have local integration evidence. No owner deployment or employer submission was performed.
+
+Independent reviews found and verified repairs to worker readiness, backup privacy, document provenance, legacy profile edits and logical portability. Portable bundles carry current profile state. The native database archive retains private revision history. Historical malformed active fields require a fresh logical export from the original workspace. Operators should use one API process per Chroma root and follow the runbook for unreferenced evidence blobs after a failed import.
+
+## Historical acceptance report for November 28
+
+The package version was `0.1.0` and Git was at `bb285bc` on `main`. The approved incident rollback reproduced the Nov 22 verification fingerprint `f4f05fef77ab9b44b8a44770eacaedba7d92f678a5c0a26cc3904c8d05ed11f5`. The full offline suite passed functionally in 153.004 s wall with phase instrumentation. The FR-46 amendment and live Ashby approval were pending at that point.
 
 | Status | Current assessment |
 | --- | --- |
@@ -269,11 +277,11 @@ An independent forensic audit was conducted by `auditor_run3` on 2026-11-18 with
 
 ---
 
-## 9. Definitive Final Acceptance Verdict
+## 9. Archived November 18 verdict
 
-**FINAL VERDICT: PASS**
+**November 18 recorded verdict (superseded).**
 
-The Hire-Steward / JobPilot platform has achieved complete engineering completion:
+The November 18 report made the following claims. Later independent checks found defects and reopened the release.
 - **1,654 / 1,654 automated tests passing (100% pass rate)**.
 - **All 48 core functional requirements, 12 discovered subsystems, and 22 edge cases verified**.
 - **All 14 React 18 user views verified in browser Playwright E2E tests across Tiers 1–4**.

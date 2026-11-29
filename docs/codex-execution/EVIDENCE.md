@@ -1,5 +1,25 @@
 # Execution evidence
 
+## Nov 30 final portability repair
+
+The final production build and complete Chromium suite passed 570/570 in 5.1 minutes, exit 0, on fingerprint `ee577584289b79ef1240798b12ce14eaf2df783ea5cbcd34fd30bc78e6e087a4`. It exercised approval and manual handoff, migration and restore, interview practice, profile persistence and failure responses. [Chromium transcript](../../test-results/codex-ee577584289b-chromium.log).
+
+A clean archive of committed source `50652a0ce209510c901f07107615325d23a020f9` installed via `uv sync --offline --locked --link-mode copy` and `npm ci --offline --no-audit --no-fund --prefix frontend`. The TypeScript/Vite production build succeeded. A new private SQLite database reached migration `0020_profile_revisions`. Uvicorn served the workbench, both assets, health, readiness and system status over loopback and shut down cleanly with the worker and scheduler. Native PostgreSQL/Redis checks are recorded separately below. The final lock, compilation and OpenAPI import checks exited 0, with 103 resolved packages, one migration head and 91 mounted operations. [Clean startup](../../test-results/rc3-install-59615885/startup.log).
+
+An independent reviewer accepted RC3's seven changed files by source and test inspection. The check covered strict validation of active imported fields, preservation of compatible values, isolation of archived legacy values from matching evidence, the JSON 503 response and subsequent liveness response, and the employment role DTO. Pre-existing archives with malformed active fields require a fresh export. This review did not exercise a live hosted provider or deploy the owner workspace.
+
+FR-46 passed on the final backend. The pinned feedback command passed 44 tests in 6.504 seconds wall. The complete offline command passed 1,309 tests in 184.848 seconds wall (179.19 s pytest), with two Redis-only skips and 96 PostgreSQL deselections. Both returned exit 0. [Feedback](../../test-results/codex-bec50eb29694-fast-idle.log) · [Full offline](../../test-results/codex-bec50eb29694-offline-idle.log).
+
+Fingerprint `bec50eb29694` passed 96 PostgreSQL tests in 203.73 seconds, seven Redis tests in 10.07 seconds and one combined service lifecycle test in 5.42 seconds. It includes the migrated profile logical-portability repair. The two later edits on `ee577584289b` changed only Chromium tests. The mounted API and native service implementations are byte-identical across these two fingerprints. [PostgreSQL](../../test-results/codex-bec50eb29694-postgres.log) · [Redis](../../test-results/codex-bec50eb29694-redis.log) · [Lifespan](../../test-results/codex-bec50eb29694-lifespan.log).
+
+## Nov 29 release-candidate regression and repair
+
+The Windows production build and TypeScript compilation completed successfully for `e623b765b0ba`. Full Vitest passed 82/82 across 16 files in 37.10 seconds. The guarded native runner started on `f375bbe6ea00` while the last profile UI edit was in progress. Its backend matches local candidate commit `56fb9af`. All 96 PostgreSQL tests passed in 245.50 seconds, seven real Redis cases passed in 36.67 seconds, and the PostgreSQL/Redis/Chroma lifecycle check passed in 6.11 seconds, with exit 0. The separate Redis AOF restart recovered and acknowledged the same pending delivery. [PostgreSQL](../../test-results/codex-f375bbe6ea00-postgres.log) · [Redis](../../test-results/codex-f375bbe6ea00-redis.log) · [Lifespan](../../test-results/codex-f375bbe6ea00-lifespan.log) · [Restart](../../test-results/codex-e623b765b0ba-redis-aof-restart.log).
+
+The frozen `c4163aff5d82` feedback suite passed 44 tests in 4.339 seconds wall. The complete offline selection exited 1 in 176.145 seconds wall with 1,306 passes, two failures, two Redis skips and 96 PostgreSQL deselections. One SQLite fixture tried to upgrade a read transaction during a concurrent write. The Windows launcher test inherited a script policy that blocked execution before the port guard. The fixture now sets its stale heartbeat with a single UPDATE and the launcher probe requests process-scoped RemoteSigned. Both focused tests passed in 4.53 seconds. The later candidate still requires a complete measured rerun. [Offline transcript](../../test-results/codex-c4163aff5d82-offline-idle.log).
+
+Independent review also reproduced a profile-edit defect with pre-0020 data. The client now sends only edited fields and tolerates historical email and language shapes. TypeScript and 11 targeted component/app tests passed. The lock check resolved 103 packages offline and Python compilation of the application and migrations exited 0.
+
 ## 2026-11-28 and 29 — Live adapter reads
 
 The release operator ran the production parsers on one unauthenticated HTTPS GET per provider with redirects disabled. Each request was scoped to integration verification. The saved projections exclude candidate information and posting descriptions.
