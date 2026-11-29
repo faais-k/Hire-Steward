@@ -1,23 +1,59 @@
 import React, { useState } from 'react';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import type { ImportPreviewResponse } from '../types';
+
+const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
+const BACKUP_SIZE_ERROR = 'Choose a JSON backup of 50 MB or less.';
 
 export const PortabilityView: React.FC = () => {
   const [exportedJson, setExportedJson] = useState<string>('');
   const [importJson, setImportJson] = useState<string>('');
   const [previewData, setPreviewData] = useState<ImportPreviewResponse | null>(null);
   const [commitResult, setCommitResult] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [isReadingBackup, setIsReadingBackup] = useState(false);
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [isCommitting, setIsCommitting] = useState(false);
+  const importBusy = isReadingBackup || isPreviewing || isCommitting;
+
+  const updateImportJson = (value: string) => {
+    setImportJson(value);
+    setPreviewData(null);
+    setImportError(null);
+    setCommitResult(null);
+  };
+
+  const handleBackupFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const field = event.currentTarget;
+    const file = field.files?.[0];
+    if (!file) return;
+    field.value = '';
+    updateImportJson('');
+    if (file.size > MAX_BACKUP_BYTES) {
+      setImportError(BACKUP_SIZE_ERROR);
+      return;
+    }
+    setIsReadingBackup(true);
+    try {
+      updateImportJson(await file.text());
+    } catch {
+      setImportError('The backup file could not be read.');
+    } finally {
+      setIsReadingBackup(false);
+    }
+  };
 
   const handleExport = async () => {
+    setExportError(null);
+    setExportedJson('');
     setIsExporting(true);
     try {
       const data = await api.exportData();
       setExportedJson(JSON.stringify(data, null, 2));
-    } catch {
-      // ignore
+    } catch (error: unknown) {
+      setExportError(error instanceof Error ? error.message : 'Export failed.');
     } finally {
       setIsExporting(false);
     }
@@ -26,13 +62,24 @@ export const PortabilityView: React.FC = () => {
   const handlePreviewImport = async () => {
     if (!importJson) return;
     setIsPreviewing(true);
+    setPreviewData(null);
+    setImportError(null);
     setCommitResult(null);
     try {
       const parsed = JSON.parse(importJson);
       const res = await api.previewImport(parsed);
-      setPreviewData(res);
-    } catch {
-      setPreviewData(null);
+      if (res.is_valid && res.checksum_verified && res.preview_token) {
+        setPreviewData(res);
+      } else {
+        setImportError(res.warnings?.join(' ') || 'The backup could not be verified.');
+      }
+    } catch (error: unknown) {
+      if (error instanceof ApiError && error.status === 413) {
+        setImportError(BACKUP_SIZE_ERROR);
+      } else {
+        setImportError(error instanceof SyntaxError ? 'Enter a valid JSON backup.' :
+          error instanceof Error ? error.message : 'Import preview failed.');
+      }
     } finally {
       setIsPreviewing(false);
     }
@@ -41,6 +88,8 @@ export const PortabilityView: React.FC = () => {
   const handleCommitImport = async () => {
     if (!importJson || !previewData?.preview_token) return;
     setIsCommitting(true);
+    setImportError(null);
+    setCommitResult(null);
     try {
       const parsed = JSON.parse(importJson);
       const res = await api.commitImport({
@@ -49,8 +98,10 @@ export const PortabilityView: React.FC = () => {
         overwrite_existing: true,
       });
       setCommitResult(`Import committed successfully. Status: ${res.status}`);
-    } catch {
-      setCommitResult('Import commit failed.');
+      setPreviewData(null);
+    } catch (error: unknown) {
+      setPreviewData(null);
+      setImportError(error instanceof Error ? error.message : 'Import commit failed.');
     } finally {
       setIsCommitting(false);
     }
@@ -63,7 +114,7 @@ export const PortabilityView: React.FC = () => {
           <div>
             <h2 className="section-title">Data Export &amp; Backup</h2>
             <div className="state-desc">
-              Generate a local, unencrypted JSON bundle with authenticated manifest checksum.
+              Export an unencrypted JSON bundle with a manifest checksum.
             </div>
           </div>
           <button
@@ -75,6 +126,8 @@ export const PortabilityView: React.FC = () => {
             {isExporting ? 'Generating Export...' : 'Export Complete Backup'}
           </button>
         </div>
+
+        {exportError && <div className="alert alert-danger" role="alert">{exportError}</div>}
 
         {exportedJson && (
           <div style={{ marginTop: '16px' }}>
@@ -91,12 +144,14 @@ export const PortabilityView: React.FC = () => {
                   a.href = url;
                   a.download = `hire-steward-backup-${new Date().toISOString().slice(0, 10)}.json`;
                   a.click();
+                  setTimeout(() => URL.revokeObjectURL(url), 1000);
                 }}
               >
                 Download File
               </button>
             </div>
             <textarea
+              aria-label="Export bundle JSON"
               className="form-input form-textarea"
               rows={8}
               readOnly
@@ -118,13 +173,25 @@ export const PortabilityView: React.FC = () => {
         </div>
 
         <div style={{ marginTop: '14px' }}>
-          <label className="form-label">Paste Export Bundle JSON to Restore:</label>
+          <label className="form-label" htmlFor="backup-import-file">Open backup JSON file</label>
+          <input
+            id="backup-import-file"
+            className="form-input"
+            type="file"
+            accept=".json,application/json"
+            onChange={handleBackupFile}
+            disabled={importBusy}
+          />
+          {isReadingBackup && <div role="status">Reading backup file…</div>}
+          <label className="form-label" htmlFor="backup-import-json">Paste Export Bundle JSON to Restore:</label>
           <textarea
+            id="backup-import-json"
             className="form-input form-textarea"
             rows={6}
             value={importJson}
-            onChange={(e) => setImportJson(e.target.value)}
+            onChange={(e) => updateImportJson(e.target.value)}
             placeholder="Paste backup JSON bundle here..."
+            disabled={importBusy}
             style={{ fontFamily: 'monospace', fontSize: '12px' }}
           />
 
@@ -133,7 +200,7 @@ export const PortabilityView: React.FC = () => {
               type="button"
               className="btn-secondary"
               onClick={handlePreviewImport}
-              disabled={!importJson || isPreviewing}
+              disabled={!importJson || importBusy}
             >
               {isPreviewing ? 'Evaluating Preview...' : '1. Dry-Run Import Preview'}
             </button>
@@ -155,16 +222,25 @@ export const PortabilityView: React.FC = () => {
               <div style={{ fontWeight: 600, color: 'var(--jp-info)' }}>
                 ✓ Dry-Run Preview Token: <code>{previewData.preview_token}</code>
               </div>
+              {!!previewData.warnings?.length && (
+                <div className="alert alert-info" role="status">
+                  <ul>
+                    {previewData.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+                  </ul>
+                </div>
+              )}
               {previewData.collision_counts && (
                 <div style={{ fontSize: '12px', marginTop: '6px' }}>
-                  Collisions detected: {Object.keys(previewData.collision_counts).length} entities (will overwrite if confirmed).
+                  Overlapping records: {Object.values(previewData.collision_counts).reduce((sum, count) => sum + count, 0)}. Local evidence rejections and withdrawn answer consent are preserved.
                 </div>
               )}
             </div>
           )}
 
+          {importError && <div className="alert alert-danger" role="alert">{importError}</div>}
+
           {commitResult && (
-            <div className="alert alert-success" style={{ marginTop: '14px' }}>
+            <div className="alert alert-success" role="status" style={{ marginTop: '14px' }}>
               {commitResult}
             </div>
           )}

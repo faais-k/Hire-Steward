@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -133,10 +134,14 @@ def test_source_registry_endpoints() -> None:
     assert fail_patch.status_code == 400
     assert "TERMS_REVIEW_REQUIRED" in fail_patch.json()["detail"]
 
-    # 3. Explicit terms review updates capability_status to VERIFIED_READ_ONLY first
+    # 3. Explicit terms review updates capability_status to VERIFIED_READ_ONLY with authentic reference
     review_patch = client.patch(
         "/api/v1/sources/lever",
-        json={"capability_status": "VERIFIED_READ_ONLY"},
+        json={
+            "capability_status": "VERIFIED_READ_ONLY",
+            "terms_reviewed_at": datetime.now(timezone.utc).isoformat(),
+            "terms_review_reference": "LEGAL-REVIEW-LEVER-2026",
+        },
         headers=local_headers(),
     )
     assert review_patch.status_code == 200

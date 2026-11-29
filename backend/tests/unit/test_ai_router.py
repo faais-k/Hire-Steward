@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend.app.api.routes import ai_router
 from backend.app.db.models import (
+    AiSpendApproval,
     AnswerBankItem,
     CandidateProfile,
     CompensationPreference,
@@ -20,22 +24,52 @@ from backend.app.db.models import (
 )
 from backend.app.main import create_app
 from backend.app.services import answer_bank as answer_service
+from backend.app.services.vector_store import PersistentVectorStore, VectorSyncService
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 def local_headers() -> dict[str, str]:
     return {"host": "localhost", "origin": "http://localhost"}
 
 
+def test_ai_operations_publish_concrete_success_contracts() -> None:
+    spec = create_app(enable_background_services=False).openapi()
+    for method, path in [
+        ("get", "status"), ("get", "providers"), ("post", "approve-spend"),
+        ("post", "generate-draft"), ("post", "answer-question"), ("get", "vector/status"),
+        ("post", "vector/rebuild"),
+    ]:
+        model = spec["paths"][f"/api/v1/ai/{path}"][method]["responses"]["200"]["content"]["application/json"]["schema"]
+        if model.get("type") == "array":
+            model = model["items"]
+        name = model["$ref"].rsplit("/", 1)[1]
+        assert spec["components"]["schemas"][name]["properties"]
+
+
+@pytest.mark.parametrize("suffix", ["status", "rebuild"])
+def test_vector_endpoints_report_unavailable_without_leaking_storage_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, suffix: str,
+) -> None:
+    blocked_root = tmp_path / "not-a-directory"
+    blocked_root.touch()
+    store = PersistentVectorStore(blocked_root / "vectors")
+    monkeypatch.setattr(ai_router, "vector_store", store)
+    monkeypatch.setattr(ai_router, "vector_sync_service", VectorSyncService(store))
+    engine = create_migrated_sqlite_engine()
+    app = create_app(session_factory=sessionmaker(bind=engine), enable_background_services=False)
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            method = "GET" if suffix == "status" else "POST"
+            response = client.request(method, f"/api/v1/ai/vector/{suffix}", headers=local_headers())
+            assert response.status_code == 503
+            assert response.json() == {"detail": "VECTOR_INDEX_UNAVAILABLE"}
+    finally:
+        store.close()
+        engine.dispose()
+
+
 def test_ai_status_and_question_answering() -> None:
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    CandidateProfile.__table__.create(engine)
-    CompensationPreference.__table__.create(engine)
-    AnswerBankItem.__table__.create(engine)
-    UserSettingsModel.__table__.create(engine)
+    engine = create_migrated_sqlite_engine()
     session_factory = sessionmaker(bind=engine)
     session: Session = session_factory()
 

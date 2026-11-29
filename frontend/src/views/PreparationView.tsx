@@ -1,11 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { api, ApiError } from '../api/client';
-import type { JobPosting } from '../types';
+import type { JobPosting, TrackedApplication } from '../types';
+import { ManualHandoffModal } from '../components/ManualHandoffModal';
 
 interface PreparationViewProps {
   jobs: JobPosting[];
   selectedJobId: string | null;
   onSelectJob: (jobId: string) => void;
+  applications?: TrackedApplication[];
 }
 
 interface ReadinessReport {
@@ -17,7 +19,7 @@ interface ReadinessReport {
 }
 
 export interface ActionError {
-  action: 'tailor' | 'plan' | 'approve' | 'simulate' | 'recruiter' | 'readiness';
+  action: 'tailor' | 'plan' | 'review' | 'approve' | 'simulate' | 'recruiter' | 'readiness';
   category: 'API_UNAVAILABLE' | 'VALIDATION_FAILURE' | 'INSUFFICIENT_EVIDENCE' | 'POLICY_BLOCKED' | 'SERVER_ERROR';
   title: string;
   message: string;
@@ -27,6 +29,7 @@ export interface ActionError {
 export type WorkflowStage =
   | 'DRAFT'
   | 'PLAN_CREATED'
+  | 'REVIEWED'
   | 'REVIEW_REQUIRED'
   | 'APPROVED'
   | 'SIMULATION_SUCCESS'
@@ -60,13 +63,38 @@ export function parseActionError(
   let title = 'Request Failed';
 
   const lower = detail.toLowerCase();
-  if (status === 0 || lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('connection refused')) {
+  if (detail.startsWith('COMPENSATION_PROVENANCE') || detail === 'COMPENSATION_EVIDENCE_AMBIGUOUS') {
+    category = 'POLICY_BLOCKED';
+    title = 'Verified compensation required';
+    detail = 'Approval requires a current, unambiguous salary range from a permitted source.';
+  } else if (detail === 'PLAN_CHANGED' || detail === 'JOB_POSTING_CONTENT_DRIFT') {
+    title = 'Frozen packet changed';
+    detail = 'Create a new packet from the current posting and review it again.';
+  } else if (detail === 'USER_REVIEW_REQUIRED' || detail === 'FACT_VERIFICATION_INVALID') {
+    category = 'INSUFFICIENT_EVIDENCE';
+    title = 'Current review required';
+    detail = 'Check the cited facts in Evidence Library and review the frozen packet again.';
+  } else if (detail === 'AI_LOCAL_PROVIDER_UNAVAILABLE') {
+    title = 'Ollama is unavailable';
+    detail = 'Start the configured local Ollama model or choose deterministic drafting in Settings.';
+  } else if (detail === 'AI_INVALID_EVIDENCE_SELECTION') {
+    title = 'Ollama could not select evidence';
+    detail = 'Retry generation or choose deterministic drafting in Settings.';
+  } else if (detail === 'AI_EVIDENCE_CHANGED' || detail === 'DRAFT_EVIDENCE_INVALID') {
+    title = 'Evidence changed';
+    detail = 'Save a copy of any edits, then generate the draft again using current evidence.';
+  } else if (detail === 'AI_VERIFIED_EVIDENCE_REQUIRED') {
+    category = 'INSUFFICIENT_EVIDENCE';
+    title = 'Insufficient Candidate Evidence';
+    detail = 'Verify relevant facts in Evidence before generating an Ollama-assisted draft.';
+  } else if (status === 0 || lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('connection refused')) {
     category = 'API_UNAVAILABLE';
     title = 'Backend Service Unavailable';
     detail = 'Unable to reach the local Hire-Steward backend at http://127.0.0.1:8000/. Verify the server process is active.';
   } else if (status === 422 || status === 400) {
     if (
       detail.includes('POLICY_BLOCKED') ||
+      detail.includes('SIMULATION_DISABLED') ||
       detail.includes('COOLDOWN') ||
       detail.includes('COMPENSATION') ||
       detail.includes('hard floor') ||
@@ -75,8 +103,8 @@ export function parseActionError(
       category = 'POLICY_BLOCKED';
       title = 'Submission Policy Gate Blocked';
     } else if (
-      detail.includes('EVIDENCE') ||
-      detail.includes('INSUFFICIENT') ||
+      lower.includes('evidence') ||
+      lower.includes('insufficient') ||
       detail.includes('SNAPSHOT_NOT_FOUND') ||
       detail.includes('UNVERIFIED')
     ) {
@@ -108,10 +136,12 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   jobs,
   selectedJobId,
   onSelectJob,
+  applications,
 }) => {
   const [currentJobId, setCurrentJobId] = useState<string>(selectedJobId || (jobs[0]?.id || ''));
   const [resumeText, setResumeText] = useState<string>('');
   const [coverText, setCoverText] = useState<string>('');
+  const [draftEvidenceToken, setDraftEvidenceToken] = useState<string>();
   const [claims, setClaims] = useState<Array<{ claim: string; fact_id?: string; source_excerpt?: string }>>([]);
   const [simulationReceipt, setSimulationReceipt] = useState<string>('');
   const [createdPlanId, setCreatedPlanId] = useState<string>('');
@@ -120,7 +150,17 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   const [isGenerating, setIsGenerating] = useState(false);
   const [isPlanning, setIsPlanning] = useState(false);
   const [isApproving, setIsApproving] = useState(false);
+  const [isReviewing, setIsReviewing] = useState(false);
+  const [frozenAnswers, setFrozenAnswers] = useState<Array<{ question: string; answer: string; category: string }>>([]);
+  const jobRevision = useRef(0);
+  const packetBusy = isPlanning || isReviewing || isApproving;
   const [isSimulating, setIsSimulating] = useState(false);
+
+  // Manual Handoff State
+  const [isHandoffModalOpen, setIsHandoffModalOpen] = useState(false);
+  const [targetHandoffAppId, setTargetHandoffAppId] = useState<string | null>(null);
+  const [isOpeningHandoff, setIsOpeningHandoff] = useState(false);
+  const handoffOpenerRef = useRef<HTMLButtonElement>(null);
 
   // Recruiter Outreach State
   const [recruiterSubject, setRecruiterSubject] = useState<string>('');
@@ -136,24 +176,27 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   const [currentError, setCurrentError] = useState<ActionError | null>(null);
   const [successNotice, setSuccessNotice] = useState<string>('');
 
+  const changeOpportunity = (jobId: string) => {
+    if (jobId === currentJobId) return;
+    jobRevision.current += 1;
+    setCurrentJobId(jobId);
+    setDraftEvidenceToken(undefined);
+    setResumeText('');
+    setCoverText('');
+    setClaims([]);
+    setReadinessReport(null);
+    setCurrentError(null);
+    setSuccessNotice('');
+    setWorkflowStage('DRAFT');
+    setCreatedPlanId('');
+    setPlanHash('');
+    setFrozenAnswers([]);
+    setSimulationReceipt('');
+  };
+
   useEffect(() => {
-    if (selectedJobId && selectedJobId !== currentJobId) {
-      setCurrentJobId(selectedJobId);
-      setReadinessReport(null);
-      setCurrentError(null);
-      setSuccessNotice('');
-      setWorkflowStage('DRAFT');
-      setCreatedPlanId('');
-      setPlanHash('');
-    } else if (!currentJobId && jobs.length > 0) {
-      setCurrentJobId(jobs[0].id);
-      setReadinessReport(null);
-      setCurrentError(null);
-      setSuccessNotice('');
-      setWorkflowStage('DRAFT');
-      setCreatedPlanId('');
-      setPlanHash('');
-    }
+    if (selectedJobId) changeOpportunity(selectedJobId);
+    else if (!currentJobId && jobs.length > 0) changeOpportunity(jobs[0].id);
   }, [selectedJobId, jobs]);
 
   const handleMaterialChange = (type: 'resume' | 'cover', value: string) => {
@@ -166,26 +209,47 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
       setWorkflowStage('DRAFT');
       setCreatedPlanId('');
       setPlanHash('');
+      setFrozenAnswers([]);
       setSimulationReceipt('');
+      setCurrentError(null);
       setSuccessNotice('Materials modified: previous plan and approval invalidated. Create a new plan to review and approve.');
     }
   };
 
   const handleGenerate = async () => {
     if (!currentJobId) return;
+    const revision = jobRevision.current;
     setIsGenerating(true);
     setCurrentError(null);
     setSuccessNotice('');
     try {
       const res = await api.generateTailoredDraft(currentJobId);
+      if (revision !== jobRevision.current) return;
+      if (res.has_sufficient_evidence === false) {
+        setCurrentError(parseActionError(
+          new ApiError(422, 'Insufficient evidence for this draft. Add or verify relevant candidate facts.'),
+          'tailor',
+          handleGenerate,
+        ));
+        return;
+      }
       setResumeText(res.tailored_resume || '');
       setCoverText(res.tailored_cover_letter || '');
+      setDraftEvidenceToken(res.draft_evidence_token);
       setClaims(res.grounded_claims || []);
       setWorkflowStage('DRAFT');
       setCreatedPlanId('');
       setPlanHash('');
-      setSuccessNotice('Tailored resume and cover letter successfully generated from verified facts.');
+      setSimulationReceipt('');
+      if (res.generation_mode === 'OLLAMA') {
+        setSuccessNotice('Ollama selected verified evidence for this draft. Review both documents before approval.');
+      } else if (res.unreviewed_claims?.length) {
+        setSuccessNotice('Draft prepared. Review the unverified claims before approval.');
+      } else {
+        setSuccessNotice('Draft prepared from candidate evidence. Review both documents before approval.');
+      }
     } catch (err) {
+      if (revision !== jobRevision.current) return;
       // Form data is preserved; error is surfaced explicitly without fabricating content
       setCurrentError(parseActionError(err, 'tailor', handleGenerate));
     } finally {
@@ -195,6 +259,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
 
   const handleCreatePlan = async () => {
     if (!currentJobId) return;
+    const revision = jobRevision.current;
     setIsPlanning(true);
     setCurrentError(null);
     setSuccessNotice('');
@@ -203,9 +268,14 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         job_posting_id: currentJobId,
         resume_text: resumeText,
         cover_letter_text: coverText,
+        ...(draftEvidenceToken ? { draft_evidence_token: draftEvidenceToken } : {}),
       });
+      if (revision !== jobRevision.current) return;
       setCreatedPlanId(res.plan_id);
       setPlanHash(res.plan_hash);
+      setResumeText(res.resume_markdown ?? resumeText);
+      setCoverText(res.cover_letter_markdown ?? coverText);
+      setFrozenAnswers(res.answers ?? []);
       setWorkflowStage('PLAN_CREATED');
       setSimulationReceipt(
         `Frozen Submission Plan Created (Unapproved)\n` +
@@ -215,11 +285,13 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         `Cooldown Gate: ${res.is_cooldown_clear ? 'CLEAR' : 'BLOCKED'}\n` +
         `Approval Status: REVIEW_REQUIRED (Explicit candidate approval required before simulation)`
       );
-      setSuccessNotice('Submission plan successfully frozen with verified SHA-256 hash. Review materials and explicitly approve below.');
+      setSuccessNotice('Review the frozen materials and answers before requesting approval.');
     } catch (err) {
+      if (revision !== jobRevision.current) return;
       // Never fabricate plan IDs or hashes on failure
       setCreatedPlanId('');
       setPlanHash('');
+      setFrozenAnswers([]);
       setSimulationReceipt('');
       setWorkflowStage('DRAFT');
       setCurrentError(parseActionError(err, 'plan', handleCreatePlan));
@@ -228,13 +300,41 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     }
   };
 
+  const handleReview = async () => {
+    if (!createdPlanId || !planHash) return;
+    const revision = jobRevision.current;
+    setIsReviewing(true);
+    setCurrentError(null);
+    setSuccessNotice('');
+    try {
+      const response = await api.reviewSubmissionPlan(createdPlanId, planHash);
+      if (revision !== jobRevision.current) return;
+      if (response.review_state !== 'USER_REVIEWED' || response.approval_state !== 'REVIEW_REQUIRED') {
+        throw new ApiError(502, 'The review response did not confirm that review was recorded.');
+      }
+      setPlanHash(response.packet_hash);
+      setWorkflowStage('REVIEWED');
+      setSuccessNotice('Review recorded. Authorize the reviewed packet separately to proceed.');
+    } catch (err) {
+      if (revision !== jobRevision.current) return;
+      setCurrentError(parseActionError(err, 'review', handleReview));
+    } finally {
+      setIsReviewing(false);
+    }
+  };
+
   const handleApprove = async () => {
     if (!createdPlanId) return;
+    const revision = jobRevision.current;
     setIsApproving(true);
     setCurrentError(null);
     setSuccessNotice('');
     try {
       const res = await api.approveSubmissionPlan(createdPlanId);
+      if (revision !== jobRevision.current) return;
+      if (res.plan_id !== createdPlanId || res.review_state !== 'USER_REVIEWED' || res.approval_state !== 'APPROVED') {
+        throw new ApiError(502, 'The approval response did not authorize this packet.');
+      }
       setWorkflowStage('APPROVED');
       setSimulationReceipt(
         `Plan Approved by Candidate\n` +
@@ -243,11 +343,14 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         `Approval State: ${res.approval_state}\n` +
         `Packet SHA-256: ${res.packet_hash}\n` +
         `Reviewed At: ${res.reviewed_at}\n` +
-        `Status: Authenticated for safe loopback dry-run dispatch.`
+        `Status: Candidate approval recorded.`
       );
-      setSuccessNotice('Submission plan and frozen materials explicitly approved by candidate. Dry-run simulation unlocked.');
+      setSuccessNotice('Submission plan and frozen materials explicitly approved by candidate.');
     } catch (err) {
-      setWorkflowStage('REVIEW_REQUIRED');
+      if (revision !== jobRevision.current) return;
+      const reviewRequired = err instanceof ApiError
+        && ['USER_REVIEW_REQUIRED', 'FACT_VERIFICATION_INVALID'].includes(err.message);
+      setWorkflowStage(reviewRequired ? 'PLAN_CREATED' : 'REVIEWED');
       setCurrentError(parseActionError(err, 'approve', handleApprove));
     } finally {
       setIsApproving(false);
@@ -267,6 +370,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
       });
       return;
     }
+    const revision = jobRevision.current;
     setIsSimulating(true);
     setCurrentError(null);
     setSuccessNotice('');
@@ -275,6 +379,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         job_posting_id: currentJobId,
         plan_id: createdPlanId || undefined,
       });
+      if (revision !== jobRevision.current) return;
       setSimulationReceipt(res.receipt);
       if (res.status === 'SIMULATED_SUCCESS' || res.status === 'COMPLETED' || res.status === 'SUCCESS') {
         setWorkflowStage('SIMULATION_SUCCESS');
@@ -284,6 +389,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         setSuccessNotice(`Dry-run simulation recorded: ${res.status}`);
       }
     } catch (err) {
+      if (revision !== jobRevision.current) return;
       setWorkflowStage('SIMULATION_FAILED');
       setSimulationReceipt('');
       setCurrentError(parseActionError(err, 'simulate', handleSimulate));
@@ -341,6 +447,31 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     }
   };
 
+  const handleExportHandoff = async () => {
+    if (!currentJobId) return;
+    setIsOpeningHandoff(true);
+    setCurrentError(null);
+    try {
+      let appId = applications?.find((a) => a.job_posting_id === currentJobId)?.id;
+      if (!appId) {
+        // Try to fetch applications from backend if not provided in props
+        const allApps = await api.getApplications();
+        appId = allApps.find((a) => a.job_posting_id === currentJobId)?.id;
+      }
+      if (!appId) {
+        // Create an application to track this opportunity
+        const created = await api.createApplication({ job_posting_id: currentJobId });
+        appId = created.id;
+      }
+      setTargetHandoffAppId(appId);
+      setIsHandoffModalOpen(true);
+    } catch (err) {
+      setCurrentError(parseActionError(err, 'plan', handleExportHandoff));
+    } finally {
+      setIsOpeningHandoff(false);
+    }
+  };
+
   return (
     <main className="view-container" id="preparation-view">
       <div className="section-card">
@@ -352,17 +483,16 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+          <div className="prep-opportunity-picker">
             <label htmlFor="prep-job-select" style={{ fontSize: '13px', fontWeight: 600 }}>
               Opportunity:
             </label>
             <select
               id="prep-job-select"
               className="form-input"
-              style={{ width: 'auto', minWidth: '220px' }}
               value={currentJobId}
               onChange={(e) => {
-                setCurrentJobId(e.target.value);
+                changeOpportunity(e.target.value);
                 onSelectJob(e.target.value);
               }}
             >
@@ -415,7 +545,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             )}
             {workflowStage === 'APPROVED' && (
               <span style={{ color: 'var(--jp-text-muted)', fontSize: '12px' }}>
-                (Explicit candidate approval active — simulation unlocked)
+                (Explicit candidate approval active)
               </span>
             )}
           </div>
@@ -436,7 +566,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             id="prep-generate-btn"
             className="btn-primary"
             onClick={handleGenerate}
-            disabled={!currentJobId || isGenerating}
+            disabled={!currentJobId || isGenerating || packetBusy}
           >
             {isGenerating ? 'Generating Drafts...' : '1. Generate Tailored Draft'}
           </button>
@@ -446,9 +576,19 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             id="prep-create-plan-btn"
             className="btn-secondary"
             onClick={handleCreatePlan}
-            disabled={!resumeText || isPlanning}
+            disabled={!resumeText || !coverText || isGenerating || packetBusy}
           >
             {isPlanning ? 'Saving Plan...' : '2. Save to Pipeline Plan'}
+          </button>
+
+          <button
+            type="button"
+            id="prep-review-btn"
+            className="btn-secondary"
+            onClick={handleReview}
+            disabled={!createdPlanId || workflowStage !== 'PLAN_CREATED' || isReviewing}
+          >
+            {isReviewing ? 'Recording review…' : 'Record Packet Review'}
           </button>
 
           <button
@@ -456,10 +596,10 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             id="prep-approve-btn"
             className={`btn-secondary ${workflowStage === 'APPROVED' ? 'btn-success' : ''}`}
             onClick={handleApprove}
-            disabled={!createdPlanId || workflowStage === 'APPROVED' || isApproving}
-            title={!createdPlanId ? 'Create a submission plan first' : 'Explicit candidate approval of frozen materials'}
+            disabled={!createdPlanId || workflowStage !== 'REVIEWED' || isApproving}
+            title="Record packet review before authorizing"
           >
-            {isApproving ? 'Approving...' : workflowStage === 'APPROVED' ? '✓ Plan Approved' : '3. Approve Frozen Plan & Materials'}
+            {isApproving ? 'Approving...' : workflowStage === 'APPROVED' ? '✓ Plan Approved' : 'Approve Reviewed Packet'}
           </button>
 
           <button
@@ -491,6 +631,18 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             disabled={!currentJobId || isLoadingReadiness}
           >
             {isLoadingReadiness ? 'Auditing...' : '6. Audit Submission Readiness'}
+          </button>
+
+          <button
+            type="button"
+            id="prep-export-handoff-btn"
+            ref={handoffOpenerRef}
+            className="btn-secondary"
+            onClick={handleExportHandoff}
+            disabled={!currentJobId || isOpeningHandoff}
+            title="Export full manual submission kit with safety gates"
+          >
+            {isOpeningHandoff ? 'Preparing Packet...' : '📦 7. Export Manual Handoff Packet'}
           </button>
         </div>
 
@@ -588,6 +740,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
                 borderRadius: '6px',
                 fontSize: '12px',
                 whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
                 fontFamily: 'monospace',
               }}
             >
@@ -669,7 +822,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             </div>
           )}
 
-          <div style={{ marginTop: '16px' }}>
+          <div className="table-scroll" role="region" aria-label="Submission policy checks" tabIndex={0} style={{ marginTop: '16px' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid var(--jp-border)', textAlign: 'left' }}>
@@ -700,8 +853,22 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         </div>
       )}
 
+      {createdPlanId && frozenAnswers.length > 0 && (
+        <section className="section-card" aria-label="Frozen answers">
+          <h3 className="section-title">Frozen answers</h3>
+          <dl>
+            {frozenAnswers.map(({ question, answer, category }) => (
+              <React.Fragment key={question}>
+                <dt>{question} <span className="badge badge-secondary">{category}</span></dt>
+                <dd>{answer}</dd>
+              </React.Fragment>
+            ))}
+          </dl>
+        </section>
+      )}
+
       {/* Editor Grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginTop: '20px' }}>
+      <div className="prep-materials-grid">
         <div className="section-card">
           <div className="section-header">
             <div>
@@ -714,6 +881,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             className="form-input form-textarea"
             rows={16}
             value={resumeText}
+            readOnly={packetBusy}
             onChange={(e) => handleMaterialChange('resume', e.target.value)}
             placeholder="Click '1. Generate Tailored Draft' or paste your customized resume here..."
           />
@@ -731,6 +899,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             className="form-input form-textarea"
             rows={16}
             value={coverText}
+            readOnly={packetBusy}
             onChange={(e) => handleMaterialChange('cover', e.target.value)}
             placeholder="Click '1. Generate Tailored Draft' or draft your cover letter here..."
           />
@@ -766,6 +935,15 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
           )}
         </div>
       </div>
+
+      {targetHandoffAppId && (
+        <ManualHandoffModal
+          applicationId={targetHandoffAppId}
+          isOpen={isHandoffModalOpen && Boolean(targetHandoffAppId)}
+          onClose={() => setIsHandoffModalOpen(false)}
+          openerRef={handoffOpenerRef}
+        />
+      )}
     </main>
   );
 };

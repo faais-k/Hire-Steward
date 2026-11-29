@@ -10,14 +10,24 @@ import hashlib
 import html
 import json
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Sequence
 
 import httpx
 
 from backend.app.adapters.job_sources import JobSourceAdapter
 from backend.app.adapters.lever import clean_control_characters, html_to_plain_text
+from backend.app.adapters.base import (
+    check_anti_bot_challenge,
+    parse_retry_after,
+    resolve_base_url,
+)
+from backend.app.domain.compensation_provenance import (
+    ASHBY_ORIGIN, capture_ashby_compensation, hosted_posting_id,
+)
 from backend.app.domain.job_posting import (
-    EMPLOYER_HANDLE_PATTERN,
+    ASHBY_HANDLE_PATTERN,
+    AntiBotChallengeError,
     InvalidPaginationBoundsError,
     InvalidPostingPayloadError,
     NormalizedPosting,
@@ -28,24 +38,47 @@ from backend.app.domain.job_posting import (
 )
 
 ASHBY_SOURCE_NAME = "ashby"
+ASHBY_DEFAULT_BASE_URL = ASHBY_ORIGIN
+ASHBY_ENV_VAR = "ASHBY_API_BASE_URL"
 DEFAULT_PAGE_LIMIT = 100
 
 
 class AshbyAdapter(JobSourceAdapter):
     """Adapter for Ashby Public Job Board API."""
 
-    def __init__(self, client: httpx.Client | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.Client | None = None,
+        base_url: str | None = None,
+        *,
+        capture_compensation: bool = False,
+    ) -> None:
         self._client = client
+        self._base_url = resolve_base_url(base_url, ASHBY_ENV_VAR, ASHBY_DEFAULT_BASE_URL)
+        self._board_cache: dict[str, list[Any]] = {}
+        self._compensation_observed_at: dict[str, datetime] = {}
+        self._unambiguous_postings: dict[str, set[str]] = {}
+        self._capture_compensation = capture_compensation and self._base_url == ASHBY_ORIGIN
+
+    def clear_cache(self) -> None:
+        """Clear cached board responses."""
+        self._board_cache.clear()
+        self._compensation_observed_at.clear()
+        self._unambiguous_postings.clear()
 
     @property
     def source_name(self) -> str:
         return ASHBY_SOURCE_NAME
 
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
     def fetch_page(
         self, employer_handle: str, skip: int = 0, limit: int = DEFAULT_PAGE_LIMIT
     ) -> Sequence[Any] | None:
         """Fetch a single page of public job postings from Ashby API."""
-        if not EMPLOYER_HANDLE_PATTERN.match(employer_handle):
+        if not isinstance(employer_handle, str) or not ASHBY_HANDLE_PATTERN.fullmatch(employer_handle):
             raise InvalidPostingPayloadError(
                 f"Invalid employer handle '{employer_handle}'", "INVALID_HANDLE"
             )
@@ -54,7 +87,13 @@ class AshbyAdapter(JobSourceAdapter):
                 "skip must be >= 0 and limit must be > 0", "INVALID_PAGINATION_BOUNDS"
             )
 
-        url = f"https://api.ashbyhq.com/posting-api/job-board/{employer_handle}"
+        if employer_handle in self._board_cache:
+            jobs = self._board_cache[employer_handle]
+            if skip >= len(jobs):
+                return []
+            return jobs[skip : skip + limit]
+
+        url = f"{self._base_url}/posting-api/job-board/{employer_handle}?includeCompensation=true"
         headers = {
             "Accept": "application/json",
             "User-Agent": "Hire-Steward-Discovery/1.0 (+http://127.0.0.1:8000/docs)",
@@ -74,14 +113,14 @@ class AshbyAdapter(JobSourceAdapter):
             )
 
         if resp.status_code == 429:
-            retry_after = None
-            raw_retry = resp.headers.get("Retry-After")
-            if raw_retry and raw_retry.isdigit():
-                retry_after = int(raw_retry)
+            retry_after = parse_retry_after(resp.headers.get("Retry-After"))
             raise SourceRateLimitError(
                 f"Ashby rate limit reached (HTTP 429). Retry after {retry_after}s.",
                 retry_after_seconds=retry_after,
             )
+
+        if resp.status_code == 403:
+            check_anti_bot_challenge(resp, "Ashby")
 
         if resp.status_code == 404:
             return []
@@ -110,6 +149,18 @@ class AshbyAdapter(JobSourceAdapter):
                 "Ashby 'jobs' field is not a list", "INVALID_JOBS_TYPE"
             )
 
+        self._board_cache[employer_handle] = jobs
+        if self._capture_compensation and resp.status_code == 200 and str(data.get("apiVersion")) == "1":
+            self._compensation_observed_at[employer_handle] = datetime.now(timezone.utc)
+            unique_ids: set[str] = set()
+            duplicate_ids: set[str] = set()
+            for job in jobs:
+                if isinstance(job, dict) and (identifier := hosted_posting_id(employer_handle, job.get("jobUrl"))):
+                    if identifier in unique_ids:
+                        duplicate_ids.add(identifier)
+                    unique_ids.add(identifier)
+            self._unambiguous_postings[employer_handle] = unique_ids - duplicate_ids
+
         if skip >= len(jobs):
             return []
 
@@ -119,7 +170,7 @@ class AshbyAdapter(JobSourceAdapter):
         self, employer_handle: str, payload: Any
     ) -> NormalizedPosting:
         """Parse and normalize a single Ashby job posting JSON object."""
-        if not EMPLOYER_HANDLE_PATTERN.match(employer_handle):
+        if not isinstance(employer_handle, str) or not ASHBY_HANDLE_PATTERN.fullmatch(employer_handle):
             raise InvalidPostingPayloadError(
                 f"Invalid employer handle '{employer_handle}'", "INVALID_HANDLE"
             )
@@ -130,7 +181,7 @@ class AshbyAdapter(JobSourceAdapter):
                 "INVALID_PAYLOAD_TYPE",
             )
 
-        raw_id = payload.get("id")
+        raw_id = payload.get("id") or hosted_posting_id(employer_handle, payload.get("jobUrl"))
         if raw_id is None:
             raise InvalidPostingPayloadError("Missing required 'id' field", "MISSING_ID")
         posting_id = str(raw_id).strip()
@@ -181,6 +232,18 @@ class AshbyAdapter(JobSourceAdapter):
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
         source_raw_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        provenance = None
+        observed_at = self._compensation_observed_at.get(employer_handle)
+        if (
+            observed_at is not None and posting_id in self._unambiguous_postings[employer_handle]
+            and any(item is payload for item in self._board_cache[employer_handle])
+        ):
+            if payload.get("isListed") is True:
+                provenance = capture_ashby_compensation(
+                    board=employer_handle, posting_id=posting_id, job_url=canonical_url,
+                    raw_hash=source_raw_hash, title=title, description=description_plain,
+                    compensation=payload.get("compensation"), observed_at=observed_at,
+                )
 
         return NormalizedPosting(
             source=self.source_name,
@@ -203,6 +266,7 @@ class AshbyAdapter(JobSourceAdapter):
             canonical_url=canonical_url,
             apply_url=apply_url,
             source_raw_hash=source_raw_hash,
+            compensation_provenance=provenance,
         )
 
     def parse_listing_page(

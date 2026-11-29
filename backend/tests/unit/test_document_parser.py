@@ -539,6 +539,19 @@ def test_parse_xlsx_multiple_worksheets() -> None:
     assert "AWS Solutions Architect" in res.raw_text
 
 
+def test_xlsx_requires_actual_worksheet_names() -> None:
+    workbook = _build_synthetic_xlsx(sheets={"": [[("Skill", "inlineStr", "A1")]]})
+    with pytest.raises(DocumentParserError):
+        parse_xlsx(workbook)
+
+
+def test_only_real_header_cells_are_citable() -> None:
+    csv_result = parse_csv(b"\nName,\n\nPython,expert,8\n")
+    assert [c["coordinate"] for c in csv_result.metadata["provenance_cells"]] == ["A2", "A4", "B4", "C4"]
+    workbook = _build_synthetic_xlsx(sheets={"Work": [[("Skill", "inlineStr", "C1")]]})
+    assert [c["coordinate"] for c in parse_xlsx(workbook).metadata["provenance_cells"]] == ["C1"]
+
+
 def test_parse_xlsx_corrupted_zip() -> None:
     bad_bytes = b"PK\x03\x04corrupted non-zip payload"
     with pytest.raises(DocumentParserError) as exc_info:

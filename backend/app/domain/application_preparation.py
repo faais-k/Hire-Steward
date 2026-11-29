@@ -104,6 +104,7 @@ class ApplicationDraft(BaseModel):
     evidence_gaps: list[EvidenceGap]
     unreviewed_claims: list[TailoredClaim]
     conflicted_claims: list[TailoredClaim]
+    fact_hashes: dict[str, str] = Field(default_factory=dict, exclude=True)
 
     draft_explanation: str
     heuristic_notice: str
@@ -585,6 +586,12 @@ def build_application_draft(
 
     # 6. Collect unreviewed claims and conflicted claims
     unreviewed_claims = [c for c in resume_claims if c.is_unreviewed]
+    cited_fact_ids = {claim.fact_id for claim in resume_claims}
+    cited_fact_ids.update(claim.fact_id for requirement in addressed_requirements for claim in requirement.supporting_claims)
+    for fact_type in (FactType.EMPLOYMENT.value, FactType.PROJECT.value):
+        first = next((item for item in usable_evidence if item.fact_type == fact_type), None)
+        if first:
+            cited_fact_ids.add(first.fact_id)
 
     conflicted_claims = [
         TailoredClaim(
@@ -625,6 +632,10 @@ def build_application_draft(
         evidence_gaps=evidence_gaps,
         unreviewed_claims=unreviewed_claims,
         conflicted_claims=conflicted_claims,
+        fact_hashes={
+            item.fact_id: item.value_hash for item in usable_evidence
+            if item.value_hash is not None and item.fact_id in cited_fact_ids
+        },
         draft_explanation=" ".join(explanation_parts),
         heuristic_notice=(
             "Evidence Grounding Invariant: This application material is generated deterministically from candidate "

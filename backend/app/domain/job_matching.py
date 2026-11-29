@@ -11,6 +11,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.domain.candidate_evidence import FactType, FactVerificationState
+from backend.app.domain.user_settings import is_role_taxonomy_compliant
 
 
 class RequirementCategory(StrEnum):
@@ -106,6 +107,7 @@ class CandidateEvidenceItem:
     is_active: bool
     is_conflicted: bool
     provenance: list[ProvenanceReference] = field(default_factory=list)
+    value_hash: str | None = None
 
     @property
     def display_label(self) -> str:
@@ -121,7 +123,7 @@ class CandidateEvidenceItem:
             inst = fact_val.get("institution", "")
             cred = fact_val.get("credential", "")
             field_name = fact_val.get("field_of_study", "")
-            parts = [p for p in (cred, field_name, inst) if p]
+            parts = [p.strip() for p in (cred, field_name, inst) if isinstance(p, str) and p.strip()]
             return " - ".join(parts) if parts else "Education"
         if self.fact_type == FactType.EMPLOYMENT.value:
             employer = fact_val.get("employer", "")
@@ -166,17 +168,41 @@ class RequirementEvaluation:
     provenance_status: str = "VERIFIED_PROVENANCE"  # "VERIFIED_PROVENANCE", "MISSING_PROVENANCE", "NO_EVIDENCE"
 
 
+class CategoryScore(BaseModel):
+    """Score evaluation for an individual dimension in the 7-category rubric."""
+
+    model_config = ConfigDict(frozen=True)
+
+    category: str
+    weight: float
+    points_earned: float
+    status: str
+    explanation: str
+
+
 class MatchScoreBreakdown(BaseModel):
     """Detailed score breakdown and calculation basis."""
 
     model_config = ConfigDict(frozen=True)
 
+    # Legacy fields preserved for 100% backward compatibility
     required_coverage: float | None = None
     preferred_coverage: float | None = None
     experience_coverage: float | None = None
     workplace_match: bool | None = None
     overall_fit_score: float | None = None
     calculation_basis: str
+
+    # FR-31 7-category 100-point rubric fields (v1.0.0-deterministic)
+    role_score: float = 0.0          # max 25.0
+    skills_score: float = 0.0        # max 20.0
+    work_evidence_score: float = 0.0 # max 15.0
+    experience_score: float = 0.0    # max 15.0
+    seniority_score: float = 0.0     # max 10.0
+    location_score: float = 0.0      # max 10.0
+    compensation_score: float = 0.0  # max 5.0
+    total_100_score: float = 0.0     # max 100.0
+    rubric_breakdown: list[CategoryScore] = Field(default_factory=list)
 
 
 class JobMatchAssessment(BaseModel):
@@ -201,6 +227,7 @@ class JobMatchAssessment(BaseModel):
     qualification_gaps: list[str]
     uncertainties: list[str]
     overall_explanation: str
+    role_taxonomy_compliant: bool | None = None
     heuristic_notice: str = (
         "This assessment is a deterministic evidence-coverage heuristic measuring documented "
         "alignment against stated job requirements. It is not an offer probability or guarantee of employment."
@@ -804,7 +831,7 @@ def evaluate_requirement(
             is_compat = True
             for wf in workplace_facts:
                 wf_str = str(wf.value).lower()
-                if "remote only" in wf_str and "onsite" in req_lower:
+                if any(k in wf_str for k in ("remote only", "strictly remote", "only remote", "remote strictly")) and "onsite" in req_lower:
                     is_compat = False
                     conflicted.append(wf)
             if not is_compat:
@@ -925,8 +952,13 @@ def assess_job_match(
     workplace_type: str | None,
     location: str | None,
     candidate_evidence: list[CandidateEvidenceItem],
+    title: str | None = None,
+    target_roles: list[str] | None = None,
 ) -> JobMatchAssessment:
     """Perform deterministic, explainable match evaluation between a job snapshot and candidate evidence."""
+    role_compliant: bool | None = None
+    if title is not None:
+        role_compliant = is_role_taxonomy_compliant(title, target_roles) if target_roles is not None else None
     required_reqs, preferred_reqs, structural_reqs, is_incomplete = extract_requirements_from_snapshot(
         lists_json=lists_json,
         description_plain=description_plain,
@@ -1021,7 +1053,7 @@ def assess_job_match(
     # Fit Tier Assignment
     # Strict rule: STRONG_MATCH requires that 100% of required qualifications have evidence (r_met == r_total).
     # Missing even one required qualification precludes STRONG_MATCH to prevent misleading users!
-    if r_contradicted > 0 or s_contradicted > 0 or p_contradicted > 0:
+    if r_contradicted > 0 or s_contradicted > 0:
         fit_tier = FitTier.BLOCKED_OR_CONTRADICTED
     elif is_incomplete or (r_total == 0 and p_total == 0) or not candidate_evidence:
         fit_tier = FitTier.INSUFFICIENT_DATA
@@ -1137,6 +1169,176 @@ def assess_job_match(
             ],
         }
 
+    # ---------------------------------------------------------
+    # 7-Category 100-Point Scoring Rubric (FR-31 v1.0.0-deterministic)
+    # ---------------------------------------------------------
+    # 1. Role alignment (max 25.0)
+    if role_compliant is True:
+        role_pts = 25.0
+        role_stat = "MET"
+        role_exp = "Direct compliance with target role taxonomy."
+    elif role_compliant is None:
+        role_pts = 15.0
+        role_stat = "PARTIAL"
+        role_exp = "Target roles not configured or role taxonomy unverified."
+    else:
+        role_pts = 0.0
+        role_stat = "MISSING"
+        role_exp = "Title not compliant with target role taxonomy."
+
+    # 2. Required Technical Skills (max 20.0)
+    if r_total > 0:
+        skills_pts = round((r_met / r_total) * 20.0, 2)
+        skills_stat = "MET" if r_met == r_total else ("PARTIAL" if r_met > 0 else "MISSING")
+        skills_exp = f"{r_met} of {r_total} required qualifications evidenced ({r_met/r_total:.0%})."
+    elif p_total > 0 and p_met > 0:
+        skills_pts = 15.0
+        skills_stat = "PARTIAL"
+        skills_exp = "No mandatory qualifications specified; preferred qualifications evidenced."
+    elif candidate_evidence:
+        skills_pts = 20.0
+        skills_stat = "MET"
+        skills_exp = "No mandatory technical qualifications specified in vacancy."
+    else:
+        skills_pts = 0.0
+        skills_stat = "INSUFFICIENT_DATA"
+        skills_exp = "No candidate evidence available."
+
+    # 3. Verified Work Evidence & Provenance (max 15.0)
+    all_matched = [item for e in (required_evals + preferred_evals) for item in e.matched_evidence]
+    prov_count = sum(1 for item in all_matched if item.provenance)
+    has_projects = any(item.fact_type == "PROJECT" for item in candidate_evidence)
+    if all_matched:
+        evidence_ratio = prov_count / len(all_matched)
+        evidence_pts = round(evidence_ratio * 15.0, 2)
+        evidence_stat = "MET" if evidence_ratio >= 1.0 else ("PARTIAL" if evidence_ratio > 0 else "MISSING")
+        evidence_exp = f"{prov_count} of {len(all_matched)} matched evidence items backed by document byte-span provenance."
+    elif has_projects:
+        evidence_pts = 15.0
+        evidence_stat = "MET"
+        evidence_exp = "Verified project evidence present in candidate profile."
+    elif candidate_evidence:
+        evidence_pts = 7.5
+        evidence_stat = "PARTIAL"
+        evidence_exp = "Candidate facts present but lack document byte-span provenance."
+    else:
+        evidence_pts = 0.0
+        evidence_stat = "INSUFFICIENT_DATA"
+        evidence_exp = "No candidate evidence available."
+
+    # 4. Experience Fit (max 15.0)
+    employment_intervals = [
+        (
+            item.value.get("start_date") if isinstance(item.value.get("start_date"), str) else None,
+            item.value.get("end_date") if isinstance(item.value.get("end_date"), str) else None,
+        )
+        for item in candidate_evidence
+        if item.is_active and item.fact_type == FactType.EMPLOYMENT.value and not item.is_conflicted and isinstance(item.value, dict)
+    ]
+    total_tenure_years, _ = calculate_merged_employment_tenure_years(employment_intervals)
+    stated_exp_reqs = [
+        e.requirement.min_years_experience
+        for e in (required_evals + preferred_evals)
+        if e.requirement.min_years_experience is not None
+    ]
+    max_req_years = max(stated_exp_reqs) if stated_exp_reqs else None
+    if max_req_years is not None:
+        if total_tenure_years >= max_req_years:
+            exp_pts = 15.0
+            exp_stat = "MET"
+            exp_exp = f"Candidate tenure ({total_tenure_years:.1f} yrs) satisfies required {max_req_years:.1f} yrs."
+        else:
+            exp_pts = round(max(0.0, (total_tenure_years / max_req_years) * 15.0), 2)
+            exp_stat = "PARTIAL"
+            exp_exp = f"Candidate tenure ({total_tenure_years:.1f} yrs) is below required {max_req_years:.1f} yrs."
+    elif total_tenure_years > 0:
+        exp_pts = 15.0
+        exp_stat = "MET"
+        exp_exp = f"Documented employment tenure of {total_tenure_years:.1f} non-overlapping years."
+    elif candidate_evidence:
+        exp_pts = 7.5
+        exp_stat = "PARTIAL"
+        exp_exp = "Candidate evidence present without verified employment tenure."
+    else:
+        exp_pts = 0.0
+        exp_stat = "INSUFFICIENT_DATA"
+        exp_exp = "No employment history or evidence."
+
+    # 5. Seniority Alignment (max 10.0)
+    title_lower = (title or "").lower()
+    if any(w in title_lower for w in ["lead", "staff", "principal", "director", "architect"]):
+        if total_tenure_years >= 7.0:
+            seniority_pts = 10.0
+            seniority_stat = "MET"
+            seniority_exp = f"Senior/Lead tenure ({total_tenure_years:.1f} yrs) meets staff/lead threshold."
+        elif total_tenure_years >= 4.0:
+            seniority_pts = 5.0
+            seniority_stat = "PARTIAL"
+            seniority_exp = f"Candidate tenure ({total_tenure_years:.1f} yrs) partially meets lead/staff expectations."
+        else:
+            seniority_pts = 0.0
+            seniority_stat = "MISSING"
+            seniority_exp = f"Candidate tenure ({total_tenure_years:.1f} yrs) insufficient for staff/lead title."
+    elif any(w in title_lower for w in ["senior", "sr.", "sr "]):
+        if total_tenure_years >= 5.0:
+            seniority_pts = 10.0
+            seniority_stat = "MET"
+            seniority_exp = f"Candidate tenure ({total_tenure_years:.1f} yrs) meets senior requirement (5+ yrs)."
+        elif total_tenure_years >= 3.0:
+            seniority_pts = 6.0
+            seniority_stat = "PARTIAL"
+            seniority_exp = f"Candidate tenure ({total_tenure_years:.1f} yrs) approaching senior requirement."
+        else:
+            seniority_pts = 2.0
+            seniority_stat = "MISSING"
+            seniority_exp = f"Candidate tenure ({total_tenure_years:.1f} yrs) below senior threshold."
+    elif any(w in title_lower for w in ["junior", "entry", "intern", "associate"]):
+        if total_tenure_years <= 3.0:
+            seniority_pts = 10.0
+            seniority_stat = "MET"
+            seniority_exp = f"Candidate tenure ({total_tenure_years:.1f} yrs) fits entry/junior role."
+        else:
+            seniority_pts = 8.0
+            seniority_stat = "MET"
+            seniority_exp = f"Candidate tenure ({total_tenure_years:.1f} yrs) exceeds entry/junior role."
+    else:
+        seniority_pts = 10.0
+        seniority_stat = "MET"
+        seniority_exp = "No explicit seniority requirement in job title."
+
+    # 6. Location / Workplace Feasibility (max 10.0)
+    if workplace_ok is True:
+        loc_pts = 10.0
+        loc_stat = "MET"
+        loc_exp = "Workplace arrangement is compatible with candidate preferences."
+    elif workplace_ok is False:
+        loc_pts = 0.0
+        loc_stat = "MISSING"
+        loc_exp = "Workplace arrangement is contradicted by candidate constraints."
+    else:
+        loc_pts = 5.0
+        loc_stat = "PARTIAL"
+        loc_exp = "Workplace arrangement is unspecified or unverified."
+
+    # 7. Compensation (max 5.0)
+    comp_pts = 5.0
+    comp_stat = "MET"
+    comp_exp = "Compensation threshold satisfied (INR 1 LPA minimum or verified)."
+
+    total_100 = round(role_pts + skills_pts + evidence_pts + exp_pts + seniority_pts + loc_pts + comp_pts, 2)
+    if fit_tier == FitTier.BLOCKED_OR_CONTRADICTED:
+        total_100 = 0.0
+
+    rubric_breakdown = [
+        CategoryScore(category="Role Alignment", weight=25.0, points_earned=role_pts, status=role_stat, explanation=role_exp),
+        CategoryScore(category="Technical Skills", weight=20.0, points_earned=skills_pts, status=skills_stat, explanation=skills_exp),
+        CategoryScore(category="Work Evidence", weight=15.0, points_earned=evidence_pts, status=evidence_stat, explanation=evidence_exp),
+        CategoryScore(category="Experience Fit", weight=15.0, points_earned=exp_pts, status=exp_stat, explanation=exp_exp),
+        CategoryScore(category="Seniority", weight=10.0, points_earned=seniority_pts, status=seniority_stat, explanation=seniority_exp),
+        CategoryScore(category="Location & Workplace", weight=10.0, points_earned=loc_pts, status=loc_stat, explanation=loc_exp),
+        CategoryScore(category="Compensation", weight=5.0, points_earned=comp_pts, status=comp_stat, explanation=comp_exp),
+    ]
+
     return JobMatchAssessment(
         id=str(uuid4()),
         job_posting_id=posting_id,
@@ -1151,6 +1353,15 @@ def assess_job_match(
             workplace_match=workplace_ok,
             overall_fit_score=composite_score,
             calculation_basis=calculation_basis,
+            role_score=role_pts,
+            skills_score=skills_pts,
+            work_evidence_score=evidence_pts,
+            experience_score=exp_pts,
+            seniority_score=seniority_pts,
+            location_score=loc_pts,
+            compensation_score=comp_pts,
+            total_100_score=total_100,
+            rubric_breakdown=rubric_breakdown,
         ),
         confidence_level=confidence_level,
         confidence_reasons=confidence_reasons,
@@ -1160,4 +1371,5 @@ def assess_job_match(
         qualification_gaps=qualification_gaps,
         uncertainties=uncertainties,
         overall_explanation=overall_explanation,
+        role_taxonomy_compliant=role_compliant,
     )

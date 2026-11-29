@@ -159,6 +159,18 @@ The first lock check using uv's default cache failed because this restricted wor
 
 Run fast tests with `uv run --locked pytest -m "not postgres" -q`. Run PostgreSQL tests only after preparing a dedicated `jobpilot_test` database with `JOBPILOT_TEST_DATABASE_URL` set: `uv run --locked pytest -m postgres -q`. GitHub Actions runs the full suite against its own health-checked PostgreSQL 17.11 service; the `f47b9d1` result is recorded above. Local Compose results must still be recorded separately if/when run.
 
+### Local feedback and the FR-46 timing gate
+
+For a quick check of compensation policy, hybrid ranking and recovery target isolation, run:
+
+```powershell
+uv run --offline --locked --no-env-file pytest backend/tests/unit/test_compensation_policy.py backend/tests/unit/test_hybrid_matching.py backend/tests/unit/test_recovery_target_isolation.py -q
+```
+
+Measure the pinned selection and the full offline suite sequentially on the Windows reference host with other suites idle. FR-46 requires command wall times under 15 seconds and 240 seconds respectively, zero failures, and separate passes for service-only skips. The full suite exercises migrations, cryptography and loopback transports. [Approved timing decision](codex-execution/FR-46-PROPOSAL.md).
+
+The cached SQLite fixture clones a migrated schema into a new database for each caller. Worker tests that require independent connections use a file clone. An alternating measurement on the approval migration measured medians of 412.181 ms for a full migration, 3.857 ms for a memory clone and 17.323 ms for a file clone. Direct migration tests remain in the suite. Full-suite profiles also include real API requests, Chroma initialization and subprocess reopen, and password derivation in backup tests. Use `--durations=20` with the complete selection to record changes without altering coverage.
+
 ## 6. Gold datasets
 
 Create a versioned fixture set, with personal information removed or synthetic where possible:

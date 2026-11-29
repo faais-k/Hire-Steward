@@ -4,20 +4,18 @@ import io
 from pathlib import Path
 import shutil
 import tempfile
+from urllib.parse import quote
 from uuid import uuid4
 import zipfile
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
 from backend.tests.unit.test_document_parser import _build_synthetic_xlsx
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 def local_headers() -> dict[str, str]:
@@ -26,15 +24,7 @@ def local_headers() -> dict[str, str]:
 
 @pytest.fixture
 def client(tmp_path: Path):
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False, "autocommit": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = Path(tempfile.gettempdir()) / "hire-steward-parser-tests" / uuid4().hex
     settings = EvidenceSettings(storage_root=storage_root)
@@ -69,6 +59,43 @@ def test_resume_parser_creates_document_and_extracts_sections_without_auto_facts
 
     exp_sec = next(s for s in data["sections"] if s.get("heading") == "Experience")
     assert exp_sec["suggested_fact_type"] == "EMPLOYMENT"
+
+
+def test_unicode_filename_round_trips_through_both_artifact_downloads(client: TestClient):
+    filename = "履歴書.txt"
+    original = b"Python evidence\r\n"
+    uploaded = client.post(
+        "/api/v1/profile/parse-document",
+        headers={**local_headers(), "x-filename": "resume.txt", "x-filename-utf8": f"UTF-8''{quote(filename)}"},
+        content=original,
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    parsed = uploaded.json()
+    assert parsed["filename"] == filename
+    path = f"/api/v1/profile/documents/{parsed['document_id']}/versions/{parsed['document_version_id']}"
+    for endpoint, disposition, suffix in (
+        ("original", "attachment", ""),
+        ("text-artifact", "inline", ".txt"),
+    ):
+        downloaded = client.get(f"{path}/{endpoint}")
+        assert downloaded.status_code == 200
+        header = downloaded.headers["Content-Disposition"]
+        assert header.startswith(f'{disposition}; filename="')
+        assert header.isascii()
+        assert header.endswith(f"filename*=UTF-8''{quote(filename + suffix)}")
+        assert downloaded.content == (original if endpoint == "original" else b"Python evidence\n")
+
+
+@pytest.mark.parametrize("filename", ["UTF-8''%XX.txt", "UTF-8''%FF.txt", "UTF-8''%00.txt", "utf16.txt", ""])
+def test_bad_extended_filename_is_rejected_before_storing_a_document(client: TestClient, filename):
+    response = client.post(
+        "/api/v1/profile/parse-document",
+        headers={**local_headers(), "x-filename": "resume.txt", "x-filename-utf8": filename},
+        content=b"Python",
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": "INVALID_DOCUMENT_FILENAME"}
+    assert client.get("/api/v1/documents").json() == []
 
 
 def test_streaming_body_size_limit_enforced(client: TestClient):
@@ -302,6 +329,50 @@ def test_xlsx_upload_dual_blob_storage_and_fact_mapping_unreviewed(client: TestC
     )
     assert map_resp.status_code == 201, map_resp.text
     assert map_resp.json()["verification_state"] == "UNREVIEWED"
+
+
+@pytest.mark.parametrize("extension", ["csv", "xlsx", "txt"])
+def test_reopen_fact_source_returns_exact_snippet_and_cells(client: TestClient, extension: str):
+    word = "日本語"
+    if extension == "csv":
+        body = f"Language,Skill\n\n{word},{word}\n".encode()
+    elif extension == "xlsx":
+        rows = [[("Skill", "inlineStr", "B1")], [(word, "inlineStr", "B2")]]
+        body = _build_synthetic_xlsx(sheets={"First": rows, "History": rows})
+    else:
+        body = f"{word} and {word}".encode()
+
+    upload = client.post("/api/v1/profile/parse-document", content=body,
+                         headers={**local_headers(), "x-filename": f"history.{extension}"})
+    assert upload.status_code == 200, upload.text
+    version = upload.json()
+    start = version["raw_text"].encode().rindex(word.encode())
+    mapped = client.post("/api/v1/profile/map-fact", headers=local_headers(), json={
+        "document_version_id": version["document_version_id"], "fact_type": "SKILL",
+        "section_text": word, "excerpt": word, "byte_start": start, "byte_end": start + len(word.encode()),
+    })
+    assert mapped.status_code == 201, mapped.text
+    response = client.get(f"/api/v1/facts/{mapped.json()['fact_id']}/provenance?include_source=true")
+    assert response.status_code == 200, response.text
+    source = response.json()[0]
+    assert source["snippet"] == word
+    assert source["cells"] == ({
+        "csv": [{"sheet_name": None, "row_index": 3, "column_index": 2, "cell_reference": "B3"}],
+        "xlsx": [{"sheet_name": "History", "row_index": 2, "column_index": 2, "cell_reference": "B2"}],
+        "txt": [],
+    }[extension])
+
+
+def test_generated_csv_row_label_cannot_be_cited_as_a_source_cell(client: TestClient):
+    upload = client.post("/api/v1/profile/parse-document", content=b"Skill\nPython\n",
+                         headers={**local_headers(), "x-filename": "skills.csv"}).json()
+    start = upload["raw_text"].index("Skill: ")
+    mapped = client.post("/api/v1/profile/map-fact", headers=local_headers(), json={
+        "document_version_id": upload["document_version_id"], "fact_type": "SKILL",
+        "section_text": "Skill", "excerpt": "Skill", "byte_start": start, "byte_end": start + 5,
+    })
+    assert mapped.status_code == 422
+    assert client.get("/api/v1/facts").json() == []
 
 
 def test_csv_and_xlsx_parse_error_transaction_rollback(client: TestClient):

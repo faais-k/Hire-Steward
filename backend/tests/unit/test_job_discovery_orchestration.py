@@ -8,11 +8,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 from backend.app.adapters.job_sources import FixtureJobSourceAdapter
 from backend.app.adapters.lever import LeverPostingsAdapter
@@ -36,12 +34,14 @@ from backend.app.domain.job_posting import (
     SourceCapabilityStatus,
     SourceGloballyDisabledError,
     SourceNotApprovedError,
+    SourceRateLimitError,
     SourceTermsReviewStaleError,
     SubscriptionDisabledError,
 )
 from backend.app.services.job_discovery import (
     begin_discovery_run,
     create_employer_subscription,
+    fail_discovery_run,
     orchestrate_discovery_run,
     verify_source_authorization_gate,
 )
@@ -57,15 +57,7 @@ def load_fixture(name: str):
 @pytest.fixture
 def sqlite_session():
     """Provides an isolated in-memory SQLite database upgraded via Alembic migrations."""
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
 
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     session = session_factory()
@@ -514,6 +506,91 @@ def test_orchestrate_discovery_run_page_failure_preserves_page1_and_checkpoint_i
     assert checkpoint.consecutive_failure_count == 0
 
 
+def test_rate_limited_scan_resumes_saved_offset_without_retiring_unseen_jobs(sqlite_session: Session) -> None:
+    _setup_approved_source(sqlite_session, "fixture_lever")
+    sub = create_employer_subscription(sqlite_session, "fixture_lever", "example-corp")
+    sub_id = sub.id
+    parser = LeverPostingsAdapter(source_name="fixture_lever")
+    records = [
+        {
+            "id": posting_id,
+            "text": f"Role {posting_id}",
+            "hostedUrl": f"https://jobs.lever.co/example-corp/{posting_id}",
+        }
+        for posting_id in ("previous", "first", "second")
+    ]
+    initial = FixtureJobSourceAdapter("fixture_lever", delegate_adapter=parser, records=records[:1])
+    assert orchestrate_discovery_run(sqlite_session, sub_id, initial).status == DiscoveryRunStatus.SUCCEEDED
+    previously_seen = sqlite_session.scalar(select(JobPosting).where(JobPosting.posting_id == "previous"))
+    previously_seen.consecutive_misses_count = 1
+    previously_seen.last_observed_at = datetime.now(timezone.utc) - timedelta(days=31)
+    sqlite_session.commit()
+
+    class OneRequestPerWindowAdapter(FixtureJobSourceAdapter):
+        def __init__(self) -> None:
+            super().__init__("fixture_lever", delegate_adapter=parser, records=records[1:])
+            self.offsets: list[int] = []
+
+        def fetch_page(self, employer_handle: str, skip: int, limit: int):
+            self.offsets.append(skip)
+            if len(self.offsets) > 1:
+                raise SourceRateLimitError("Synthetic provider pause", retry_after_seconds=60)
+            return super().fetch_page(employer_handle, skip, limit)
+
+    first_window = OneRequestPerWindowAdapter()
+    first = orchestrate_discovery_run(sqlite_session, sub_id, first_window, page_limit=1)
+    assert first.error_code == "RATE_LIMIT_EXCEEDED"
+    assert first.items_seen == 1
+    assert first_window.offsets == [0, 1]
+
+    second_window = OneRequestPerWindowAdapter()
+    second = orchestrate_discovery_run(sqlite_session, sub_id, second_window, page_limit=1)
+    assert second_window.offsets == [1, 2]
+    assert second.error_code == "RATE_LIMIT_EXCEEDED"
+    assert second.retry_after_seconds == 60
+    assert second.items_seen == 2
+
+    final_window = OneRequestPerWindowAdapter()
+    complete = orchestrate_discovery_run(sqlite_session, sub_id, final_window, page_limit=1)
+    assert final_window.offsets == [2]
+    assert complete.status == DiscoveryRunStatus.SUCCEEDED
+    assert complete.items_seen == 2
+    assert complete.items_new == 2
+    assert complete.pages_processed == 2
+    assert first.run_id == second.run_id == complete.run_id
+    sqlite_session.refresh(previously_seen)
+    assert previously_seen.consecutive_misses_count == 1
+    assert previously_seen.lifecycle_status == PostingLifecycleStatus.ACTIVE
+
+
+@pytest.mark.parametrize("superseded", ["age", "page-size", "newer-attempt"])
+def test_throttled_cursor_is_ignored_when_no_longer_eligible(sqlite_session: Session, superseded: str) -> None:
+    _setup_approved_source(sqlite_session)
+    sub = create_employer_subscription(sqlite_session, "fixture_ats", "example-corp")
+    run, token = begin_discovery_run(sqlite_session, sub.id, page_limit=1)
+    run.items_seen_count = 1
+    if superseded == "age":
+        run.started_at = datetime.now(timezone.utc) - timedelta(hours=25)
+    fail_discovery_run(sqlite_session, sub.id, run.id, token, "RATE_LIMIT_EXCEEDED", mutate_checkpoint=False)
+    sqlite_session.commit()
+
+    if superseded == "newer-attempt":
+        newer, newer_token = begin_discovery_run(sqlite_session, sub.id, page_limit=1)
+        fail_discovery_run(sqlite_session, sub.id, newer.id, newer_token, "HTTP_500", mutate_checkpoint=False)
+        sqlite_session.commit()
+
+    fresh, token = begin_discovery_run(
+        sqlite_session, sub.id,
+        page_limit=2 if superseded == "page-size" else 1,
+        resume_max_pages=50,
+    )
+    assert token is not None
+    assert fresh.id != run.id
+    assert fresh.current_skip == 0
+    assert fresh.items_seen_count == 0
+    assert run.status == DiscoveryRunStatus.FAILED
+
+
 def test_orchestrate_discovery_run_detects_pagination_cycle(sqlite_session: Session) -> None:
     _setup_approved_source(sqlite_session, "fixture_lever")
     sub = create_employer_subscription(sqlite_session, "fixture_lever", "example-corp")
@@ -637,6 +714,24 @@ def test_orchestrate_discovery_run_rejected_for_needs_review_source(
 
     with pytest.raises(SourceNotApprovedError):
         orchestrate_discovery_run(sqlite_session, sub.id, adapter)
+
+
+def test_provider_denial_pauses_source_even_after_lease_takeover(sqlite_session):
+    source = _setup_approved_source(sqlite_session, "late_denial")
+    subscription = create_employer_subscription(sqlite_session, source.source_name, "example-corp")
+    run, initial_token = begin_discovery_run(sqlite_session, subscription.id)
+    subscription.lease_token = "replacement"
+    sqlite_session.commit()
+
+    fail_discovery_run(
+        sqlite_session, subscription.id, run.id, initial_token, "MANUAL_ACTION_REQUIRED",
+    )
+    sqlite_session.commit()
+    sqlite_session.expire_all()
+
+    assert sqlite_session.get(JobSource, source.source_name).is_enabled is False
+    assert sqlite_session.get(EmployerSubscription, subscription.id).lease_token == "replacement"
+    assert sqlite_session.get(DiscoveryRun, run.id).status == DiscoveryRunStatus.RUNNING
 
 
 def test_orchestrate_discovery_run_rejected_for_stale_terms_review(

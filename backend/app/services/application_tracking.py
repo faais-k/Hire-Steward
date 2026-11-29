@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import (
@@ -41,6 +41,14 @@ from backend.app.domain.application_tracking import (
     validate_status_transition,
     verify_snapshot_hashes,
 )
+
+
+def _schedule_time_in_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def _resolve_job_posting(session: Session, posting_identifier: str) -> JobPosting:
@@ -86,7 +94,7 @@ def save_or_track_job(
         job_posting_id=posting.id,
         status=request.initial_status.value,
         notes=request.notes,
-        follow_up_deadline=request.follow_up_deadline,
+        follow_up_deadline=_schedule_time_in_utc(request.follow_up_deadline),
         last_status_change_at=now,
         version=1,
     )
@@ -161,6 +169,44 @@ def list_tracked_applications(
     return views
 
 
+def application_can_be_confirmed(application: TrackedApplication) -> bool:
+    return (
+        application.status in {ApplicationStatus.SAVED, ApplicationStatus.PREPARING, ApplicationStatus.READY_FOR_REVIEW}
+        and application.applied_at is None
+        and application.submitted_resume_snapshot is None
+        and application.submitted_cover_letter_snapshot is None
+    )
+
+
+def update_current_application(
+    session: Session,
+    application: TrackedApplication,
+    **changes: Any,
+) -> None:
+    """Advance the version only while the application still matches the loaded record."""
+    application_id = application.id
+    version = application.version
+    updated = session.scalar(
+        update(TrackedApplication)
+        .where(
+            TrackedApplication.id == application_id,
+            TrackedApplication.version == version,
+            TrackedApplication.status == application.status,
+            TrackedApplication.applied_at.is_not_distinct_from(application.applied_at),
+        )
+        .values(**changes, version=version + 1)
+        .returning(TrackedApplication.version)
+    )
+    if updated is None:
+        current_version = session.scalar(
+            select(TrackedApplication.version).where(TrackedApplication.id == application_id)
+        )
+        session.rollback()
+        if current_version is None:
+            raise ApplicationNotFoundError(application_id)
+        raise ConcurrencyConflictError(version, current_version)
+
+
 def transition_application_status(
     session: Session,
     application_id: str,
@@ -190,10 +236,10 @@ def transition_application_status(
             )
 
         validate_status_transition(current_status, target_status)
+        update_current_application(session, app)
         now = datetime.now(timezone.utc)
         app.status = target_status
         app.last_status_change_at = now
-        app.version += 1
 
         history = ApplicationStatusHistory(
             application_id=app.id,
@@ -240,20 +286,7 @@ def confirm_application_submission(
 
     if (
         app.status == ApplicationStatus.APPLIED.value
-        or app.submitted_resume_snapshot is not None
-        or app.submitted_cover_letter_snapshot is not None
-    ):
-        raise AlreadySubmittedError(application_id)
-
-    if app.status not in (
-        ApplicationStatus.SAVED.value,
-        ApplicationStatus.PREPARING.value,
-        ApplicationStatus.READY_FOR_REVIEW.value,
-    ):
-        raise InvalidStateTransitionError(app.status, ApplicationStatus.APPLIED.value)
-
-    if (
-        app.status == ApplicationStatus.APPLIED.value
+        or app.applied_at is not None
         or app.submitted_resume_snapshot is not None
         or app.submitted_cover_letter_snapshot is not None
     ):
@@ -267,7 +300,18 @@ def confirm_application_submission(
         raise InvalidStateTransitionError(app.status, ApplicationStatus.APPLIED.value)
 
     validate_status_transition(app.status, ApplicationStatus.APPLIED)
+    resume = cover_letter = None
+    if not request.record_without_materials:
+        resume = request.resume_markdown if request.resume_markdown is not None else app.reviewed_resume_markdown
+        cover_letter = (
+            request.cover_letter_markdown
+            if request.cover_letter_markdown is not None
+            else app.reviewed_cover_letter_markdown
+        )
+        if not (resume or cover_letter or (request.notes and request.notes.strip())):
+            raise InvalidStateTransitionError(app.status, ApplicationStatus.APPLIED.value)
 
+    update_current_application(session, app)
     now = datetime.now(timezone.utc)
     applied_time = request.applied_at or now
 
@@ -276,34 +320,18 @@ def confirm_application_submission(
     app.applied_at = applied_time
     app.last_status_change_at = now
 
-    if request.resume_markdown is not None:
-        app.submitted_resume_snapshot = request.resume_markdown
-        app.submitted_resume_sha256 = compute_content_sha256(request.resume_markdown)
-    elif app.reviewed_resume_markdown is not None:
-        app.submitted_resume_snapshot = app.reviewed_resume_markdown
-        app.submitted_resume_sha256 = compute_content_sha256(app.reviewed_resume_markdown)
-
-    if request.cover_letter_markdown is not None:
-        app.submitted_cover_letter_snapshot = request.cover_letter_markdown
-        app.submitted_cover_letter_sha256 = compute_content_sha256(request.cover_letter_markdown)
-    elif app.reviewed_cover_letter_markdown is not None:
-        app.submitted_cover_letter_snapshot = app.reviewed_cover_letter_markdown
-        app.submitted_cover_letter_sha256 = compute_content_sha256(app.reviewed_cover_letter_markdown)
-
-    if not app.submitted_resume_snapshot and not app.submitted_cover_letter_snapshot:
-        if not (request.notes and request.notes.strip()):
-            raise InvalidStateTransitionError(
-                app.status,
-                ApplicationStatus.APPLIED.value,
-            )
+    if resume is not None:
+        app.submitted_resume_snapshot = resume
+        app.submitted_resume_sha256 = compute_content_sha256(resume)
+    if cover_letter is not None:
+        app.submitted_cover_letter_snapshot = cover_letter
+        app.submitted_cover_letter_sha256 = compute_content_sha256(cover_letter)
 
     if request.notes:
         if app.notes:
             app.notes = f"{app.notes}\n\n[Submission Note: {request.notes}]"
         else:
             app.notes = request.notes
-
-    app.version += 1
 
     details = []
     if app.submitted_resume_sha256:
@@ -350,6 +378,7 @@ def mark_application_reviewed(
     if request.expected_version is not None and app.version != request.expected_version:
         raise ConcurrencyConflictError(request.expected_version, app.version)
 
+    update_current_application(session, app)
     now = datetime.now(timezone.utc)
     current_status = app.status
 
@@ -385,7 +414,6 @@ def mark_application_reviewed(
         )
         session.add(history)
 
-    app.version += 1
     session.commit()
     session.refresh(app)
     return app
@@ -398,23 +426,20 @@ def update_application_details(
 ) -> TrackedApplication:
     """Update user notes, follow-up deadlines, or next interview schedule."""
     app = get_tracked_application(session, application_id)
+    version = app.version
 
-    if request.expected_version is not None and app.version != request.expected_version:
-        raise ConcurrencyConflictError(request.expected_version, app.version)
+    if request.expected_version is not None and version != request.expected_version:
+        raise ConcurrencyConflictError(request.expected_version, version)
 
-    changed = False
+    changes: dict[str, Any] = {}
     if request.notes is not None:
-        app.notes = request.notes
-        changed = True
-    if request.follow_up_deadline is not None:
-        app.follow_up_deadline = request.follow_up_deadline
-        changed = True
-    if request.next_interview_at is not None:
-        app.next_interview_at = request.next_interview_at
-        changed = True
+        changes["notes"] = request.notes
+    for field in ("follow_up_deadline", "next_interview_at"):
+        if field in request.model_fields_set:
+            changes[field] = _schedule_time_in_utc(getattr(request, field))
 
-    if changed:
-        app.version += 1
+    if changes:
+        update_current_application(session, app, **changes)
         session.commit()
         session.refresh(app)
 
@@ -452,8 +477,8 @@ def build_application_view(session: Session, app: TrackedApplication) -> Tracked
         job_posting_id=app.job_posting_id,
         status=app.status,
         notes=app.notes,
-        follow_up_deadline=app.follow_up_deadline,
-        next_interview_at=app.next_interview_at,
+        follow_up_deadline=_schedule_time_in_utc(app.follow_up_deadline),
+        next_interview_at=_schedule_time_in_utc(app.next_interview_at),
         applied_at=app.applied_at,
         last_status_change_at=app.last_status_change_at,
         submitted_resume_snapshot=app.submitted_resume_snapshot,

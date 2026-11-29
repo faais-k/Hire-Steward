@@ -4,9 +4,10 @@ import type { AnswerBankItem } from '../types';
 
 interface AnswersViewProps {
   onAnswersUpdated: (count: number) => void;
+  isActive: boolean;
 }
 
-export const AnswersView: React.FC<AnswersViewProps> = ({ onAnswersUpdated }) => {
+export const AnswersView: React.FC<AnswersViewProps> = ({ onAnswersUpdated, isActive }) => {
   const [answers, setAnswers] = useState<AnswerBankItem[]>([]);
   const [newQuestion, setNewQuestion] = useState('');
   const [newAnswer, setNewAnswer] = useState('');
@@ -14,20 +15,29 @@ export const AnswersView: React.FC<AnswersViewProps> = ({ onAnswersUpdated }) =>
   const [reuseConsent, setReuseConsent] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [readError, setReadError] = useState(false);
+  const [reading, setReading] = useState(false);
+  const latestRead = React.useRef(0);
 
   const loadAnswers = async () => {
+    const request = ++latestRead.current;
+    setReading(true);
     try {
       const data = await api.getAnswers();
+      if (request !== latestRead.current) return;
       setAnswers(data);
+      setReadError(false);
       onAnswersUpdated(data.length);
     } catch {
-      // ignore
+      if (request === latestRead.current) setReadError(true);
+    } finally {
+      if (request === latestRead.current) setReading(false);
     }
   };
 
   useEffect(() => {
-    loadAnswers();
-  }, []);
+    if (isActive) loadAnswers();
+  }, [isActive]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -85,7 +95,7 @@ export const AnswersView: React.FC<AnswersViewProps> = ({ onAnswersUpdated }) =>
         </div>
 
         {actionError && (
-          <div className="alert alert-danger" style={{ marginTop: '12px' }}>
+          <div role="alert" className="alert alert-danger" style={{ marginTop: '12px' }}>
             {actionError}
           </div>
         )}
@@ -102,6 +112,7 @@ export const AnswersView: React.FC<AnswersViewProps> = ({ onAnswersUpdated }) =>
               >
                 <option value="technical">Technical</option>
                 <option value="behavioral">Behavioral</option>
+                <option value="situational">Situational</option>
                 <option value="logistics">Logistics &amp; Availability</option>
                 <option value="compensation">Compensation Expectations</option>
               </select>
@@ -152,12 +163,12 @@ export const AnswersView: React.FC<AnswersViewProps> = ({ onAnswersUpdated }) =>
       <div className="section-card" style={{ marginTop: '20px' }}>
         <div className="section-header">
           <h3 className="section-title">Stored Answers ({answers.length})</h3>
-          <button type="button" className="btn-secondary" onClick={loadAnswers}>
+          <button type="button" className="btn-secondary" disabled={reading} onClick={loadAnswers}>
             Refresh
           </button>
         </div>
 
-        {answers.length === 0 ? (
+        {reading ? <p role="status">Loading answers…</p> : readError ? <p role="alert">Could not load stored answers. Refresh to try again.</p> : answers.length === 0 ? (
           <div className="state-box" style={{ margin: '40px 0' }}>
             <div className="state-title">Answer Bank is Empty</div>
             <div className="state-desc">Add responses to common interview and application questions to speed up preparation.</div>

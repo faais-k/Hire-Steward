@@ -75,6 +75,19 @@ def test_export_preview_commit_roundtrip_api() -> None:
     app = create_app(session_factory=factory)
     client = TestClient(app, base_url="http://localhost")
 
+    practice = client.post(
+        "/api/v1/interview/evaluate",
+        headers=local_headers(),
+        json={
+            "question_id": "practice-safety",
+            "question_text": "How do you validate a database migration?",
+            "candidate_answer": "I verify data and test rollback in a dedicated schema.",
+            "duration_seconds": 75,
+        },
+    )
+    assert practice.status_code == 200
+    practice_id = practice.json()["attempt_id"]
+
     # 1. Export Data
     export_resp = client.post("/api/v1/data/export", headers=local_headers())
     assert export_resp.status_code == 200
@@ -83,6 +96,8 @@ def test_export_preview_commit_roundtrip_api() -> None:
     assert bundle["manifest"]["format_version"] == EXPORT_FORMAT_VERSION
     assert bundle["candidate_profile"]["name"] == "Morgan Vance"
     assert len(bundle["answer_bank_items"]) >= 1
+    assert bundle["manifest"]["record_counts"]["interview_attempts"] == 1
+    assert bundle["interview_attempts"][0]["id"] == practice_id
 
     # 2. Preview Import
     preview_resp = client.post("/api/v1/data/import/preview", json=bundle, headers=local_headers())
@@ -91,6 +106,7 @@ def test_export_preview_commit_roundtrip_api() -> None:
     assert preview_data["is_valid"] is True
     assert preview_data["checksum_verified"] is True
     assert preview_data["collision_counts"]["candidate_profile"] == 1
+    assert preview_data["collision_counts"]["interview_attempts"] == 1
 
     # 3. Modify bundle slightly and Commit to a new fresh engine
     engine2 = create_engine(
@@ -106,10 +122,26 @@ def test_export_preview_commit_roundtrip_api() -> None:
     app2 = create_app(session_factory=factory2)
     client2 = TestClient(app2, base_url="http://localhost")
 
+    missing_preview = client2.post(
+        "/api/v1/data/import/commit",
+        json={"bundle": bundle, "overwrite_existing": True},
+        headers=local_headers(),
+    )
+    assert missing_preview.status_code == 422
+    destination_preview = client2.post(
+        "/api/v1/data/import/preview", json=bundle, headers=local_headers()
+    )
+    assert destination_preview.status_code == 200
+    assert destination_preview.json()["is_valid"]
+
     # Commit import into fresh app
     commit_resp = client2.post(
         "/api/v1/data/import/commit",
-        json={"bundle": bundle, "overwrite_existing": True},
+        json={
+            "bundle": bundle,
+            "preview_token": destination_preview.json()["preview_token"],
+            "overwrite_existing": True,
+        },
         headers=local_headers(),
     )
     assert commit_resp.status_code == 200
@@ -117,6 +149,7 @@ def test_export_preview_commit_roundtrip_api() -> None:
     assert commit_data["status"] == "COMPLETED"
     assert commit_data["restored_counts"]["candidate_profile"] == 1
     assert commit_data["restored_counts"]["answer_bank_items"] >= 1
+    assert commit_data["restored_counts"]["interview_attempts"] == 1
 
     # Verify restored data via GET profile and GET answers
     prof_check = client2.get("/api/v1/profile", headers=local_headers()).json()
@@ -125,6 +158,26 @@ def test_export_preview_commit_roundtrip_api() -> None:
     ans_check = client2.get("/api/v1/answers", headers=local_headers()).json()
     assert len(ans_check) >= 1
     assert any("relocation preference" in a["question"].lower() for a in ans_check)
+
+    practice_check = client2.get("/api/v1/interview/attempts", headers=local_headers())
+    assert practice_check.status_code == 200
+    restored_practice = practice_check.json()[0]
+    assert restored_practice["id"] == practice_id
+    assert restored_practice["candidate_answer"] == bundle["interview_attempts"][0]["candidate_answer"]
+    assert restored_practice["evaluation"] == bundle["interview_attempts"][0]["evaluation"]
+    assert restored_practice["duration_seconds"] == 75
+
+    damaged = {**bundle, "interview_attempts": [{**bundle["interview_attempts"][0], "evaluation": {}}]}
+    damaged["manifest"] = {**bundle["manifest"], "checksum_sha256": compute_bundle_checksum(damaged)}
+    damaged_preview = client2.post("/api/v1/data/import/preview", json=damaged, headers=local_headers())
+    assert damaged_preview.status_code == 200
+    assert damaged_preview.json()["is_valid"] is False
+
+    unsafe = {**bundle, "job_posting_snapshots": [{"id": "unsafe-link", "canonical_url": "file:///untrusted-reference"}]}
+    unsafe["manifest"] = {**bundle["manifest"], "checksum_sha256": compute_bundle_checksum(unsafe)}
+    unsafe_preview = client2.post("/api/v1/data/import/preview", json=unsafe, headers=local_headers())
+    assert unsafe_preview.status_code == 200
+    assert unsafe_preview.json()["is_valid"] is False
 
 
 def test_compute_bundle_checksum_cross_language_numeric_normalization() -> None:

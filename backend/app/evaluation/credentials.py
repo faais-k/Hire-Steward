@@ -11,9 +11,13 @@ Guarantees:
 from __future__ import annotations
 
 import os
+from ipaddress import ip_address
 from typing import Mapping
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 
 
 class ProviderCredentials(BaseModel):
@@ -25,7 +29,7 @@ class ProviderCredentials(BaseModel):
     openai_api_key: SecretStr | None = Field(default=None, repr=False)
     groq_api_key: SecretStr | None = Field(default=None, repr=False)
     gemini_api_key: SecretStr | None = Field(default=None, repr=False)
-    ollama_base_url: str = Field(default="http://127.0.0.1:11434")
+    ollama_base_url: str | None = Field(default=DEFAULT_OLLAMA_BASE_URL, repr=False)
 
     @property
     def has_anthropic(self) -> bool:
@@ -84,13 +88,32 @@ def get_gemini_api_key(env: Mapping[str, str] | None = None) -> SecretStr | None
     return SecretStr(raw.strip())
 
 
-def get_ollama_base_url(env: Mapping[str, str] | None = None) -> str:
-    """Retrieve Ollama base URL from environment or default to local."""
+def normalize_ollama_base_url(raw: str) -> str | None:
+    """Accept only an unambiguous HTTP endpoint on a literal loopback address."""
+    if any(char in "\\?#" or char.isspace() or ord(char) < 32 or char == "\x7f" for char in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+        host = parsed.hostname or ""
+        address = ip_address(host)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme != "http" or not address.is_loopback or "%" in host or port == 0:
+        return None
+    authority = f"[{host}]" if address.version == 6 else host
+    if port is not None:
+        authority += f":{port}"
+    if parsed.netloc.lower() != authority:
+        return None
+    return f"http://{authority}{parsed.path.rstrip('/')}"
+
+
+def get_ollama_base_url(env: Mapping[str, str] | None = None) -> str | None:
+    """Return the local default when absent and disable invalid configurations."""
     source = env if env is not None else os.environ
-    raw = source.get("HIRE_STEWARD_OLLAMA_BASE_URL")
-    if raw is None or not raw.strip():
-        return "http://127.0.0.1:11434"
-    return raw.strip().rstrip("/")
+    raw = source.get("HIRE_STEWARD_OLLAMA_BASE_URL", "").strip()
+    return normalize_ollama_base_url(raw) if raw else DEFAULT_OLLAMA_BASE_URL
 
 
 def load_provider_credentials(env: Mapping[str, str] | None = None) -> ProviderCredentials:

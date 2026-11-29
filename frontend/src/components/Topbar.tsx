@@ -5,7 +5,7 @@ interface TopbarProps {
   isSidebarOpen: boolean;
   searchQuery: string;
   onSearchChange: (q: string) => void;
-  onSeedFixtures: () => void;
+  onSeedFixtures?: () => void;
   onOpenAddJobModal: () => void;
   isSeeding: boolean;
 }
@@ -70,7 +70,7 @@ export const Topbar: React.FC<TopbarProps> = ({
       </div>
 
       <div className="filter-group">
-        <button
+        {onSeedFixtures && <button
           type="button"
           id="seed-btn"
           className="btn-secondary"
@@ -82,7 +82,7 @@ export const Topbar: React.FC<TopbarProps> = ({
             <path d="M8 2v12M2 8h12" strokeWidth="1.7" strokeLinecap="round" />
           </svg>
           <span>{isSeeding ? 'Seeding...' : 'Load Demo Fixtures'}</span>
-        </button>
+        </button>}
 
         <button
           type="button"

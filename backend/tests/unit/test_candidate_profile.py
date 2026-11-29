@@ -7,7 +7,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend.app.db.models import CandidateFact, CandidateProfile
+from backend.app.db.models import CandidateFact, CandidateProfile, CandidateProfileRevision
 from backend.app.domain.candidate_profile import (
     calculate_profile_completeness,
 )
@@ -88,6 +88,7 @@ def test_candidate_profile_service_sqlite() -> None:
         poolclass=StaticPool,
     )
     CandidateProfile.__table__.create(engine)
+    CandidateProfileRevision.__table__.create(engine)
     session_factory = sessionmaker(bind=engine)
     session: Session = session_factory()
 
@@ -127,9 +128,12 @@ def test_candidate_profile_api_endpoints() -> None:
         poolclass=StaticPool,
     )
     CandidateProfile.__table__.create(engine)
+    CandidateProfileRevision.__table__.create(engine)
     session_factory = sessionmaker(bind=engine)
 
     app = create_app(session_factory=session_factory)
+    app.state.evidence_storage = None
+    app.state.evidence_settings = None
     client = TestClient(app)
 
     # 1. GET profile
@@ -153,6 +157,18 @@ def test_candidate_profile_api_endpoints() -> None:
     res_data = put_resp.json()
     assert res_data["profile"]["name"] == "Sarah Connor"
     assert res_data["completeness"]["score"] > 0.40
+
+    for field, limit in (("name", 255), ("full_name", 255), ("headline", 500)):
+        rejected = client.put(
+            "/api/v1/profile",
+            json={field: "A" * (limit + 1)},
+            headers=local_headers(),
+        )
+        assert rejected.status_code == 422
+        assert rejected.json() == {"detail": "INVALID_REQUEST"}
+
+    unchanged = client.get("/api/v1/profile", headers=local_headers())
+    assert unchanged.json()["profile"] == res_data["profile"]
 
     # 3. POST /api/v1/profile/completeness (stateless assessment)
     assess_resp = client.post("/api/v1/profile/completeness", json={"name": "Only Name"}, headers=local_headers())
@@ -181,6 +197,7 @@ def test_candidate_profile_projects_completeness_strength() -> None:
         poolclass=StaticPool,
     )
     CandidateProfile.__table__.create(engine)
+    CandidateProfileRevision.__table__.create(engine)
     session_factory = sessionmaker(bind=engine)
     session: Session = session_factory()
 
@@ -215,10 +232,13 @@ def test_map_fact_skill_populates_name() -> None:
         poolclass=StaticPool,
     )
     CandidateProfile.__table__.create(engine)
+    CandidateProfileRevision.__table__.create(engine)
     CandidateFact.__table__.create(engine)
     session_factory = sessionmaker(bind=engine)
 
     app = create_app(session_factory=session_factory)
+    app.state.evidence_storage = None
+    app.state.evidence_settings = None
     client = TestClient(app)
 
     # Map fact with section_text and fact_type="SKILL"
@@ -243,28 +263,31 @@ def test_profile_accepts_flat_keys_and_string_skills() -> None:
         poolclass=StaticPool,
     )
     CandidateProfile.__table__.create(engine)
+    CandidateProfileRevision.__table__.create(engine)
     session_factory = sessionmaker(bind=engine)
 
     app = create_app(session_factory=session_factory)
+    app.state.evidence_storage = None
+    app.state.evidence_settings = None
     client = TestClient(app)
 
     payload = {
-        "full_name": "Faais K",
+        "full_name": "Alex Example",
         "headline": "AI Engineer | Generative AI",
         "summary": "Applied AI engineer focused on LLM applications.",
-        "contact_email": "faaisbinkasim@gmail.com",
-        "phone": "+91-7356893969",
-        "location": "Kerala, India",
-        "linkedin_url": "https://linkedin.com/in/faais-k",
-        "github_url": "https://github.com/faais-k",
-        "portfolio_url": "https://ascent-intrv.vercel.app",
+        "contact_email": "candidate@example.test",
+        "phone": "+1-202-555-0148",
+        "location": "Example City",
+        "linkedin_url": "https://example.test/profile",
+        "github_url": "https://example.test/profile",
+        "portfolio_url": "https://example.test/profile",
         "skills": ["Python", "FastAPI", "PostgreSQL", "Docker", "PyTorch"],
         "experiences": [
-            {"company": "SwarmLens Pvt. Ltd.", "role": "AI Intern", "start_date": "2026-05"},
-            {"company": "Biztime IT Solutions", "role": "Software Engineer Intern", "start_date": "2024-07"},
+            {"company": "Example Research", "role": "AI Intern", "start_date": "2026-05"},
+            {"company": "Example Systems", "role": "Software Engineer Intern", "start_date": "2024-07"},
         ],
         "educations": [
-            {"institution": "Calicut University, MES College", "degree": "B.Sc. Computer Science"},
+            {"institution": "Example University", "degree": "B.Sc. Computer Science"},
         ],
     }
 
@@ -272,11 +295,11 @@ def test_profile_accepts_flat_keys_and_string_skills() -> None:
     assert put_resp.status_code == 200, put_resp.text
     data = put_resp.json()
 
-    assert data["profile"]["name"] == "Faais K"
-    assert data["full_name"] == "Faais K"
-    assert data["contact_email"] == "faaisbinkasim@gmail.com"
-    assert data["profile"]["contact_info"]["email"] == "faaisbinkasim@gmail.com"
-    assert data["profile"]["contact_info"]["phone"] == "+91-7356893969"
+    assert data["profile"]["name"] == "Alex Example"
+    assert data["full_name"] == "Alex Example"
+    assert data["contact_email"] == "candidate@example.test"
+    assert data["profile"]["contact_info"]["email"] == "candidate@example.test"
+    assert data["profile"]["contact_info"]["phone"] == "+1-202-555-0148"
     assert len(data["profile"]["skills"]) == 5
     assert data["profile"]["skills"][0]["name"] == "Python"
     assert "Python" in data["skills_flat"]
@@ -288,8 +311,8 @@ def test_profile_accepts_flat_keys_and_string_skills() -> None:
     get_resp = client.get("/api/v1/profile", headers=local_headers())
     assert get_resp.status_code == 200
     get_data = get_resp.json()
-    assert get_data["name"] == "Faais K"
-    assert get_data["full_name"] == "Faais K"
-    assert get_data["contact_email"] == "faaisbinkasim@gmail.com"
+    assert get_data["name"] == "Alex Example"
+    assert get_data["full_name"] == "Alex Example"
+    assert get_data["contact_email"] == "candidate@example.test"
     assert get_data["completeness"]["percentage"] == 100
 

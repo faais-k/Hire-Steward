@@ -5,10 +5,14 @@ import hashlib
 import os
 from pathlib import Path
 import secrets
+from tempfile import TemporaryFile
 from threading import BoundedSemaphore
 
-from backend.app.domain.candidate_evidence import CandidateEvidenceError, storage_key_for_hash
+from backend.app.domain.candidate_evidence import BLOB_STORAGE_DIRECTORY, CandidateEvidenceError, storage_key_for_hash
 from backend.app.evidence_config import EvidenceSettings
+
+
+_STAGING_DIRECTORY = "staging"
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,19 @@ class EvidenceStorage:
         if os.name != "nt":
             os.chmod(self.settings.storage_root, 0o700)
 
+    def is_writable(self) -> bool:
+        """Check the staging and blob directories using automatically removed files."""
+        try:
+            self.initialize()
+            for key in (_STAGING_DIRECTORY, BLOB_STORAGE_DIRECTORY):
+                directory = self._path(key)
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with TemporaryFile(dir=directory) as probe:
+                    probe.write(b"\0")
+        except (CandidateEvidenceError, OSError):
+            return False
+        return True
+
     def acquire_upload_slot(self) -> bool:
         return self._semaphore.acquire(blocking=False)
 
@@ -36,7 +53,7 @@ class EvidenceStorage:
         self._semaphore.release()
 
     def temp_key(self) -> str:
-        return f"staging/{secrets.token_hex(24)}.tmp"
+        return f"{_STAGING_DIRECTORY}/{secrets.token_hex(24)}.tmp"
 
     def _path(self, key: str) -> Path:
         candidate = (self.settings.storage_root / key).resolve()
@@ -119,13 +136,22 @@ class EvidenceStorage:
             final_key=storage_key_for_hash(content_hash),
         )
 
-    def read_bytes(self, key: str) -> bytes:
-        """Read full binary contents with integrity and traversal checks."""
+    def read_bytes(self, key: str, *, limit: int | None = None) -> bytes:
+        """Read a contained file, optionally bounded by its recorded size."""
         try:
             with self._path(key).open("rb") as source:
-                return source.read()
+                data = source.read() if limit is None else source.read(limit + 1)
         except OSError as exc:
             raise CandidateEvidenceError("EVIDENCE_STORAGE_INTEGRITY_ERROR", 503) from exc
+        if limit is not None and len(data) > limit:
+            raise CandidateEvidenceError("EVIDENCE_STORAGE_INTEGRITY_ERROR", 503)
+        return data
+
+    def read_verified_bytes(self, key: str, expected_hash: str, expected_size: int) -> bytes:
+        data = self.read_bytes(key, limit=expected_size)
+        if len(data) != expected_size or hashlib.sha256(data).hexdigest() != expected_hash:
+            raise CandidateEvidenceError("EVIDENCE_STORAGE_INTEGRITY_ERROR", 503)
+        return data
 
     def remove(self, key: str) -> bool:
         try:

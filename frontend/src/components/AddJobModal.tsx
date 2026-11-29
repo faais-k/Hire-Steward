@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { JobPosting } from '../types';
 
 interface AddJobModalProps {
@@ -19,6 +19,22 @@ export const AddJobModal: React.FC<AddJobModalProps> = ({
   const [url, setUrl] = useState('');
   const [desc, setDesc] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!isOpen || !dialog) return;
+    const opener = document.activeElement;
+    dialog.showModal?.();
+    if (!dialog.open) dialog.open = true;
+    titleRef.current?.focus();
+    return () => {
+      dialog.close?.();
+      if (opener instanceof HTMLElement) opener.focus();
+    };
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -26,6 +42,7 @@ export const AddJobModal: React.FC<AddJobModalProps> = ({
     e.preventDefault();
     if (!title || !employer || !desc) return;
     setIsSubmitting(true);
+    setError(null);
     try {
       await onSubmit({
         title,
@@ -42,32 +59,41 @@ export const AddJobModal: React.FC<AddJobModalProps> = ({
       setUrl('');
       setDesc('');
       onClose();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'The job could not be saved. Try again.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
   return (
-    <div
+    <dialog
       id="intake-modal-backdrop"
-      className="modal-backdrop active"
+      className="modal-content intake-dialog"
+      ref={dialogRef}
+      aria-labelledby="modal-intake-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!isSubmitting) {
+          setError(null);
+          onClose();
+        }
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !isSubmitting) {
+          setError(null);
+          onClose();
+        }
       }}
     >
-      <div
-        className="modal-content"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="modal-intake-title"
-      >
         <div className="modal-header">
           <h2 id="modal-intake-title" className="modal-title">Manual Job Intake</h2>
           <button
             type="button"
             className="modal-close"
             aria-label="Close dialog"
-            onClick={onClose}
+            onClick={() => { setError(null); onClose(); }}
+            disabled={isSubmitting}
           >
             &times;
           </button>
@@ -75,10 +101,12 @@ export const AddJobModal: React.FC<AddJobModalProps> = ({
 
         <form onSubmit={handleSubmit}>
           <div className="modal-body">
+            {error && <p role="alert" className="intake-error">{error}</p>}
             <div className="form-group">
               <label htmlFor="intake-title" className="form-label">Job Title *</label>
               <input
                 id="intake-title"
+                ref={titleRef}
                 className="form-input"
                 required
                 value={title}
@@ -99,8 +127,8 @@ export const AddJobModal: React.FC<AddJobModalProps> = ({
               />
             </div>
 
-            <div className="form-row" style={{ display: 'flex', gap: '12px' }}>
-              <div className="form-group" style={{ flex: 1 }}>
+            <div className="form-row">
+              <div className="form-group">
                 <label htmlFor="intake-location" className="form-label">Location</label>
                 <input
                   id="intake-location"
@@ -111,7 +139,7 @@ export const AddJobModal: React.FC<AddJobModalProps> = ({
                 />
               </div>
 
-              <div className="form-group" style={{ flex: 1 }}>
+              <div className="form-group">
                 <label htmlFor="intake-workplace" className="form-label">Workplace Type</label>
                 <select
                   id="intake-workplace"
@@ -156,7 +184,7 @@ export const AddJobModal: React.FC<AddJobModalProps> = ({
             <button
               type="button"
               className="btn-secondary"
-              onClick={onClose}
+              onClick={() => { setError(null); onClose(); }}
               disabled={isSubmitting}
             >
               Cancel
@@ -171,7 +199,6 @@ export const AddJobModal: React.FC<AddJobModalProps> = ({
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </dialog>
   );
 };

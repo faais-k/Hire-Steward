@@ -9,7 +9,9 @@
 
 [CmdletBinding()]
 param(
+    [ValidateRange(1, 65535)]
     [int]$Port = 8000,
+    [ValidateSet("127.0.0.1")]
     [string]$HostAddress = "127.0.0.1"
 )
 
@@ -22,6 +24,12 @@ Write-Host "============================================================" -Foreg
 # 1. Resolve repository root
 $RepoRoot = $PSScriptRoot
 Set-Location $RepoRoot
+
+$existingListener = Get-NetTCPConnection -State Listen -ErrorAction Stop |
+    Where-Object { $_.LocalPort -eq $Port -and $_.LocalAddress -in @($HostAddress, "0.0.0.0", "::") }
+if ($existingListener) {
+    throw "Port $Port is occupied. Verify the existing instance separately or select an unused loopback port."
+}
 
 # 2. Verify Docker is running
 Write-Host "[1/7] Checking Docker Engine..." -NoNewline
@@ -49,49 +57,109 @@ if ($containerStatus -ne "running") {
 $isHealthy = docker inspect autonomous-job-search-agent-db-1 --format '{{.State.Health.Status}}' 2>$null
 Write-Host " RUNNING ($isHealthy)" -ForegroundColor Green
 
-# 4. Resolve Database Password from .env safely without printing
-$dbPassword = "local_dev_only"
-if (Test-Path "$RepoRoot\.env") {
+# 4. Resolve Database Password safely without printing or hardcoding
+$dbPassword = $env:POSTGRES_PASSWORD
+if ([string]::IsNullOrWhiteSpace($dbPassword) -and (Test-Path "$RepoRoot\.env")) {
     Get-Content "$RepoRoot\.env" | ForEach-Object {
-        if ($_ -match "^\s*POSTGRES_PASSWORD\s*=\s*(.*)$") {
-            $dbPassword = $matches[1].Trim()
+        $line = $_.Trim()
+        if ($line -match "^\s*POSTGRES_PASSWORD\s*=\s*(.*)$") {
+            $val = $matches[1].Trim()
+            if ($val -match '^["''](.*)["'']$') { $val = $matches[1] }
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+                $dbPassword = $val
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($dbPassword)) {
+        Get-Content "$RepoRoot\.env" | ForEach-Object {
+            $line = $_.Trim()
+            if ($line -match "^\s*DATABASE_URL\s*=\s*(.*)$") {
+                $val = $matches[1].Trim()
+                if ($val -match '^["''](.*)["'']$') { $val = $matches[1] }
+                if ($val -match ':\/\/[^:]+:([^@]+)@') {
+                    $dbPassword = [System.Uri]::UnescapeDataString($matches[1])
+                }
+            }
         }
     }
 }
-$dbUrl = "postgresql+psycopg://jobpilot:${dbPassword}@127.0.0.1:5432/jobpilot_workspace"
+if ([string]::IsNullOrWhiteSpace($dbPassword) -and -not [string]::IsNullOrWhiteSpace($env:DATABASE_URL)) {
+    if ($env:DATABASE_URL -match ':\/\/[^:]+:([^@]+)@') {
+        $dbPassword = [System.Uri]::UnescapeDataString($matches[1])
+    }
+}
+if ([string]::IsNullOrWhiteSpace($dbPassword)) {
+    if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        Write-Host ""
+        Write-Warning "PostgreSQL password not found in `$env:POSTGRES_PASSWORD or .env file."
+        $sec = Read-Host -Prompt "Enter PostgreSQL password for 'jobpilot' (hidden)" -AsSecureString
+        if ($sec) {
+            $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+            $dbPassword = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($dbPassword)) {
+    Write-Host " FAILED" -ForegroundColor Red
+    Write-Error "PostgreSQL password is not configured. Please set POSTGRES_PASSWORD in your environment or in an untracked .env file (see .env.example), or provide it interactively. Never hardcode credentials in tracked source."
+}
+$encodedPassword = [System.Uri]::EscapeDataString($dbPassword)
+$dbUrl = "postgresql+psycopg://jobpilot:${encodedPassword}@127.0.0.1:5432/jobpilot_workspace"
+$env:DATABASE_URL = $dbUrl
 
 # 5. Check jobpilot_workspace database and Alembic head
 Write-Host "[3/7] Verifying workspace database 'jobpilot_workspace'..." -NoNewline
-$dbCheckScript = @"
+$dbCheckScript = @'
+import os
 import psycopg
-url = 'postgresql://jobpilot:${dbPassword}@127.0.0.1:5432/jobpilot_workspace'
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
+for key in tuple(os.environ):
+    if key.upper().startswith("PG"):
+        os.environ.pop(key)
+url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
 try:
-    with psycopg.connect(url) as conn:
+    with psycopg.connect(url, connect_timeout=5) as conn:
         with conn.cursor() as cur:
-            cur.execute('SELECT version_num FROM alembic_version;')
-            v = cur.fetchone()[0]
-            print(v)
-except Exception as e:
-    print('ERROR:' + str(e))
-"@
-$versionResult = uv run python -c $dbCheckScript 2>&1
-if ($versionResult -like "*ERROR*") {
+            cur.execute("SELECT current_database()")
+            if cur.fetchone()[0] != "jobpilot_workspace":
+                raise RuntimeError("Unexpected database")
+            cur.execute("SELECT version_num FROM alembic_version")
+            revision = cur.fetchone()[0]
+    config = Config("backend/alembic.ini")
+    if revision != ScriptDirectory.from_config(config).get_current_head():
+        command.upgrade(config, "head")
+    print("HEAD")
+except Exception:
+    raise SystemExit(1)
+'@
+$versionResult = uv run --locked python -c $dbCheckScript 2>$null
+if ($LASTEXITCODE -ne 0 -or $versionResult -ne "HEAD") {
     Write-Host " FAILED" -ForegroundColor Red
-    Write-Error "Cannot reach jobpilot_workspace: $versionResult"
+    Write-Error "Cannot verify or migrate the configured personal workspace database."
 }
-$alembicVersion = $versionResult.Trim()
-if ($alembicVersion -ne "0010_background_tasks") {
-    Write-Host " MIGRATION PENDING" -ForegroundColor Yellow
-    Write-Host "      Current version: $alembicVersion. Upgrading to head..." -ForegroundColor Gray
-    $env:DATABASE_URL = $dbUrl
-    uv run --locked alembic upgrade head
-} else {
-    Write-Host " HEAD ($alembicVersion)" -ForegroundColor Green
-}
+Write-Host " HEAD" -ForegroundColor Green
 
 # 6. Configure dedicated Evidence Storage outside the repository
 Write-Host "[4/7] Configuring dedicated evidence storage..." -NoNewline
-$evidenceRoot = Join-Path $env:LOCALAPPDATA "HireSteward\workspace\evidence"
+$baseDataDir = $null
+if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $baseDataDir = $env:LOCALAPPDATA
+} elseif (-not [string]::IsNullOrWhiteSpace($env:XDG_DATA_HOME)) {
+    $baseDataDir = $env:XDG_DATA_HOME
+} elseif ($IsWindows -or ($null -ne $env:OS -and $env:OS -match "Windows")) {
+    $baseDataDir = [System.IO.Path]::Combine([string]$HOME, "AppData", "Local")
+} else {
+    $baseDataDir = [System.IO.Path]::Combine([string]$HOME, ".local", "share")
+}
+
+$evidenceRoot = $env:EVIDENCE_STORAGE_ROOT
+if ([string]::IsNullOrWhiteSpace($evidenceRoot)) {
+    $evidenceRoot = [System.IO.Path]::Combine($baseDataDir, "HireSteward", "workspace", "evidence")
+}
 if (-not (Test-Path $evidenceRoot)) {
     New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
 }
@@ -99,27 +167,12 @@ $env:EVIDENCE_STORAGE_ROOT = $evidenceRoot
 Write-Host " CONFIGURED" -ForegroundColor Green
 Write-Host "      Storage Path: $evidenceRoot" -ForegroundColor DarkGray
 
-# 7. Check if port is already occupied
-Write-Host "[5/7] Checking port $Port availability..." -NoNewline
-$existingConn = Get-NetTCPConnection -LocalPort $Port -LocalAddress $HostAddress -ErrorAction SilentlyContinue
-$pidFile = Join-Path $env:LOCALAPPDATA "HireSteward\workspace\server.pid"
-if ($existingConn) {
-    $existingPid = $existingConn.OwningProcess
-    Write-Host " OCCUPIED" -ForegroundColor Yellow
-    Write-Host "      Process PID $existingPid is currently listening on http://${HostAddress}:${Port}" -ForegroundColor Gray
-    Write-Host "      Checking server identity..." -ForegroundColor Gray
-    try {
-        $statusResp = Invoke-RestMethod -Uri "http://${HostAddress}:${Port}/api/v1/system/status" -TimeoutSec 3 -ErrorAction SilentlyContinue
-        if ($statusResp.status -eq "healthy") {
-            Write-Host "      Existing Hire-Steward instance is healthy and running." -ForegroundColor Green
-            Write-Host "`n>>> WORKSPACE READY AT: http://${HostAddress}:${Port}/ <<<`n" -ForegroundColor Cyan
-            return
-        }
-    } catch {
-        Write-Warning "Port $Port is occupied by PID $existingPid which did not respond to system health check."
+$pidFile = [System.IO.Path]::Combine($baseDataDir, "HireSteward", "workspace", "server.pid")
+if (Test-Path -LiteralPath $pidFile) {
+    $recordedPid = (Get-Content -LiteralPath $pidFile -Raw).Trim()
+    if ($recordedPid -notmatch '^[0-9]{1,10}$' -or (Get-Process -Id $recordedPid -ErrorAction SilentlyContinue)) {
+        throw "An existing launch record needs verification. Check the recorded instance before starting another."
     }
-} else {
-    Write-Host " AVAILABLE" -ForegroundColor Green
 }
 
 # 8. Start Uvicorn bound strictly to loopback
@@ -129,17 +182,24 @@ $env:PYTHONPATH = $RepoRoot
 
 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
 $startInfo.FileName = "uv.exe"
-$startInfo.Arguments = "run --locked uvicorn backend.app.main:app --host $HostAddress --port $Port"
+$startInfo.Arguments = "run --locked uvicorn backend.app.main:app --workers 1 --no-access-log --host $HostAddress --port $Port --app-dir `"$RepoRoot`""
 $startInfo.WorkingDirectory = $RepoRoot
 $startInfo.UseShellExecute = $false
 $startInfo.CreateNoWindow = $true
 $startInfo.EnvironmentVariables["DATABASE_URL"] = $dbUrl
 $startInfo.EnvironmentVariables["EVIDENCE_STORAGE_ROOT"] = $evidenceRoot
 $startInfo.EnvironmentVariables["PYTHONPATH"] = $RepoRoot
+foreach ($key in @($startInfo.EnvironmentVariables.Keys)) {
+    if ($key -like "PG*") { $startInfo.EnvironmentVariables.Remove($key) }
+}
 
 $serverProcess = [System.Diagnostics.Process]::Start($startInfo)
 if ($serverProcess) {
     $serverPid = $serverProcess.Id
+    $pidDir = [System.IO.Path]::GetDirectoryName($pidFile)
+    if (-not (Test-Path $pidDir)) {
+        New-Item -ItemType Directory -Path $pidDir -Force | Out-Null
+    }
     Set-Content -Path $pidFile -Value $serverPid -Force
     Write-Host " STARTED (PID: $serverPid)" -ForegroundColor Green
 } else {
@@ -157,8 +217,17 @@ while ($attempt -lt $maxAttempts -and -not $serverReady) {
     Start-Sleep -Milliseconds 600
     $attempt++
     try {
-        $ready = Invoke-RestMethod -Uri "http://${HostAddress}:${Port}/ready" -TimeoutSec 2 -ErrorAction SilentlyContinue
-        if ($ready.status -eq "ready" -or $ready.database -eq "connected") {
+        if ($serverProcess.HasExited) { break }
+        $listener = Get-NetTCPConnection -LocalAddress $HostAddress -LocalPort $Port -State Listen -ErrorAction Stop
+        $listenerPid = $listener.OwningProcess
+        while ($listenerPid -gt 0 -and $listenerPid -ne $serverPid) {
+            $listenerProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $listenerPid"
+            if (-not $listenerProcess -or $listenerProcess.CreationDate -lt $serverProcess.StartTime) { break }
+            $listenerPid = $listenerProcess.ParentProcessId
+        }
+        if ($listenerPid -ne $serverPid) { continue }
+        $ready = Invoke-RestMethod -Uri "http://${HostAddress}:${Port}/ready" -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
+        if ($ready.status -eq "ready" -and -not $serverProcess.HasExited) {
             $serverReady = $true
         }
     } catch {
@@ -177,5 +246,5 @@ if ($serverReady) {
     Write-Host "============================================================" -ForegroundColor Cyan
 } else {
     Write-Host " TIMEOUT" -ForegroundColor Red
-    Write-Warning "Server did not respond to /ready within 10 seconds. Check PID $serverPid."
+    throw "The launched process did not reach readiness. Check the recorded PID $serverPid."
 }

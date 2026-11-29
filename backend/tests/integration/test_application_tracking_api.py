@@ -17,6 +17,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
+from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
 
 
 def local_headers() -> dict[str, str]:
@@ -79,6 +80,56 @@ def test_track_job_and_retrieve_details(api_client: TestClient):
     chk_data = chk_res.json()
     assert chk_data["tracked"] is True
     assert chk_data["application"]["id"] == app_id
+
+
+def test_application_schedule_persists_and_can_clear_one_date(api_client: TestClient):
+    created = api_client.post(
+        "/api/v1/applications/track",
+        json={"job_posting_id": "syn_py_backend_01", "notes": "Keep this note"},
+        headers=local_headers(),
+    )
+    assert created.status_code == 201
+    app_id = created.json()["id"]
+    path = f"/api/v1/applications/{app_id}"
+
+    saved = api_client.patch(
+        path,
+        json={
+            "expected_version": 1,
+            "follow_up_deadline": "2026-11-24T14:30:00+05:30",
+            "next_interview_at": "2026-11-26T09:00:00Z",
+        },
+        headers=local_headers(),
+    )
+    assert saved.status_code == 200
+    assert saved.json()["version"] == 2
+    reloaded = api_client.get(path).json()
+    assert reloaded["follow_up_deadline"] == saved.json()["follow_up_deadline"]
+    assert reloaded["next_interview_at"] == saved.json()["next_interview_at"]
+
+    stale = api_client.patch(
+        path,
+        json={"expected_version": 1, "next_interview_at": None},
+        headers=local_headers(),
+    )
+    assert stale.status_code == 409
+
+    cleared = api_client.patch(
+        path,
+        json={"expected_version": 2, "follow_up_deadline": None, "notes": None},
+        headers=local_headers(),
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["version"] == 3
+    assert cleared.json()["follow_up_deadline"] is None
+    assert reloaded["follow_up_deadline"] == "2026-11-24T09:00:00Z"
+
+    listed = api_client.get("/api/v1/applications").json()
+    assert listed[0]["follow_up_deadline"] is None
+    assert listed[0]["next_interview_at"] == "2026-11-26T09:00:00Z"
+    assert listed[0]["notes"] == "Keep this note"
+    assert listed[0]["status"] == "SAVED"
+    assert len(api_client.get(path).json()["status_history"]) == 1
 
 
 def test_track_job_errors(api_client: TestClient):
@@ -157,13 +208,13 @@ def test_status_transition_rules_and_concurrency(api_client: TestClient):
     )
     app_id = res.json()["id"]
 
-    # Illegal jump SAVED -> OFFER_RECEIVED -> 400
+    # Illegal jump SAVED -> OFFER_RECEIVED -> 409
     bad_res = api_client.patch(
         f"/api/v1/applications/{app_id}/status",
         json={"target_status": "OFFER_RECEIVED"},
         headers=local_headers(),
     )
-    assert bad_res.status_code == 400
+    assert bad_res.status_code == 409
     assert bad_res.json()["detail"] == "INVALID_STATUS_TRANSITION"
 
     # Concurrency error -> 409
@@ -318,14 +369,50 @@ def test_cannot_unapply_via_archive_api(api_client: TestClient):
         headers=local_headers(),
     )
 
-    # Revert to SAVED must be rejected with 400
+    # Revert to SAVED must be rejected with 409
     revert_res = api_client.patch(
         f"/api/v1/applications/{app_id}/status",
         json={"target_status": "SAVED"},
         headers=local_headers(),
     )
-    assert revert_res.status_code == 400
+    assert revert_res.status_code == 409
     assert revert_res.json()["detail"] == "INVALID_STATUS_TRANSITION"
+
+
+def test_plan_approval_cannot_reopen_confirmed_application(api_client: TestClient):
+    tracked = api_client.post(
+        "/api/v1/applications/track",
+        json={"job_posting_id": "syn_py_backend_01"},
+        headers=local_headers(),
+    )
+    assert tracked.status_code == 201
+    app_url = f"/api/v1/applications/{tracked.json()['id']}"
+    reviewed = api_client.post(
+        f"{app_url}/mark-reviewed",
+        json={"reviewed_resume": "# Reviewed resume", "reviewed_cover_letter": "# Reviewed letter"},
+        headers=local_headers(),
+    )
+    assert reviewed.status_code == 200
+    plan = api_client.post(f"{app_url}/submission-plan", headers=local_headers())
+    assert plan.status_code == 200
+    plan_id = plan.json()["plan_id"]
+    confirmed = api_client.post(
+        f"{app_url}/confirm-submission",
+        json={"resume_markdown": "", "cover_letter_markdown": "", "notes": "Recorded outside the workbench"},
+        headers=local_headers(),
+    )
+    assert confirmed.status_code == 200
+
+    for path in (f"{app_url}/plans/{plan_id}/approve", f"/api/v1/preparation/plan/{plan_id}/approve"):
+        result = api_client.post(path, headers=local_headers())
+        assert result.status_code == 409
+        assert result.json()["detail"] == "APPLICATION_NOT_OPEN_FOR_SUBMISSION"
+
+    current = api_client.get(app_url).json()
+    assert current["status"] == "APPLIED"
+    assert current["version"] == confirmed.json()["version"]
+    assert current["applied_at"] == confirmed.json()["applied_at"]
+    assert current["status_history"] == confirmed.json()["status_history"]
 
 
 def test_track_with_initial_applied_rejected_api(api_client: TestClient):
@@ -363,6 +450,20 @@ def test_simulate_submission_rejects_invalid_mode_with_422(api_client: TestClien
     assert "Invalid simulation mode 'SUCESS'" in sim_res.json()["detail"]
 
 
+@pytest.mark.parametrize(
+    ("method", "action"),
+    [("POST", "submission-plan"), ("POST", "simulate-submission"), ("GET", "attempts"), ("GET", "handoff")],
+)
+def test_application_actions_return_404_for_unknown_application(api_client: TestClient, method: str, action: str):
+    response = api_client.request(
+        method,
+        f"/api/v1/applications/00000000-0000-0000-0000-000000000000/{action}",
+        headers=local_headers(),
+    )
+    assert response.status_code == 404
+    assert response.json() == {"detail": "APPLICATION_NOT_FOUND"}
+
+
 def test_submission_plan_persistence_and_handoff_unresolved_gates(api_client: TestClient):
     """Verify submission plan is persisted and manual handoff flags incomplete or unreviewed materials."""
     res = api_client.post(
@@ -371,6 +472,8 @@ def test_submission_plan_persistence_and_handoff_unresolved_gates(api_client: Te
         headers=local_headers(),
     )
     app_id = res.json()["id"]
+    with api_client.app.state.session_factory.begin() as session:
+        seed_trusted_compensation(session, res.json()["job_posting_id"])
 
     # 1. Before materials are attached, handoff fails closed with 422
     handoff_before = api_client.get(
@@ -380,12 +483,20 @@ def test_submission_plan_persistence_and_handoff_unresolved_gates(api_client: Te
     assert handoff_before.status_code == 422
     assert "APPLICATION_MATERIALS_INCOMPLETE" in handoff_before.json()["detail"]
 
+    saved_answer = api_client.post(
+        "/api/v1/answers",
+        json={"question": "What qualifies you?", "answer": "The frozen answer", "reuse_consent": True},
+        headers=local_headers(),
+    )
+    assert saved_answer.status_code == 201
+
     # 2. Mark materials reviewed
-    api_client.post(
+    reviewed = api_client.post(
         f"/api/v1/applications/{app_id}/mark-reviewed",
         json={"reviewed_resume": "# Verified Resume", "reviewed_cover_letter": "# Verified Cover Letter"},
         headers=local_headers(),
     )
+    assert reviewed.status_code == 200
 
     # 3. Generate and persist plan
     plan_res = api_client.post(
@@ -398,13 +509,49 @@ def test_submission_plan_persistence_and_handoff_unresolved_gates(api_client: Te
     assert plan_data["packet_sha256"] is not None
     assert isinstance(plan_data["answers"], list)
 
-    # 4. After review, handoff gates are satisfied
+    # 4. Review and plan creation alone cannot approve an external handoff.
     handoff_after = api_client.get(
         f"/api/v1/applications/{app_id}/handoff",
         headers=local_headers(),
     )
     assert handoff_after.status_code == 200
     ha_data = handoff_after.json()
-    assert ha_data["review_required"] is False
-    assert ha_data["material_status"] == "VERIFIED_APPROVED"
-    assert len(ha_data["unresolved_gates"]) == 0
+    assert ha_data["application_version"] == reviewed.json()["version"] + 1
+    assert ha_data["review_required"] is True
+    assert ha_data["material_status"] == "REVIEWED_PENDING_APPROVAL"
+    assert "CANDIDATE_PLAN_APPROVAL_REQUIRED" in ha_data["unresolved_gates"]
+    assert ha_data["answers"] == []
+
+    later_answer = api_client.post(
+        "/api/v1/answers",
+        json={"question": "When can you start?", "answer": "After notice", "reuse_consent": True},
+        headers=local_headers(),
+    )
+    assert later_answer.status_code == 201
+    packet_review = review_frozen_test_packet(api_client, plan_data, headers=local_headers())
+    assert packet_review.status_code == 200, packet_review.text
+    approved = api_client.post(
+        f"/api/v1/applications/{app_id}/plans/{plan_data['plan_id']}/approve",
+        headers=local_headers(),
+    )
+    assert approved.status_code == 200, approved.text
+    packet = api_client.get(f"/api/v1/applications/{app_id}/handoff").json()
+    assert packet["review_required"] is False
+    assert packet["material_status"] == "VERIFIED_APPROVED"
+    assert packet["unresolved_gates"] == []
+    assert [item["answer"] for item in packet["answers"]] == ["The frozen answer"]
+
+    raised_floor = api_client.patch(
+        "/api/v1/settings/policies",
+        json={"minimum_compensation": {"amount": "99999999.00", "currency": "INR", "period": "YEAR"}},
+        headers=local_headers(),
+    )
+    assert raised_floor.status_code == 200, raised_floor.text
+    revoked = api_client.delete(f"/api/v1/answers/{saved_answer.json()['id']}", headers=local_headers())
+    assert revoked.status_code == 200
+    blocked = api_client.get(f"/api/v1/applications/{app_id}/handoff").json()
+    assert blocked["review_required"] is True
+    assert "ANSWER_CONSENT_REVOKED" in blocked["unresolved_gates"]
+    assert "RANGE_BELOW_MINIMUM" in blocked["unresolved_gates"]
+    assert blocked["answers"] == []
+    assert blocked["instructions"] == "Resolve the listed checks before submitting these materials."

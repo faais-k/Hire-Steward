@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import json
@@ -12,8 +13,14 @@ import unicodedata
 import httpx
 
 from backend.app.adapters.job_sources import JobSourceAdapter
+from backend.app.adapters.base import (
+    check_anti_bot_challenge,
+    parse_retry_after,
+    resolve_base_url,
+)
 from backend.app.domain.job_posting import (
     EMPLOYER_HANDLE_PATTERN,
+    AntiBotChallengeError,
     InvalidPaginationBoundsError,
     InvalidPostingPayloadError,
     NormalizedPosting,
@@ -25,8 +32,9 @@ from backend.app.domain.job_posting import (
     SourceTimeoutError,
 )
 
-
 LEVER_SOURCE_NAME = "lever"
+LEVER_DEFAULT_BASE_URL = "https://api.lever.co"
+LEVER_ENV_VAR = "LEVER_API_BASE_URL"
 DEFAULT_PAGE_LIMIT = 100
 MAX_PAGE_LIMIT = 100
 MIN_VALID_TIMESTAMP_MS = 946684800000  # 2000-01-01T00:00:00Z
@@ -109,15 +117,25 @@ class LeverPostingsAdapter:
 
     def __init__(
         self,
-        source_name: str = LEVER_SOURCE_NAME,
+        source_name: str | httpx.Client = LEVER_SOURCE_NAME,
         client: httpx.Client | None = None,
+        base_url: str | None = None,
     ) -> None:
-        self._source_name = source_name
-        self._client = client
+        if isinstance(source_name, httpx.Client):
+            self._client = source_name
+            self._source_name = LEVER_SOURCE_NAME
+        else:
+            self._source_name = source_name
+            self._client = client
+        self._base_url = resolve_base_url(base_url, LEVER_ENV_VAR, LEVER_DEFAULT_BASE_URL)
 
     @property
     def source_name(self) -> str:
         return self._source_name
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
 
     def fetch_page(
         self, employer_handle: str, skip: int = 0, limit: int = DEFAULT_PAGE_LIMIT
@@ -133,7 +151,7 @@ class LeverPostingsAdapter:
                 "skip must be >= 0 and limit must be > 0", "INVALID_PAGINATION_BOUNDS"
             )
 
-        url = f"https://api.lever.co/v0/postings/{employer_handle}?mode=json&skip={skip}&limit={limit}"
+        url = f"{self._base_url}/v0/postings/{employer_handle}?mode=json&skip={skip}&limit={limit}"
         headers = {
             "Accept": "application/json",
             "User-Agent": "Hire-Steward-Discovery/1.0 (+http://127.0.0.1:8000/docs)",
@@ -153,14 +171,14 @@ class LeverPostingsAdapter:
             )
 
         if resp.status_code == 429:
-            retry_after = None
-            raw_retry = resp.headers.get("Retry-After")
-            if raw_retry and raw_retry.isdigit():
-                retry_after = int(raw_retry)
+            retry_after = parse_retry_after(resp.headers.get("Retry-After"))
             raise SourceRateLimitError(
                 f"Lever rate limit reached (HTTP 429). Retry after {retry_after}s.",
                 retry_after_seconds=retry_after,
             )
+
+        if resp.status_code == 403:
+            check_anti_bot_challenge(resp, "Lever")
 
         if resp.status_code == 404:
             return []

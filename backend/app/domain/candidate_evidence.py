@@ -7,6 +7,7 @@ from enum import StrEnum
 
 FILENAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\Z")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+BLOB_STORAGE_DIRECTORY = "sha256"
 MAX_EVIDENCE_SPAN_BYTES = 4096
 
 
@@ -66,4 +67,4 @@ def canonical_json_and_hash(value: dict[str, object]) -> tuple[str, str]:
 def storage_key_for_hash(content_hash: str) -> str:
     if not SHA256_PATTERN.fullmatch(content_hash):
         raise ValueError("content hash must be lowercase SHA-256")
-    return f"sha256/{content_hash[:2]}/{content_hash}"
+    return f"{BLOB_STORAGE_DIRECTORY}/{content_hash[:2]}/{content_hash}"

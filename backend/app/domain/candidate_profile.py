@@ -2,35 +2,41 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from dataclasses import dataclass
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
 
-@dataclass
-class ContactInfo:
+
+class ProfileSection(BaseModel):
+    """Keep existing extension fields when users edit a structured section."""
+
+    model_config = ConfigDict(extra="allow", strict=True, hide_input_in_errors=True)
+
+
+class ContactInfo(ProfileSection):
     email: str = ""
     phone: str = ""
     location: str = ""
     linkedin: str = ""
     github: str = ""
     portfolio: str = ""
-    languages: list[str] = field(default_factory=list)
+    languages: list[str] = Field(default_factory=list)
 
 
-@dataclass
-class EducationEntry:
+class EducationEntry(ProfileSection):
     institution: str
     degree: str
     field_of_study: str = ""
     start_date: str = ""
     end_date: str = ""
+    start_year: str = ""
+    end_year: str = ""
     gpa: str = ""
-    highlights: list[str] = field(default_factory=list)
+    highlights: list[str] = Field(default_factory=list)
 
 
-@dataclass
-class EmploymentEntry:
+class EmploymentEntry(ProfileSection):
     company: str
     role: str
     location: str = ""
@@ -38,35 +44,117 @@ class EmploymentEntry:
     end_date: str = ""
     is_current: bool = False
     description: str = ""
-    skills_used: list[str] = field(default_factory=list)
+    skills_used: list[str] = Field(default_factory=list)
 
 
-@dataclass
-class ProjectEntry:
+class ProjectEntry(ProfileSection):
     title: str
     role: str = ""
     description: str = ""
     url: str = ""
-    skills_used: list[str] = field(default_factory=list)
-    highlights: list[str] = field(default_factory=list)
+    skills_used: list[str] = Field(default_factory=list)
+    highlights: list[str] = Field(default_factory=list)
 
 
-@dataclass
-class SkillEntry:
+class SkillEntry(ProfileSection):
     name: str
     category: str = "General"  # e.g. "Programming Languages", "Frameworks", "Cloud"
     proficiency_level: str = "Intermediate"  # "Beginner", "Intermediate", "Advanced", "Expert"
-    years_experience: float = 0.0
+    years_experience: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
 
-@dataclass
-class CertificationEntry:
+class CertificationEntry(ProfileSection):
     name: str
     issuer: str
     issue_date: str = ""
     expiration_date: str = ""
     credential_id: str = ""
     credential_url: str = ""
+
+
+class ProfileUpdateRequest(BaseModel):
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
+
+    name: str | None = Field(default=None, max_length=255)
+    full_name: str | None = Field(default=None, max_length=255)
+    headline: str | None = Field(default=None, max_length=500)
+    summary: str | None = None
+    contact_info: ContactInfo | None = None
+    contact_email: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    location: str | None = None
+    linkedin_url: str | None = None
+    github_url: str | None = None
+    portfolio_url: str | None = None
+    languages: list[str] | None = None
+    education: list[EducationEntry] | None = None
+    educations: list[EducationEntry] | None = None
+    employment: list[EmploymentEntry] | None = None
+    experiences: list[EmploymentEntry] | None = None
+    projects: list[ProjectEntry] | None = None
+    skills: list[SkillEntry | str] | None = None
+    certifications: list[CertificationEntry] | None = None
+
+
+def normalized_profile_fields(payload: ProfileUpdateRequest) -> dict[str, Any]:
+    raw = payload.model_dump(exclude_unset=True)
+    data: dict[str, Any] = {}
+
+    name = raw.get("name") if raw.get("name") is not None else raw.get("full_name")
+    if name is not None:
+        data["name"] = name
+    if raw.get("headline") is not None:
+        data["headline"] = raw["headline"]
+    if raw.get("summary") is not None:
+        data["summary"] = raw["summary"]
+
+    contact = dict(raw.get("contact_info") or {})
+    if raw.get("contact_email") is not None:
+        contact["email"] = raw["contact_email"]
+    elif raw.get("email") is not None:
+        contact["email"] = raw["email"]
+    if raw.get("phone") is not None:
+        contact["phone"] = raw["phone"]
+    if raw.get("location") is not None:
+        contact["location"] = raw["location"]
+    if raw.get("linkedin_url") is not None:
+        contact["linkedin"] = raw["linkedin_url"]
+    if raw.get("github_url") is not None:
+        contact["github"] = raw["github_url"]
+    if raw.get("portfolio_url") is not None:
+        contact["portfolio"] = raw["portfolio_url"]
+    if raw.get("languages") is not None:
+        contact["languages"] = raw["languages"]
+
+    if contact or raw.get("contact_info") is not None:
+        data["contact_info"] = contact
+
+    edu = raw.get("education") if raw.get("education") is not None else raw.get("educations")
+    if edu is not None:
+        data["education"] = edu
+
+    emp = raw.get("employment") if raw.get("employment") is not None else raw.get("experiences")
+    if emp is not None:
+        data["employment"] = emp
+
+    if raw.get("projects") is not None:
+        data["projects"] = raw["projects"]
+
+    if raw.get("certifications") is not None:
+        data["certifications"] = raw["certifications"]
+
+    skills_raw = raw.get("skills")
+    if skills_raw is not None:
+        normalized_skills: list[dict[str, Any]] = []
+        for s in skills_raw:
+            if isinstance(s, str):
+                normalized_skills.append({"name": s.strip()})
+            elif isinstance(s, dict):
+                normalized_skills.append(s)
+        data["skills"] = normalized_skills
+
+    return data
 
 
 @dataclass

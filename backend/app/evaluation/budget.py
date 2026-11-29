@@ -10,10 +10,13 @@ Enforces:
 
 from __future__ import annotations
 
+from decimal import ROUND_CEILING, Decimal
 import threading
 from typing import Mapping
 
 from pydantic import BaseModel, ConfigDict, Field
+
+MICROS_PER_USD = 1_000_000
 
 
 class BudgetExceededError(Exception):
@@ -98,13 +101,21 @@ class BudgetSummary(BaseModel):
     is_exhausted: bool
 
 
+def _rounded_token_cost(pricing: ModelPricing, input_tokens: int, output_tokens: int) -> float:
+    micros = (
+        input_tokens * Decimal(str(pricing.input_rate_per_million))
+        + output_tokens * Decimal(str(pricing.output_rate_per_million))
+    )
+    return float(micros.to_integral_value(rounding=ROUND_CEILING) / MICROS_PER_USD)
+
+
 def estimate_call_cost(
     model_alias: str,
     estimated_input_tokens: int = 1800,
     max_output_tokens: int = 1000,
     pricing_table: Mapping[str, ModelPricing] | None = None,
 ) -> float:
-    """Calculate worst-case dispatch cost for a model call."""
+    """Calculate worst-case dispatch cost, rounding up to whole micro-USD."""
     table = pricing_table or DEFAULT_PRICING_TABLE
     pricing = table.get(model_alias)
     if pricing is None:
@@ -117,9 +128,7 @@ def estimate_call_cost(
         )
 
     effective_input_tokens = estimated_input_tokens + pricing.injected_overhead_tokens
-    in_cost = (effective_input_tokens / 1_000_000.0) * pricing.input_rate_per_million
-    out_cost = (max_output_tokens / 1_000_000.0) * pricing.output_rate_per_million
-    return round(in_cost + out_cost, 6)
+    return _rounded_token_cost(pricing, effective_input_tokens, max_output_tokens)
 
 
 def calculate_actual_cost(
@@ -128,7 +137,7 @@ def calculate_actual_cost(
     reported_output_tokens: int,
     pricing_table: Mapping[str, ModelPricing] | None = None,
 ) -> float:
-    """Calculate actual cost incurred from reported provider usage tokens."""
+    """Calculate reported usage cost, rounding up to whole micro-USD."""
     table = pricing_table or DEFAULT_PRICING_TABLE
     pricing = table.get(model_alias)
     if pricing is None:
@@ -139,9 +148,7 @@ def calculate_actual_cost(
             injected_overhead_tokens=0,
         )
 
-    in_cost = (reported_input_tokens / 1_000_000.0) * pricing.input_rate_per_million
-    out_cost = (reported_output_tokens / 1_000_000.0) * pricing.output_rate_per_million
-    return round(in_cost + out_cost, 6)
+    return _rounded_token_cost(pricing, reported_input_tokens, reported_output_tokens)
 
 
 class BudgetTracker:

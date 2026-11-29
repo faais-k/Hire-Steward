@@ -42,7 +42,7 @@ Do not return stack traces, secret values, full provider requests, raw resumes o
 - `POST /api/v1/compensation/assessments` — synchronously stores one deterministic compensation-only assessment. Required `job_reference` is an opaque ID; `reported_status` is `PAID`, `UNPAID`, or `UNKNOWN`. For a paid report, send either `amount` or paired `minimum_amount`/`maximum_amount`, each as a decimal string, and source `currency`/`period`. `evidence_reference`, when present, is an opaque identifier limited to letters, digits, `.`, `_`, `:`, and `-`; URL-shaped values are rejected with the safe HTTP `422` response `{"detail":"INVALID_REQUEST"}`. Monthly input is annualized only after evidence is trusted and only with `period: "MONTH"` and `recurring: true`. The server loads the persisted preference in a transaction and snapshots its amount, currency, period, and version. **Every observation received through this public endpoint is `UNVERIFIED`**, returns `REVIEW_REQUIRED`/`EVIDENCE_UNVERIFIED`, and has `eligible_to_submit: false`, regardless of amount or reported status. A caller cannot set a verification state, trusted status, outcome, reason code, or threshold; unknown fields are rejected with safe HTTP `422` response `{"detail":"INVALID_REQUEST"}`. The endpoint returns reported fields (`reported_status`, `reported_amount`, `reported_currency`, `reported_period`, `reported_evidence_reference`) and an explicit evidence verification state. An arbitrary accepted opaque reference is metadata only; it is not proof of retrieval, authenticity, or support for an amount. A reported unpaid status is not presented as a confirmed unpaid fact; a trusted, confirmed unpaid classification will remain independently blocked once an authorized verifier exists.
 - `GET /api/v1/compensation/assessments/{assessment_id}` — returns the threshold snapshot and reported observation. Legacy rows without verification provenance are treated as unverified by the effective API result; original stored assessment fields are preserved but are not authoritative for eligibility.
 
-These assessment endpoints are not connected to job discovery, matching, the dashboard, scheduling, application preparation, or submission. There is no submission route in the current backend. The backend currently has **no complete trusted compensation evidence-ingestion or verification path**. The public API can only record an unverified observation; even a `MEETS_THRESHOLD` result from the pure domain evaluator for an internally trusted test fixture would not authorize application submission. Assessment is not application eligibility, user consent, or permission to submit.
+Public compensation assessments record unverified observations. Application approval uses a separate, guarded Ashby discovery path that binds structured salary to the exact board, posting and observation. It rejects stale, missing or conflicting evidence. The backend supports simulation and recording an external submission that the candidate already completed. See [ADR-0031](decisions/ADR-0031-compensation-provenance-and-packet-review.md).
 
 ### Implemented in Foundation 2
 
@@ -51,24 +51,28 @@ These assessment endpoints are not connected to job discovery, matching, the das
 ### Health and system
 
 - `GET /health` — process liveness only.
-- `GET /ready` — readiness: DB connectivity and required schema/config state.
+- `GET /ready` checks the database, schema, policy state and, when background services are enabled, the local worker's persisted heartbeat and threads. Worker unavailability returns HTTP 503 with `BACKGROUND_WORKER_NOT_READY`.
 - `GET /api/v1/system/status` — application version, scheduler state, worker heartbeat, next run time, enabled source count. Must not reveal secrets.
-- `POST /api/v1/system/pause` — pause selected work class (`discovery`, `preparation`, `submission`, `all`). Requires authenticated local action if remote mode exists.
-- `POST /api/v1/system/resume` — resume a paused class after checks.
+- `POST /api/v1/system/worker/pause` and `POST /api/v1/system/worker/resume` control the current process's worker. An unavailable worker returns HTTP 503.
 
 ### Settings and profile
 
-- `GET /api/v1/settings`
-- `PATCH /api/v1/settings/targeting`
-- `PATCH /api/v1/settings/policies`
-- `PATCH /api/v1/settings/schedule`
-- `PATCH /api/v1/settings/privacy`
-- `POST /api/v1/settings/consents` — create versioned scope consent.
-- `DELETE /api/v1/settings/consents/{consent_id}` — revoke future actions; preserve audit history.
+Read settings with `GET /api/v1/settings`. Submit partial updates with `PATCH` or the compatible `PUT` on the same path. The service validates merged values, persists them in `user_settings`, and audits the updated field names.
 
-All patches validate the entire setting, persist a version, and write an audit event. Secret changes are handled through a separate credential flow; API responses never return stored secret contents.
+| Field | API type | Default | Validation |
+| --- | --- | --- | --- |
+| `target_roles` | Array of strings | AI Engineer, AI Developer, AI/backend, Forward Deployed Engineer | Excluded role categories require `allow_broadened_roles`. |
+| `target_locations` | Array of strings | Remote, Bengaluru, India | Values are location strings. |
+| `workplace_arrangements` | Array of strings | `remote`, `hybrid` | Items use `remote`, `hybrid`, or `onsite`. |
+| `sponsorship_requirement` | String | `not_required` | `not_required`, `required`, or `will_sponsor_only`. |
+| `same_company_cooldown_days` | Integer | 30 | 0 through 730 inclusive. |
+| `daily_application_cap` | Integer | 5 | 1 through 100 inclusive. |
+| `auto_tailor_resume` | Boolean | `true` | Controls automatic draft generation during readiness, planning and handoff. Explicit draft requests stay available. |
+| `dry_run_simulation_mode` | Boolean | `true` | `false` returns HTTP 422 with `SIMULATION_DISABLED` from both simulation routes before dispatch or replay. Scenario values belong to simulation requests. |
 
-`PATCH /api/v1/settings/policies` includes the user's `minimum_compensation` preference. Its implemented request shape is `{ "minimum_compensation": { "amount": "100000.00", "currency": "INR", "period": "YEAR" } }`; amount is a strict decimal string to avoid binary floating-point ambiguity. The database migration defaults the local profile setting to INR 100,000/year. Accept any finite, non-negative amount, including zero, and reject malformed, negative, NaN, infinite, or otherwise invalid input with HTTP `422`. A future UI must label the setting **Minimum annual compensation (INR per year)** and describe any conversion basis. A successful intentional change records previous/new values, timestamp, server-assigned actor and settings version in a redacted audit row, without unrelated sensitive data. The server owns validation and persistence; a client or model cannot supply authority for policy decisions.
+The same API persists `allow_broadened_roles`, `ai_provider_mode` and `ai_budget_limit_usd`. Credentials use runtime configuration. The settings round trip is covered by `test_settings_roundtrip.py` and the dedicated PostgreSQL test in `test_m2_postgres_integration.py`.
+
+`minimum_compensation` uses `{ "minimum_compensation": { "amount": "100000.00", "currency": "INR", "period": "YEAR" } }`. The amount is a finite, nonnegative decimal string. The default is INR 100,000 per year. A successful change records values, timestamp, actor and version in the compensation audit. The server owns validation and persistence.
 
 ### Compensation evidence trust boundary
 
@@ -110,17 +114,15 @@ Each future job assessment response must include the threshold amount/currency/a
 
 ### Application preparation and workflow
 
-- `POST /api/v1/jobs/{job_id}/prepare` — creates preparation task; no external submission.
-- `GET /api/v1/applications`
-- `GET /api/v1/applications/{application_id}`
-- `GET /api/v1/applications/{application_id}/timeline`
-- `GET /api/v1/applications/{application_id}/preview`
-- `PATCH /api/v1/applications/{application_id}/answers/{answer_id}` — user correction with version check.
-- `POST /api/v1/applications/{application_id}/approve-preview` — captures approval for exact preview hash and scope.
-- `POST /api/v1/applications/{application_id}/submit` — accepts only a valid approval/consent ID and idempotency key; backend reruns all gates and creates an immutable attempt.
-- `POST /api/v1/applications/{application_id}/reconcile` — starts read-only status reconciliation or requests manual review; it is not itself a retry.
-- `POST /api/v1/applications/{application_id}/manual-handoff` — returns official source URL, prepared artifacts and missing items.
-- `POST /api/v1/applications/{application_id}/skip` — stores a reason.
+- `POST /api/v1/preparation/tailor` returns generated documents and a signed `draft_evidence_token`. Include it when freezing generated documents and any edits. A stale token returns HTTP 409 `DRAFT_EVIDENCE_INVALID`.
+- `POST /api/v1/preparation/plan` and `POST /api/v1/applications/{application_id}/submission-plan` create a frozen unreviewed packet. The approval flag on older preparation clients has no authority.
+- `POST /api/v1/preparation/plan/{plan_id}/review` records candidate review of the displayed `packet_sha256`. A changed hash returns HTTP 409 `PLAN_CHANGED`.
+- `POST /api/v1/preparation/plan/{plan_id}/approve` and `POST /api/v1/applications/{application_id}/plans/{plan_id}/approve` recheck the five authorization prerequisites. Missing review returns HTTP 422 `USER_REVIEW_REQUIRED`.
+- `POST /api/v1/applications/{application_id}/simulate-submission` rehearses against the frozen packet. An explicitly supplied missing packet or posting returns HTTP 404. Reusing a key for a different packet or mode returns HTTP 422. Simulated failures without a receipt carry the stored outcome and error code.
+- `GET /api/v1/applications/{application_id}/handoff` selects the employer destination from the current immutable observation used by the approval policy. It withholds a destination if its stored proof cannot be verified. Each frozen answer must match its specific consented Answer Bank entry.
+- `POST /api/v1/applications/{application_id}/confirm-submission` records the candidate's explicit confirmation of an external submission in the local tracker.
+
+See the [mounted route inventory](ROUTE_INVENTORY.md) for the remaining operations.
 
 ### Answer bank
 

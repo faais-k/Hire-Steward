@@ -20,13 +20,38 @@ REFERENCE_PATTERN = r"^[A-Za-z0-9._:-]+$"
 EXTENDED_DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 
+class ApiError(BaseModel):
+    detail: str
+
+
+class PlanApprovalResponse(BaseModel):
+    plan_id: str
+    application_id: str
+    review_state: str
+    approval_state: str
+    packet_hash: str
+    packet_sha256: str
+    reviewed_at: str
+    message: str
+
+
+def error_response(description: str) -> dict:
+    return {
+        "description": description,
+        "content": {"application/json": {"schema": ApiError.model_json_schema()}},
+    }
+
+
+DATABASE_UNAVAILABLE_RESPONSE = error_response(
+    "The local database is not configured, unavailable, or missing a required migration."
+)
+
+
 def parse_money_string(value: object) -> Decimal:
-    if (
-        not isinstance(value, str)
-        or len(value) > 19
-        or not MONEY_PATTERN.fullmatch(value)
-    ):
+    if not isinstance(value, str) or not MONEY_PATTERN.fullmatch(value):
         raise ValueError("amount must be a plain decimal string with at most two decimal places")
+    if len(value) > 19:
+        raise ValueError("amount exceeds the supported precision")
     try:
         amount = Decimal(value)
     except InvalidOperation as exc:

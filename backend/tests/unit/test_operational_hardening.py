@@ -2,13 +2,38 @@
 
 from __future__ import annotations
 
+import io
+import json
 import logging
+import re
+import shutil
+import subprocess
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 
-from backend.app.logging_config import RedactingFormatter, correlation_id_ctx
+from backend.app.logging_config import JsonLogFormatter, RedactingFormatter, configure_logging, correlation_id_ctx
 from backend.app.main import create_app
+
+
+@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows launcher acceptance")
+def test_workspace_launcher_rejects_occupied_port_before_docker_or_database():
+    probe = """
+    function Get-NetTCPConnection { [pscustomobject]@{ LocalAddress='0.0.0.0'; LocalPort=14682 } }
+    function docker { throw 'Unexpected Docker invocation' }
+    function uv { throw 'Unexpected database invocation' }
+    try { & ./start-workspace.ps1 -Port 14682; exit 2 }
+    catch {
+        if ($_.Exception.Message -like 'Port 14682 is occupied.*') { exit 0 }
+        throw
+    }
+    """
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", probe],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_redacting_formatter_masks_secrets_and_pii() -> None:
@@ -51,6 +76,49 @@ def test_redacting_formatter_correlation_id() -> None:
         correlation_id_ctx.reset(token)
 
 
+def test_json_logs_redact_provider_credentials_in_message_and_correlation_id() -> None:
+    groq = "gsk_" + ("a" * 30)
+    gemini = "AIza" + ("b" * 35)
+    token = correlation_id_ctx.set(groq)
+    try:
+        record = logging.LogRecord("test", logging.INFO, "", 1, "provider=%s key=%s", (groq, gemini), None)
+        formatted = JsonLogFormatter().format(record)
+    finally:
+        correlation_id_ctx.reset(token)
+
+    assert groq not in formatted
+    assert gemini not in formatted
+    assert json.loads(formatted)["correlation_id"] == "[REDACTED_SECRET]"
+
+
+def test_configured_logging_emits_single_line_redacted_json(monkeypatch) -> None:
+    stream = io.StringIO()
+    root = logging.getLogger()
+    original_handlers, original_level = root.handlers, root.level
+    token = correlation_id_ctx.set("operator-request-7")
+    monkeypatch.setattr("sys.stderr", stream)
+    try:
+        configure_logging()
+        logging.getLogger("hire_steward.test").warning(
+            "Rejected database connection postgresql+psycopg://test:example-secret@127.0.0.1/test\n"
+            "candidate@example.test",
+        )
+    finally:
+        correlation_id_ctx.reset(token)
+        root.handlers = original_handlers
+        root.setLevel(original_level)
+
+    lines = stream.getvalue().splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert {"timestamp", "level", "logger", "correlation_id", "message"} <= record.keys()
+    assert record["correlation_id"] == "operator-request-7"
+    assert record["level"] == "WARNING"
+    assert record["logger"] == "hire_steward.test"
+    assert "example-secret" not in lines[0]
+    assert "candidate@example.test" not in lines[0]
+
+
 def test_correlation_id_middleware_and_system_endpoints() -> None:
     app = create_app()
     client = TestClient(app)
@@ -77,3 +145,11 @@ def test_correlation_id_middleware_and_system_endpoints() -> None:
     assert resp2.status_code == 200
     assert "X-Correlation-ID" in resp2.headers
     assert isinstance(resp2.json(), list)
+
+
+def test_correlation_id_replaces_untrusted_format() -> None:
+    client = TestClient(create_app())
+    for invalid in ("one two", "a" * 65, "bad	value", "invalid,value"):
+        response = client.get("/health", headers={"X-Correlation-ID": invalid})
+        assert response.status_code == 200
+        assert re.fullmatch(r"[a-f0-9]{32}", response.headers["X-Correlation-ID"])

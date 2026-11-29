@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { App } from '../App';
+import { api } from '../api/client';
 
 // Mock the API client
 vi.mock('../api/client', () => {
@@ -22,6 +23,7 @@ vi.mock('../api/client', () => {
         ],
         total: 1,
       }),
+      createJob: vi.fn(),
       getApplications: vi.fn().mockResolvedValue([
         {
           id: 'app-1',
@@ -69,11 +71,11 @@ vi.mock('../api/client', () => {
       ]),
       getSources: vi.fn().mockResolvedValue([
         {
-          id: 'src-1',
-          name: 'Manual Intake',
-          source_type: 'MANUAL',
-          status: 'ACTIVE',
-          active_gate: null,
+          source_name: 'manual',
+          display_name: 'Manual Intake',
+          capability_status: 'MANUAL_ONLY',
+          is_enabled: true,
+          live_fetching_enabled: false,
         },
       ]),
       getAiStatus: vi.fn().mockResolvedValue({
@@ -84,6 +86,7 @@ vi.mock('../api/client', () => {
         budget_cap_usd: 5.0,
         committed_spend_usd: 0.0,
       }),
+      getAiProviders: vi.fn().mockResolvedValue([]),
       getSettings: vi.fn().mockResolvedValue({
         application_cooldown_days: 30,
         daily_submission_cap: 5,
@@ -108,6 +111,8 @@ vi.mock('../api/client', () => {
         queue: { pending: 0, failed: 0 },
       }),
       getTasks: vi.fn().mockResolvedValue([]),
+      getInterviewAttempts: vi.fn().mockResolvedValue([]),
+      getInterviewQuestions: vi.fn().mockResolvedValue({ questions: [] }),
     },
   };
 });
@@ -120,11 +125,15 @@ describe('Hire-Steward React Application', () => {
   it('renders application navigation and brand header', async () => {
     render(<App />);
 
-    expect(screen.getAllByText('Hire-Steward').length).toBeGreaterThan(0);
-    expect(screen.getByText('Job Discovery Workbench')).toBeInTheDocument();
-    expect(screen.getByText('Overview')).toBeInTheDocument();
-    expect(screen.getAllByText('Opportunities').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Pipeline').length).toBeGreaterThan(0);
+    await waitFor(() => {
+      expect(screen.getAllByText('Hire-Steward').length).toBeGreaterThan(0);
+      expect(screen.getByText('Job Discovery Workbench')).toBeInTheDocument();
+      expect(screen.getByText('Overview')).toBeInTheDocument();
+      expect(screen.getAllByText('Opportunities').length).toBeGreaterThan(0);
+      expect(screen.getAllByText('Pipeline').length).toBeGreaterThan(0);
+      expect(screen.getAllByText('JOB_INGESTED').length).toBeGreaterThan(0);
+      expect(screen.getAllByText('85%').length).toBeGreaterThan(0);
+    });
   });
 
   it('navigates across core screens on sidebar clicks', async () => {
@@ -175,21 +184,81 @@ describe('Hire-Steward React Application', () => {
     });
   });
 
+  it('moves focus to the active view when skipping navigation and changing screens', async () => {
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText('85%', { exact: true, selector: '#profile-score-indicator' })).toBeVisible());
+    fireEvent.click(screen.getByRole('link', { name: 'Skip to main content' }));
+    expect(document.getElementById('overview-view')).toHaveFocus();
+
+    fireEvent.click(document.getElementById('nav-pipeline-btn')!);
+    expect(document.getElementById('pipeline-view')).toHaveFocus();
+  });
+
   it('opens and closes the manual Add Job modal', async () => {
     render(<App />);
 
     const addBtn = screen.getByRole('button', { name: /\+ Add Job/i });
+    addBtn.focus();
     fireEvent.click(addBtn);
 
     expect(screen.getByText('Manual Job Intake')).toBeInTheDocument();
     expect(document.getElementById('intake-title')).toBeInTheDocument();
     expect(document.getElementById('intake-employer')).toBeInTheDocument();
+    expect(document.getElementById('intake-title')).toHaveFocus();
 
     const closeBtn = screen.getByLabelText('Close dialog');
     fireEvent.click(closeBtn);
 
     await waitFor(() => {
       expect(screen.queryByText('Manual Job Intake')).not.toBeInTheDocument();
+      expect(addBtn).toHaveFocus();
     });
+  });
+
+  it('keeps the details of an unsaved job when intake fails', async () => {
+    vi.mocked(api.createJob).mockRejectedValueOnce(new Error('Check the posting URL'));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /\+ Add Job/i }));
+    fireEvent.change(screen.getByLabelText('Job Title *'), { target: { value: 'Platform Engineer' } });
+    fireEvent.change(screen.getByLabelText('Employer Name *'), { target: { value: 'Platform team' } });
+    fireEvent.change(screen.getByLabelText('Job Description Text *'), { target: { value: 'Maintain service reliability.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Job Posting' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Check the posting URL');
+    expect(screen.getByLabelText('Job Title *')).toHaveValue('Platform Engineer');
+  });
+
+  it('clears an active search and filters to reveal a saved opportunity', async () => {
+    const getJobs = vi.mocked(api.getJobs);
+    const defaultListing = getJobs.getMockImplementation()!;
+    const savedJob = {
+      id: 'new-job', title: 'Incident Response Engineer', employer_name: 'Local Systems',
+      observed_at: '2026-11-21T01:00:00Z', location: null, workplace_type: 'on_site' as const,
+      employment_type: null, description_text: 'Coordinate reliability and incident reviews.',
+      salary_min: null, salary_max: null, salary_currency: null, url: null,
+    };
+    getJobs.mockImplementation(async (params) => {
+      if (params?.search) return { items: [], total: 0 };
+      return defaultListing(params);
+    });
+    vi.mocked(api.createJob).mockResolvedValueOnce(savedJob);
+    try {
+      render(<App />);
+      fireEvent.change(document.getElementById('search-input')!, { target: { value: 'unrelated query' } });
+      fireEvent.change(screen.getByRole('combobox', { name: 'Filter by workplace type' }), { target: { value: 'remote' } });
+      fireEvent.click(screen.getByRole('button', { name: /\+ Add Job/i }));
+      fireEvent.change(screen.getByLabelText('Job Title *'), { target: { value: savedJob.title } });
+      fireEvent.change(screen.getByLabelText('Employer Name *'), { target: { value: savedJob.employer_name } });
+      fireEvent.change(screen.getByLabelText('Workplace Type'), { target: { value: 'on_site' } });
+      fireEvent.change(screen.getByLabelText('Job Description Text *'), { target: { value: savedJob.description_text } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save Job Posting' }));
+      await waitFor(() => {
+        expect(api.createJob).toHaveBeenCalledTimes(1);
+        expect(document.getElementById('search-input')).toHaveValue('');
+        expect(document.getElementById('jobs-container')).toHaveTextContent(savedJob.title);
+      });
+    } finally {
+      getJobs.mockImplementation(defaultListing);
+    }
   });
 });

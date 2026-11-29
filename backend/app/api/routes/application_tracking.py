@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from itertools import batched
 from typing import Any
 import uuid
 
@@ -12,12 +13,15 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
+from backend.app.api.schemas import PlanApprovalResponse, error_response
 from backend.app.adapters.simulated_ats import SimulatedAtsAdapter
 from backend.app.domain.application_preparation import ApplicationPreparationError
+from backend.app.domain.job_posting import InvalidJobIntakeError, validate_reference_url
 from backend.app.domain.submission_plan import SubmissionPlan
 from backend.app.services.answer_bank import list_answer_items
-from backend.app.services.application_preparation import prepare_application_draft
+from backend.app.services.application_preparation import automatic_tailoring_enabled, prepare_application_draft
 from backend.app.services.candidate_profile import get_or_create_profile
+from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
     SimulationMaterialsError,
@@ -25,12 +29,20 @@ from backend.app.services.simulation_service import (
     SimulationNotFoundError,
     SimulationPolicyError,
     execute_simulation,
+    has_explicit_plan_approval,
+    require_dry_run_enabled,
+    verify_plan_integrity,
+    verify_recorded_review,
+    verify_reviewed_facts,
 )
-from backend.app.services.user_settings import get_user_settings
+from backend.app.services.submission_eligibility import (
+    evaluate_compensation_eligibility,
+    evaluate_same_company_cooldown,
+)
 from backend.app.db.models import (
+    AnswerBankItem,
     ApplicationAttempt,
     AuditEvent,
-    CompensationAssessment,
     EmployerSubscription,
     JobPosting,
     JobPostingSnapshot,
@@ -55,6 +67,7 @@ from backend.app.domain.application_tracking import (
     TrackJobRequest,
 )
 from backend.app.services.application_tracking import (
+    application_can_be_confirmed,
     build_application_detail_view,
     confirm_application_submission,
     get_tracked_application,
@@ -63,6 +76,7 @@ from backend.app.services.application_tracking import (
     mark_application_reviewed,
     save_or_track_job,
     transition_application_status,
+    update_current_application,
     update_application_details,
 )
 
@@ -70,6 +84,81 @@ from backend.app.services.application_tracking import (
 router = APIRouter(prefix="/api/v1")
 
 VALID_SORT_BY = {"updated_at", "created_at", "last_status_change_at"}
+APPLICATION_NOT_FOUND = error_response("Application, plan, or posting unavailable")
+
+
+class JobTrackingStatus(BaseModel):
+    tracked: bool
+    application: TrackedApplicationDetailView | None
+
+
+class SimulationExecution(BaseModel):
+    attempt_id: str
+    application_id: str
+    submission_plan_id: str
+    attempt_number: int
+    idempotency_key: str
+    status: str
+    outcome: str
+    success: bool
+    mode_used: str
+    is_simulation: bool
+    receipt_id: str | None
+    error_code: str | None
+    error_message: str | None
+    duration_ms: int
+    plan_sha256: str
+    is_idempotent_replay: bool
+    started_at: str | None
+    completed_at: str | None
+    application_status: str
+
+
+class AttemptHistoryItem(BaseModel):
+    id: str
+    application_id: str
+    submission_plan_id: str
+    attempt_number: int
+    idempotency_key: str
+    simulation_mode: str
+    plan_sha256: str
+    status: str
+    outcome: str
+    error_code: str | None
+    error_message: str | None
+    simulated_receipt: str | None
+    metadata: dict[str, Any]
+    started_at: str | None
+    completed_at: str | None
+
+
+class HandoffAnswer(BaseModel):
+    question: str
+    answer: str
+    category: str
+
+
+class ManualHandoffResponse(BaseModel):
+    application_id: str
+    application_version: int
+    handoff_plan_id: str | None
+    job_title: str
+    employer_handle: str
+    destination_url: str | None
+    resume_markdown: str
+    cover_letter_markdown: str
+    answers: list[HandoffAnswer]
+    material_status: str
+    review_required: bool
+    unresolved_gates: list[str]
+    instructions: str
+
+
+def _get_application_or_404(session: Session, application_id: str) -> TrackedApplication:
+    try:
+        return get_tracked_application(session, application_id)
+    except ApplicationNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.code) from exc
 
 
 @router.post("/applications/track", status_code=status.HTTP_201_CREATED)
@@ -77,6 +166,7 @@ VALID_SORT_BY = {"updated_at", "created_at", "last_status_change_at"}
 def track_job(
     request: TrackJobRequest,
     session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
 ) -> TrackedApplicationDetailView:
     """Track a job posting in the user's application pipeline."""
     try:
@@ -131,15 +221,12 @@ def get_application(
     session: Session = Depends(get_session),
 ) -> TrackedApplicationDetailView:
     """Retrieve full application details, including status transition history."""
-    try:
-        app = get_tracked_application(session, application_id)
-    except ApplicationNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.code)
+    app = _get_application_or_404(session, application_id)
 
     return build_application_detail_view(session, app)
 
 
-@router.get("/jobs/{posting_id}/tracking")
+@router.get("/jobs/{posting_id}/tracking", response_model=JobTrackingStatus)
 def get_job_tracking_status(
     posting_id: str,
     session: Session = Depends(get_session),
@@ -153,20 +240,28 @@ def get_job_tracking_status(
     return {"tracked": True, "application": detail.model_dump()}
 
 
-@router.patch("/applications/{application_id}/status")
+@router.patch(
+    "/applications/{application_id}/status",
+    responses={
+        400: error_response("Direct submission confirmation is required"),
+        404: APPLICATION_NOT_FOUND,
+        409: error_response("Illegal application transition or stale version"),
+    },
+)
 def change_application_status(
     application_id: str,
     request: StatusTransitionRequest,
     session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
 ) -> TrackedApplicationDetailView:
     """Transition application status following valid state-machine rules."""
     try:
         app = transition_application_status(session, application_id, request)
     except ApplicationNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.code)
-    except (InvalidStateTransitionError, DirectAppliedTransitionNotAllowedError) as exc:
+    except DirectAppliedTransitionNotAllowedError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.code)
-    except ConcurrencyConflictError as exc:
+    except (InvalidStateTransitionError, ConcurrencyConflictError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.code)
 
     return build_application_detail_view(session, app)
@@ -177,9 +272,38 @@ def confirm_submission(
     application_id: str,
     request: SubmissionConfirmRequest,
     session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
 ) -> TrackedApplicationDetailView:
-    """Confirm external application submission, freezing submitted material snapshots."""
+    """Record an external submission, optionally binding the record to a current handoff."""
     try:
+        if request.handoff_plan_id is not None:
+            tracked = _get_application_or_404(session, application_id)
+            if request.expected_version is None:
+                raise HTTPException(status_code=422, detail="HANDOFF_VERSION_REQUIRED")
+            if request.expected_version != tracked.version:
+                raise ConcurrencyConflictError(request.expected_version, tracked.version)
+            if request.handoff_plan_id != tracked.approved_submission_plan_id or not application_can_be_confirmed(tracked):
+                raise HTTPException(status_code=409, detail="HANDOFF_REVIEW_REQUIRED")
+            packet = _build_manual_handoff_packet(session, tracked, lock_evidence=True)
+            if packet["handoff_plan_id"] != request.handoff_plan_id:
+                code = (
+                    "FACT_VERIFICATION_INVALID"
+                    if "FACT_VERIFICATION_INVALID" in packet["unresolved_gates"]
+                    else "HANDOFF_REVIEW_REQUIRED"
+                )
+                raise HTTPException(status_code=409, detail=code)
+            if any(
+                submitted is not None and submitted != packet[key]
+                for key, submitted in (
+                    ("resume_markdown", request.resume_markdown),
+                    ("cover_letter_markdown", request.cover_letter_markdown),
+                )
+            ):
+                raise HTTPException(status_code=409, detail="HANDOFF_MATERIALS_CHANGED")
+            request = request.model_copy(update={
+                "resume_markdown": packet["resume_markdown"],
+                "cover_letter_markdown": packet["cover_letter_markdown"],
+            })
         app = confirm_application_submission(session, application_id, request)
     except ApplicationNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.code)
@@ -198,6 +322,7 @@ def mark_reviewed(
     application_id: str,
     request: MarkReviewedRequest,
     session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
 ) -> TrackedApplicationDetailView:
     """Mark application materials reviewed and transition to READY_FOR_REVIEW."""
     try:
@@ -217,6 +342,7 @@ def update_details(
     application_id: str,
     request: ApplicationUpdateRequest,
     session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
 ) -> TrackedApplicationDetailView:
     """Update notes, deadlines, or upcoming interview dates."""
     try:
@@ -234,6 +360,7 @@ def archive_app(
     application_id: str,
     request: StatusTransitionRequest | None = None,
     session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
 ) -> TrackedApplicationDetailView:
     """Archive an application."""
     req = request or StatusTransitionRequest(
@@ -253,14 +380,17 @@ def archive_app(
     return build_application_detail_view(session, app)
 
 
-@router.post("/applications/{application_id}/submission-plan")
+@router.post("/applications/{application_id}/submission-plan", response_model=SubmissionPlan,
+             responses={404: APPLICATION_NOT_FOUND, 409: error_response("Application closed or changed")})
 def create_submission_plan(
     application_id: str,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
 ) -> dict[str, Any]:
     """Generate and freeze an immutable submission plan packet for this application."""
-    app = get_tracked_application(session, application_id)
+    app = _get_application_or_404(session, application_id)
+    if not application_can_be_confirmed(app):
+        raise HTTPException(status_code=409, detail="APPLICATION_NOT_OPEN_FOR_SUBMISSION")
     posting = session.get(JobPosting, app.job_posting_id)
     if posting is None:
         raise HTTPException(status_code=404, detail="POSTING_NOT_FOUND")
@@ -279,9 +409,11 @@ def create_submission_plan(
     # Load tailored materials or prepare fresh draft
     resume = app.reviewed_resume_markdown or app.submitted_resume_snapshot
     cover_letter = app.reviewed_cover_letter_markdown or app.submitted_cover_letter_snapshot
-    if not resume or not cover_letter:
+    artifact_facts: dict[str, str] = {}
+    if (not resume or not cover_letter) and automatic_tailoring_enabled(session):
         try:
             draft = prepare_application_draft(session, posting.id)
+            artifact_facts = draft.fact_hashes
             resume = resume or draft.resume_markdown
             cover_letter = cover_letter or draft.cover_letter_markdown
         except ApplicationPreparationError as exc:
@@ -309,6 +441,8 @@ def create_submission_plan(
             "answer": a.answer,
             "category": a.category,
             "reuse_consent": a.reuse_consent,
+            "answer_id": a.id,
+            "fact_ids": list(a.fact_ids) if a.fact_ids else [],
         }
         for a in answers_db
     ]
@@ -319,6 +453,7 @@ def create_submission_plan(
         session,
         posting.id,
         current_application_id=app.id,
+        require_trusted_provenance=True,
     )
     is_compensation_eligible = eligibility.is_compensation_eligible
     is_cooldown_clear = eligibility.is_cooldown_clear
@@ -361,10 +496,14 @@ def create_submission_plan(
         resume_markdown=plan.resume_markdown,
         cover_letter_markdown=plan.cover_letter_markdown,
         review_state=plan.review_state,
+        review_evidence={"posting_hash": posting.current_raw_hash, "artifact_fact_hashes": artifact_facts},
     )
+    try:
+        update_current_application(session, app)
+    except ConcurrencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.code) from exc
     session.add(plan_model)
 
-    now = datetime.now(timezone.utc)
     if not app.reviewed_resume_markdown:
         app.reviewed_resume_markdown = resume
     if not app.reviewed_cover_letter_markdown:
@@ -381,14 +520,22 @@ def create_submission_plan(
     return plan.to_dict()
 
 
-@router.post("/applications/{application_id}/plans/{plan_id}/approve")
+@router.post(
+    "/applications/{application_id}/plans/{plan_id}/approve",
+    response_model=PlanApprovalResponse,
+    responses={
+        404: APPLICATION_NOT_FOUND,
+        409: error_response("Application closed or changed"),
+        422: error_response("Candidate review, verified facts or valid packet required"),
+    },
+)
 def approve_application_plan(
     application_id: str,
     plan_id: str,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
 ) -> dict[str, Any]:
-    """Explicitly review and approve a frozen submission plan for this application."""
+    """Authorize an already reviewed packet for this application."""
     from backend.app.services.simulation_service import (
         approve_submission_plan_and_application,
         SimulationNotFoundError,
@@ -404,6 +551,9 @@ def approve_application_plan(
         )
     except SimulationNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.code)
+    except SimulationPolicyError as exc:
+        code = 422 if exc.code in {"USER_REVIEW_REQUIRED", "FACT_VERIFICATION_INVALID"} else 409
+        raise HTTPException(status_code=code, detail=exc.code) from exc
     except (SimulationIntegrityError, SimulationMaterialsError, SimulationMismatchError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{exc.code}: {exc.message}")
 
@@ -414,7 +564,8 @@ class SimulateSubmissionRequest(BaseModel):
     idempotency_key: str | None = None
 
 
-@router.post("/applications/{application_id}/simulate-submission")
+@router.post("/applications/{application_id}/simulate-submission", response_model=SimulationExecution,
+             responses={404: APPLICATION_NOT_FOUND})
 def simulate_submission(
     application_id: str,
     payload: SimulateSubmissionRequest | None = None,
@@ -422,7 +573,7 @@ def simulate_submission(
     _guard: None = Depends(require_local_same_origin),
 ) -> dict[str, Any]:
     """Simulate ATS dispatch and dry-run application submission via unified simulation service."""
-    app = get_tracked_application(session, application_id)
+    _get_application_or_404(session, application_id)
 
     mode = payload.mode if payload and payload.mode else "SUCCESS"
     from backend.app.adapters.simulated_ats import VALID_SIMULATION_MODES
@@ -433,22 +584,22 @@ def simulate_submission(
         )
     idempotency_key = payload.idempotency_key if payload and payload.idempotency_key else None
 
-    # Resolve or create plan
-    plan_id = payload.plan_id if payload else None
-    if not plan_id:
-        existing_plan = session.scalar(
-            select(SubmissionPlanModel)
-            .where(SubmissionPlanModel.application_id == application_id)
-            .order_by(SubmissionPlanModel.created_at.desc())
-            .limit(1)
-        )
-        if existing_plan:
-            plan_id = existing_plan.id
-        else:
-            plan_dict = create_submission_plan(application_id, session)
-            plan_id = plan_dict["plan_id"]
-
     try:
+        plan_id = payload.plan_id if payload else None
+        if plan_id is None:
+            existing_plan = session.scalar(
+                select(SubmissionPlanModel)
+                .where(SubmissionPlanModel.application_id == application_id)
+                .order_by(SubmissionPlanModel.created_at.desc())
+                .limit(1)
+            )
+            if existing_plan:
+                plan_id = existing_plan.id
+            else:
+                require_dry_run_enabled(session)
+                plan_dict = create_submission_plan(application_id, session)
+                plan_id = plan_dict["plan_id"]
+
         res = execute_simulation(
             session,
             plan_id=plan_id,
@@ -459,7 +610,7 @@ def simulate_submission(
         )
     except SimulationNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.code)
-    except (SimulationIntegrityError, SimulationMaterialsError, SimulationMismatchError) as exc:
+    except (SimulationIntegrityError, SimulationMaterialsError, SimulationMismatchError, SimulationPolicyError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{exc.code}: {exc.message}")
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
@@ -475,7 +626,7 @@ def simulate_submission(
         "success": res.success,
         "mode_used": mode,
         "is_simulation": True,
-        "receipt_id": res.receipt,
+        "receipt_id": res.receipt or None,
         "error_code": res.error_code,
         "error_message": res.error_message,
         "duration_ms": res.duration_ms,
@@ -487,13 +638,14 @@ def simulate_submission(
     }
 
 
-@router.get("/applications/{application_id}/attempts")
+@router.get("/applications/{application_id}/attempts", response_model=list[AttemptHistoryItem],
+            responses={404: APPLICATION_NOT_FOUND})
 def list_application_attempts(
     application_id: str,
     session: Session = Depends(get_session),
 ) -> list[dict[str, Any]]:
     """List all persisted execution attempts for a tracked application."""
-    get_tracked_application(session, application_id)
+    _get_application_or_404(session, application_id)
     attempts = list(
         session.scalars(
             select(ApplicationAttempt)
@@ -524,14 +676,74 @@ def list_application_attempts(
 
 
 
-@router.get("/applications/{application_id}/handoff")
+def _consented_handoff_answers(
+    session: Session, plan: SubmissionPlanModel, *, lock_evidence: bool,
+) -> tuple[list[dict[str, str]], str | None]:
+    if not isinstance(plan.answers_json, list):
+        return [], "INVALID_PLAN_ANSWERS"
+    if not plan.answers_json:
+        return [], None
+
+    frozen_answers: list[tuple[str, str, str, str, list[str]]] = []
+    for frozen in plan.answers_json:
+        if not isinstance(frozen, dict) or frozen.get("reuse_consent") is not True:
+            return [], "ANSWER_CONSENT_REVOKED"
+        question, answer, category = frozen.get("question"), frozen.get("answer"), frozen.get("category", "general")
+        if not all(isinstance(value, str) for value in (question, answer, category)):
+            return [], "INVALID_PLAN_ANSWERS"
+
+        answer_id = frozen.get("answer_id")
+        if not isinstance(answer_id, str) or not answer_id:
+            return [], "ANSWER_REAPPROVAL_REQUIRED"
+        fact_ids = frozen.get("fact_ids", [])
+        if not isinstance(fact_ids, list) or any(not isinstance(fact_id, str) or not fact_id for fact_id in fact_ids):
+            return [], "INVALID_PLAN_ANSWERS"
+        frozen_answers.append((answer_id, question, answer, category, fact_ids))
+
+    answer_ids = sorted({frozen[0] for frozen in frozen_answers})
+    by_id: dict[str, AnswerBankItem] = {}
+    for batch in batched(answer_ids, 500):
+        query = select(AnswerBankItem).where(
+            AnswerBankItem.id.in_(batch),
+            AnswerBankItem.is_revoked.is_(False),
+            AnswerBankItem.reuse_consent.is_(True),
+        ).order_by(AnswerBankItem.id)
+        if lock_evidence:
+            query = query.with_for_update(read=True)
+        by_id.update((item.id, item) for item in session.scalars(query))
+
+    answers = []
+    for answer_id, question, answer, category, fact_ids in frozen_answers:
+        item = by_id.get(answer_id)
+        if item is None:
+            return [], "ANSWER_CONSENT_REVOKED"
+        if (
+            (question, answer, category) != (item.question, item.answer, item.category)
+            or fact_ids != (item.fact_ids or [])
+        ):
+            return [], "ANSWER_CHANGED_AFTER_APPROVAL"
+        answers.append({"question": question, "answer": answer, "category": category})
+    return answers, None
+
+
+@router.get("/applications/{application_id}/handoff", response_model=ManualHandoffResponse,
+            responses={404: APPLICATION_NOT_FOUND})
 def get_manual_handoff_packet(
     application_id: str,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Assemble manual submission packet for external employer portal application."""
-    app = get_tracked_application(session, application_id)
-    posting = session.get(JobPosting, app.job_posting_id)
+    return _build_manual_handoff_packet(session, _get_application_or_404(session, application_id))
+
+
+def _build_manual_handoff_packet(
+    session: Session, app: TrackedApplication, *, lock_evidence: bool = False,
+) -> dict[str, Any]:
+    posting_query = select(JobPosting).where(JobPosting.id == app.job_posting_id)
+    if lock_evidence:
+        get_minimum_compensation(session, lock=True)
+        posting_query = posting_query.with_for_update(read=True)
+    posting = session.scalar(posting_query.execution_options(populate_existing=True))
     if posting is None:
         raise HTTPException(status_code=404, detail="POSTING_NOT_FOUND")
 
@@ -540,17 +752,23 @@ def get_manual_handoff_packet(
 
     snapshot = session.scalar(
         select(JobPostingSnapshot)
-        .where(JobPostingSnapshot.posting_id == posting.id)
-        .order_by(JobPostingSnapshot.captured_at.desc())
-        .limit(1)
+        .where(
+            JobPostingSnapshot.posting_id == posting.id,
+            JobPostingSnapshot.source_raw_hash == posting.current_raw_hash,
+        )
     )
     job_title = snapshot.title if snapshot else "Target Role"
-    destination_url = snapshot.canonical_url if snapshot else None
+    unresolved_gates: list[str] = []
+    try:
+        destination_url = validate_reference_url(snapshot.canonical_url if snapshot else None)
+    except InvalidJobIntakeError:
+        destination_url = None
+        unresolved_gates.append("INVALID_DESTINATION_REFERENCE")
 
     # Load tailored materials or prepare fresh draft
     resume = app.reviewed_resume_markdown or app.submitted_resume_snapshot
     cover_letter = app.reviewed_cover_letter_markdown or app.submitted_cover_letter_snapshot
-    if not resume or not cover_letter:
+    if (not resume or not cover_letter) and automatic_tailoring_enabled(session):
         try:
             draft = prepare_application_draft(session, posting.id)
             resume = resume or draft.resume_markdown
@@ -560,11 +778,6 @@ def get_manual_handoff_packet(
                 status_code=422,
                 detail=f"APPLICATION_MATERIALS_INCOMPLETE: Cannot prepare application draft: {exc.message}",
             )
-        except Exception as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"APPLICATION_MATERIALS_INCOMPLETE: Draft preparation failed: {exc}",
-            )
 
     if not resume or not cover_letter:
         raise HTTPException(
@@ -572,83 +785,62 @@ def get_manual_handoff_packet(
             detail="APPLICATION_MATERIALS_INCOMPLETE: Tailored resume and cover letter are required.",
         )
 
-    # Evaluate unresolved safety gates
-    unresolved_gates: list[str] = []
+    compensation = evaluate_compensation_eligibility(session, posting, require_trusted_provenance=True)
+    if not compensation.is_eligible:
+        if posting.compensation_provenance is not None:
+            destination_url = None
+        unresolved_gates.append(compensation.reason_code)
+    cooldown = evaluate_same_company_cooldown(session, posting, current_application_id=app.id)
+    if not cooldown.is_clear:
+        unresolved_gates.append(cooldown.reason_code)
+    if posting.lifecycle_status != "ACTIVE":
+        unresolved_gates.append("JOB_POSTING_NOT_ACTIVE")
 
-    # 1. Compensation check
-    comp_assess = session.scalar(
-        select(CompensationAssessment)
-        .where(CompensationAssessment.job_reference == posting.id)
-        .order_by(CompensationAssessment.created_at.desc())
-        .limit(1)
-    )
-    is_compensation_eligible = False
-    if comp_assess is not None:
-        if (
-            comp_assess.reported_status == "PAID"
-            and comp_assess.evidence_verification_state == "VERIFIED"
-            and comp_assess.outcome == "MEETS_THRESHOLD"
-        ):
-            is_compensation_eligible = True
-    if not is_compensation_eligible:
-        unresolved_gates.append("COMPENSATION_VERIFICATION_REQUIRED")
+    can_record = application_can_be_confirmed(app)
+    if not can_record:
+        unresolved_gates.append("APPLICATION_NOT_OPEN_FOR_SUBMISSION")
 
-    # 2. Cooldown check
-    is_cooldown_clear = False
-    if employer_handle and employer_handle.strip() and employer_handle != "unknown":
-        settings_dict = get_user_settings(session)
-        cooldown_days = int(settings_dict.get("same_company_cooldown_days", 30))
-        cutoff = datetime.now(timezone.utc) - timedelta(days=cooldown_days)
-        matching_sub_ids = list(session.scalars(
-            select(EmployerSubscription.id).where(EmployerSubscription.employer_handle == employer_handle)
-        ).all())
-        if matching_sub_ids:
-            matching_posting_ids = list(session.scalars(
-                select(JobPosting.id).where(JobPosting.subscription_id.in_(matching_sub_ids))
-            ).all())
-            if matching_posting_ids:
-                prior_app = session.scalar(
-                    select(TrackedApplication)
-                    .where(
-                        TrackedApplication.job_posting_id.in_(matching_posting_ids),
-                        TrackedApplication.id != app.id,
-                        TrackedApplication.status.in_([
-                            ApplicationStatus.APPLIED.value,
-                            ApplicationStatus.INTERVIEWING.value,
-                            ApplicationStatus.OFFER_RECEIVED.value,
-                        ]),
-                        TrackedApplication.created_at >= cutoff,
-                    )
-                    .limit(1)
-                )
-                is_cooldown_clear = (prior_app is None)
-            else:
-                is_cooldown_clear = True
+    reviewed = bool(app.reviewed_at and app.reviewed_resume_markdown and app.reviewed_cover_letter_markdown)
+    material_status = "REVIEWED_PENDING_APPROVAL" if reviewed else "GENERATED_UNREVIEWED"
+    plan = session.get(SubmissionPlanModel, app.approved_submission_plan_id) if app.approved_submission_plan_id else None
+    answers: list[dict[str, str]] = []
+    if plan is None or not has_explicit_plan_approval(app, plan):
+        unresolved_gates.append("CANDIDATE_PLAN_APPROVAL_REQUIRED" if reviewed else "CANDIDATE_MATERIAL_REVIEW_REQUIRED")
+    else:
+        try:
+            if not plan.resume_markdown or not plan.cover_letter_markdown:
+                raise SimulationMaterialsError("APPLICATION_MATERIALS_INCOMPLETE", "Missing frozen materials.")
+            verify_plan_integrity(plan, current_resume_text=resume, current_cover_letter_text=cover_letter)
+            verify_recorded_review(plan, app, posting)
+            verify_reviewed_facts(session, plan, lock=lock_evidence)
+        except (SimulationIntegrityError, SimulationMaterialsError, SimulationPolicyError) as exc:
+            unresolved_gates.append(exc.code)
         else:
-            is_cooldown_clear = True
-    if not is_cooldown_clear:
-        unresolved_gates.append("COOLDOWN_ACTIVE")
+            answers, answer_error = _consented_handoff_answers(session, plan, lock_evidence=lock_evidence)
+            if answer_error:
+                unresolved_gates.append(answer_error)
+            else:
+                material_status = "VERIFIED_APPROVED"
+                resume, cover_letter = plan.resume_markdown, plan.cover_letter_markdown
 
-    # 3. Materials review check
-    materials_reviewed = bool(app.reviewed_resume_markdown and app.reviewed_cover_letter_markdown)
-    if not materials_reviewed:
-        unresolved_gates.append("CANDIDATE_MATERIAL_REVIEW_REQUIRED")
-
-    answers_db = list_answer_items(session, include_revoked=False, consent_only=True)
-    answers = [
-        {"question": a.question, "answer": a.answer, "category": a.category}
-        for a in answers_db
-    ]
-
-    material_status = "VERIFIED_APPROVED" if materials_reviewed else "GENERATED_UNREVIEWED"
-    instructions = (
-        "Review all application materials thoroughly before submitting. Unreviewed AI drafts must be verified by candidate."
-        if unresolved_gates
-        else "Materials reviewed and safety gates satisfied. Copy and paste verified materials into the employer portal, then click 'Confirm Submission' to record the application."
-    )
+    if not can_record:
+        instructions = "The application is closed to new submissions. Keep this packet for your records."
+    elif "ANSWER_REAPPROVAL_REQUIRED" in unresolved_gates:
+        instructions = "Create and approve a new plan to link each answer to its current Answer Bank consent record."
+    elif "FACT_VERIFICATION_INVALID" in unresolved_gates:
+        instructions = "Review the evidence cited by the answers before using this handoff."
+    elif unresolved_gates:
+        instructions = "Resolve the listed checks before submitting these materials."
+    else:
+        instructions = (
+            "Materials reviewed and safety gates satisfied. Copy the approved materials into the employer's official portal. "
+            "After submitting there, use Confirm Manual Submission to record it here."
+        )
 
     return {
         "application_id": app.id,
+        "application_version": app.version,
+        "handoff_plan_id": plan.id if plan is not None and not unresolved_gates else None,
         "job_title": job_title,
         "employer_handle": employer_handle,
         "destination_url": destination_url,

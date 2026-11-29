@@ -21,14 +21,15 @@ import tempfile
 from typing import Any
 import uuid
 import zipfile
+from dataclasses import replace
 
 import pytest
-from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 from backend.app.db.models import (
     AnswerBankItem,
@@ -64,6 +65,9 @@ from backend.app.services.data_portability import (
     export_dataset,
     preview_import_dataset,
 )
+from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
+
+MIGRATION_HEAD = ScriptDirectory.from_config(Config("backend/alembic.ini")).get_current_head()
 
 
 def local_headers() -> dict[str, str]:
@@ -140,15 +144,7 @@ class IsolatedInstance:
         self.temp_dir = Path(tempfile.mkdtemp(prefix=f"hs_test_{name}_"))
         self.storage_root = self.temp_dir / "storage"
         self.storage_root.mkdir(parents=True, exist_ok=True)
-        self.engine = create_engine(
-            "sqlite+pysqlite://",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        config = Config("backend/alembic.ini")
-        with self.engine.connect() as conn:
-            config.attributes["connection"] = conn
-            command.upgrade(config, "head")
+        self.engine = create_migrated_sqlite_engine()
 
         self.factory = sessionmaker(bind=self.engine, expire_on_commit=False)
         self.evidence_settings = EvidenceSettings(storage_root=self.storage_root)
@@ -162,6 +158,88 @@ class IsolatedInstance:
         self.client.close()
         self.engine.dispose()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+
+def test_repeated_parse_keeps_only_canonical_blobs_and_rejects_corrupt_downloads() -> None:
+    instance = IsolatedInstance("repeat_parse")
+    try:
+        data = make_sample_docx_bytes()
+        for _ in range(2):
+            parsed = instance.client.post(
+                "/api/v1/profile/parse-document",
+                headers={"x-filename": "sample.docx", **local_headers()}, content=data,
+            )
+            assert parsed.status_code == 200, parsed.text
+        assert list((instance.storage_root / "staging").iterdir()) == []
+        result = parsed.json()
+        with instance.factory() as session:
+            version = session.get(CandidateDocumentVersion, result["document_version_id"])
+            for action, digest in (("original", version.blob_hash), ("text-artifact", version.text_artifact_hash)):
+                blob = session.get(CandidateDocumentBlob, digest)
+                path = instance.storage_root / blob.storage_key
+                path.write_bytes(b"x" * blob.byte_size)
+                response = instance.client.get(
+                    f"/api/v1/profile/documents/{version.document_id}/versions/{version.id}/{action}",
+                    headers=local_headers(),
+                )
+                assert response.status_code == 503
+                assert response.json()["detail"] == "EVIDENCE_STORAGE_INTEGRITY_ERROR"
+    finally:
+        instance.cleanup()
+
+
+def test_dual_artifact_parse_reserves_both_files_before_publishing() -> None:
+    instance = IsolatedInstance("dual_quota")
+    try:
+        data = make_sample_docx_bytes()
+        settings = replace(instance.evidence_settings, max_version_bytes=len(data), max_total_bytes=len(data))
+        instance.app.state.evidence_settings = settings
+        instance.app.state.evidence_storage.settings = settings
+        response = instance.client.post(
+            "/api/v1/profile/parse-document",
+            headers={"x-filename": "sample.docx", **local_headers()}, content=data,
+        )
+        assert response.status_code == 503, response.text
+        with instance.factory() as session:
+            assert session.scalar(select(CandidateDocument)) is None
+            assert session.scalar(select(CandidateDocumentBlob)) is None
+        assert instance.app.state.evidence_storage.managed_file_keys() == set()
+    finally:
+        instance.cleanup()
+
+
+def test_failed_dual_artifact_publication_reconciles_both_owned_files(monkeypatch) -> None:
+    from backend.app.services.candidate_evidence import reconcile_stale_reservations
+
+    instance = IsolatedInstance("dual_recovery")
+    try:
+        storage = instance.app.state.evidence_storage
+        place = storage.place
+        published = []
+
+        def fail_after_second_publication(staged):
+            created = place(staged)
+            published.append(staged.final_key)
+            if len(published) == 2:
+                raise OSError("disposable publication fault")
+            return created
+
+        monkeypatch.setattr(storage, "place", fail_after_second_publication)
+        response = instance.client.post(
+            "/api/v1/profile/parse-document",
+            headers={"x-filename": "sample.docx", **local_headers()}, content=make_sample_docx_bytes(),
+        )
+        assert response.status_code == 500
+        assert len(published) == 2 and all((instance.storage_root / key).is_file() for key in published)
+        with instance.factory() as session:
+            result = reconcile_stale_reservations(
+                session, storage, replace(instance.evidence_settings, reconciliation_grace_seconds=0)
+            )
+            assert result == {"released_reservations": 2, "protected_reservations": 0, "unexpected_files": 0}
+            assert session.scalar(select(CandidateDocumentBlob)) is None
+        assert storage.managed_file_keys() == set()
+    finally:
+        instance.cleanup()
 
 
 def test_binary_document_preservation_pdf_and_docx() -> None:
@@ -263,10 +341,11 @@ def test_submission_attempts_lifecycle_and_idempotency() -> None:
         seed_res = client.post("/api/v1/jobs/seed-fixtures", headers=local_headers())
         assert seed_res.status_code == 200
 
-        with instance.factory() as session:
+        with instance.factory.begin() as session:
             posting = session.scalars(select(JobPosting)).first()
             assert posting is not None
             posting_id = posting.id
+            seed_trusted_compensation(session, posting_id)
 
         # Create tracked application
         app_res = client.post(
@@ -298,11 +377,13 @@ def test_submission_attempts_lifecycle_and_idempotency() -> None:
         plan_id = plan_res.json()["plan_id"]
 
         # Explicit candidate approval of frozen plan
+        packet_review = review_frozen_test_packet(client, plan_res.json(), headers=local_headers())
+        assert packet_review.status_code == 200, packet_review.text
         approve_res = client.post(
             f"/api/v1/applications/{app_id}/plans/{plan_id}/approve",
             headers=local_headers(),
         )
-        assert approve_res.status_code == 200
+        assert approve_res.status_code == 200, approve_res.text
 
         # 1. First simulated attempt (SUCCESS mode)
         key_1 = f"attempt-key-{uuid.uuid4().hex}"
@@ -396,11 +477,11 @@ def test_complete_20_step_export_import_roundtrip() -> None:
         t_client = target.client
 
         # -------------------------------------------------------------
-        # STEP 1: Verify source schema at migration head 0009
+        # STEP 1: Verify source schema at the current migration head
         # -------------------------------------------------------------
         with source.engine.connect() as conn:
             head_rev = conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert head_rev in ("0009_binary_docs_attempts", "0010_background_tasks", "0011_plan_frozen_material")
+            assert head_rev == MIGRATION_HEAD
 
         # -------------------------------------------------------------
         # STEP 2: Candidate Profile
@@ -466,6 +547,10 @@ def test_complete_20_step_export_import_roundtrip() -> None:
         )
         assert res_fact.status_code == 201
         fact_id = res_fact.json()["fact_id"]
+        assert res_fact.json()["verification_state"] == "UNREVIEWED"
+        verified = s_client.post(f"/api/v1/facts/{fact_id}/verify", headers=local_headers())
+        assert verified.status_code == 200, verified.text
+        assert verified.json()["verification_state"] == "USER_VERIFIED"
 
         # -------------------------------------------------------------
         # STEP 6: Answer Bank items with consent variations
@@ -528,10 +613,11 @@ def test_complete_20_step_export_import_roundtrip() -> None:
         assert res_seed.status_code == 200
         assert res_seed.json()["postings_seeded"] >= 1
 
-        with source.factory() as session:
+        with source.factory.begin() as session:
             posting = session.scalars(select(JobPosting)).first()
             assert posting is not None
             posting_id = posting.id
+            seed_trusted_compensation(session, posting_id)
 
         # -------------------------------------------------------------
         # STEP 9: Compensation Preference, Audits, Assessments
@@ -593,11 +679,13 @@ def test_complete_20_step_export_import_roundtrip() -> None:
         assert len(packet_sha256) == 64
 
         # Explicit candidate approval of frozen plan
+        packet_review = review_frozen_test_packet(s_client, res_plan.json(), headers=local_headers())
+        assert packet_review.status_code == 200, packet_review.text
         approve_res = s_client.post(
             f"/api/v1/applications/{app_id}/plans/{plan_id}/approve",
             headers=local_headers(),
         )
-        assert approve_res.status_code == 200
+        assert approve_res.status_code == 200, approve_res.text
         packet_sha256 = approve_res.json()["packet_sha256"]
 
         # -------------------------------------------------------------
@@ -610,7 +698,7 @@ def test_complete_20_step_export_import_roundtrip() -> None:
             headers=local_headers(),
         )
         assert res_sim.status_code == 200
-        assert res_sim.json()["status"] == "SIMULATED_SUCCESS"
+        assert res_sim.json()["status"] == "SIMULATED_SUCCESS", res_sim.text
         assert res_sim.json()["application_status"] == "READY_FOR_REVIEW"
 
         # -------------------------------------------------------------
@@ -648,7 +736,7 @@ def test_complete_20_step_export_import_roundtrip() -> None:
         # -------------------------------------------------------------
         with target.engine.connect() as conn:
             target_head = conn.scalar(text("SELECT version_num FROM alembic_version"))
-            assert target_head in ("0009_binary_docs_attempts", "0010_background_tasks", "0011_plan_frozen_material")
+            assert target_head == MIGRATION_HEAD
 
         # -------------------------------------------------------------
         # STEP 16: Preview Import on Target Instance
@@ -730,6 +818,11 @@ def test_complete_20_step_export_import_roundtrip() -> None:
 
             t_audits = list(t_session.scalars(select(AuditEvent)).all())
             assert len(t_audits) >= 1
+
+        restored_handoff = t_client.get(f"/api/v1/applications/{app_id}/handoff", headers=local_headers())
+        assert restored_handoff.status_code == 200, restored_handoff.text
+        assert restored_handoff.json()["handoff_plan_id"] is None
+        assert "COMPENSATION_PROVENANCE_REQUIRED" in restored_handoff.json()["unresolved_gates"]
 
         # -------------------------------------------------------------
         # STEP 20: Secondary Export from target instance verifying parity

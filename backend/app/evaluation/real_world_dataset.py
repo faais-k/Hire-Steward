@@ -89,6 +89,20 @@ def verify_dataset_manifest(fixtures_root: Path | None = None) -> dict[str, Any]
             continue
         actual_hash = compute_sha256(file_path)
         if actual_hash != expected_hash:
+            # Check for cross-platform newline normalization:
+            # 1. LF -> CRLF: Linux/macOS checkout with LF when manifest checksums were frozen with CRLF
+            # 2. CRLF -> LF: Windows checkout with CRLF when manifest checksums were frozen with LF
+            raw = file_path.read_bytes()
+            if b"\r\n" not in raw and b"\n" in raw:
+                crlf_hash = hashlib.sha256(raw.replace(b"\n", b"\r\n")).hexdigest()
+                if crlf_hash == expected_hash:
+                    actual_hash = crlf_hash
+            elif b"\r\n" in raw:
+                lf_hash = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+                if lf_hash == expected_hash:
+                    actual_hash = lf_hash
+
+        if actual_hash != expected_hash:
             mismatches.append(
                 f"Hash mismatch on {rel_path_str}: expected {expected_hash}, got {actual_hash}"
             )

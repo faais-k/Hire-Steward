@@ -6,17 +6,14 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
 from backend.app.api.routes import candidate_evidence
 from backend.app.services import candidate_evidence as candidate_service
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 def local_headers() -> dict[str, str]:
@@ -25,15 +22,7 @@ def local_headers() -> dict[str, str]:
 
 @pytest.fixture
 def candidate_client(tmp_path: Path):
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = Path(tempfile.gettempdir()) / "hire-steward-evidence-tests" / uuid4().hex
     settings = EvidenceSettings(storage_root=storage_root)

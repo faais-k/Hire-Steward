@@ -194,7 +194,7 @@ Hire-Steward is built on a typed React 18 single-page application shell served v
   8. **Submission Action Bar:**
      - Submit Button (`#save-profile-btn`: "Save & Verify Profile", disabled during saving with "Saving Profile...").
 - **States:**
-  - *Initial Load:* Populated with authenticated candidate profile (`Faais K`, 100% complete).
+  - *Initial Load:* Populated with authenticated candidate profile (`the workspace owner`, 100% complete).
   - *Dirty State:* Form fields update locally; completeness percentage dynamically recalculated.
   - *Persistence:* Re-verified against server API on save and reload.
 - **API Dependencies:** `GET /api/v1/profile`, `PUT /api/v1/profile`

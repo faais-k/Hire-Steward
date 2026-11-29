@@ -82,6 +82,8 @@ We implement a relational application tracking system and state machine:
 5. Terminal states (`REJECTED`, `WITHDRAWN`, `ARCHIVED`) preserve full history and allow archival. Non-submitted `ARCHIVED` records may be restored to `SAVED`.
 6. **Application-Layer vs. Database-Level Immutability:** Historical snapshots and SHA-256 hashes are immutable at the application/domain service layer via explicit one-time confirmation lifecycle, concurrency token checks, and read-only view models. Database-level direct SQL execution is prevented from cascading or deleting history via `RESTRICT` foreign keys, while row-level write-once snapshot constraints are enforced at the service boundary.
 
+The tracker uses a conditional update on application ID, version and current lifecycle state before committing a status change, reviewed materials, plan approval, submission confirmation, or mutable details. A stale writer receives a conflict and its transaction rolls back. The version, state, immutable submission snapshot, and history are committed together. Approval cannot reopen a confirmed application. The handoff dialog sends the version of the materials it displayed and asks the candidate to reload if that version has changed. See the [PostgreSQL regression](../../backend/tests/integration/test_postgres_application_tracking.py).
+
 ---
 
 ### 2. Relational Persistence Model (`backend/migrations/versions/0005_application_tracking.py`)

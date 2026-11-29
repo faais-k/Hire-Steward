@@ -3,14 +3,19 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
+import re
 from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.orm import Session
 
+from backend.app.adapters.source_registry import list_registered_sources
 from backend.app.api.dependencies import get_session, require_local_same_origin
+from backend.app.api.job_schemas import FixtureSeedResult, OpportunityDetail, OpportunityList
+from backend.app.api.schemas import error_response
 from backend.app.db.models import (
     CompensationAssessment,
     DiscoveryCheckpoint,
@@ -19,45 +24,37 @@ from backend.app.db.models import (
     JobPosting,
     JobPostingSnapshot,
     JobSource,
+    UserSettingsModel,
 )
 from pydantic import BaseModel, ConfigDict, Field
-from backend.app.domain.application_preparation import ApplicationPreparationError
+from backend.app.domain.application_preparation import ApplicationDraft, ApplicationPreparationError
 from backend.app.domain.job_matching import assess_job_match
 from backend.app.domain.job_posting import (
     DuplicateJobPostingError,
     InvalidJobIntakeError,
     UserJobIntake,
+    validate_reference_url,
+)
+from backend.app.domain.user_settings import (
+    CANONICAL_TARGET_ROLES,
+    is_role_excluded,
+    is_role_taxonomy_compliant,
 )
 from backend.app.services.application_preparation import prepare_application_draft
 from backend.app.services.job_discovery import create_user_job_intake
 from backend.app.services.job_matching import (
     evaluate_job_posting_match,
     load_candidate_evidence,
+    rank_job_corpus,
 )
-
-
-class JobIntakeRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
-
-    title: str = Field(..., description="Job title")
-    description_plain: str | None = Field(None, alias="description", description="Job description")
-    description: str | None = Field(None, description="Job description alternative field")
-    employer_name: str | None = Field(None, alias="company", description="Employer or company name")
-    company: str | None = Field(None, description="Company alternative field")
-    location: str | None = None
-    workplace_type: str | None = None
-    commitment: str | None = None
-    team: str | None = None
-    department: str | None = None
-    level: str | None = None
-    canonical_url: str | None = Field(None, alias="url", description="Reference URL")
-    url: str | None = None
-    lists_json: list[dict[str, Any]] | None = None
+from backend.app.services.job_search import indexed_job_ids, job_search_document
+from backend.app.api.routes.job_intake import JobIntakeRequest, intake_user_job
 
 
 router = APIRouter(prefix="/api/v1")
 
-VALID_SORT_BY = {"observed_desc", "observed_asc", "score_desc", "title_asc"}
+DISCOVERY_ATS_SOURCES = frozenset(list_registered_sources())
+VALID_SORT_BY = {"relevance", "observed_desc", "observed_asc", "score_desc", "score_asc", "title_asc"}
 VALID_WORKPLACE_TYPES = {"remote", "hybrid", "onsite"}
 VALID_TIERS = {
     "STRONG_MATCH",
@@ -75,18 +72,61 @@ VALID_LIFECYCLE_STATUSES = {
 }
 
 
-@router.get("/jobs")
+def _ats_targeting(
+    snapshot: JobPostingSnapshot, settings: UserSettingsModel | None,
+) -> dict[str, str | None]:
+    target_roles = settings.target_roles if settings is not None else list(CANONICAL_TARGET_ROLES)
+    allow_broadened = settings is not None and settings.allow_broadened_roles
+    if not allow_broadened and is_role_excluded(snapshot.title):
+        reason = "BROADENED_ROLES_DISABLED"
+    else:
+        role_context = " ".join(filter(None, (snapshot.title, snapshot.team, snapshot.department)))
+        reason = None if is_role_taxonomy_compliant(role_context, target_roles) else "OUTSIDE_TARGET_ROLES"
+    return {
+        "targeting_status": "FILTERED_OUT" if reason else "ROLE_MATCH",
+        "targeting_reason": reason,
+    }
+
+
+def _fixture_workspace(session: Session) -> bool:
+    url = session.get_bind().engine.url
+    if url.get_backend_name() == "sqlite":
+        return url.database in {None, "", ":memory:"}
+    if (
+        url.get_backend_name() != "postgresql"
+        or url.host not in {"127.0.0.1", "::1"}
+        or url.database not in {"jobpilot_test", "jobpilot_e2e"}
+    ):
+        return False
+    database, schema = session.execute(select(func.current_database(), func.current_schema())).one()
+    schema_prefix = "(jobpilot_e2e|hire_steward_e2e)" if url.database == "jobpilot_e2e" else "jobpilot_test"
+    return database == url.database and bool(
+        re.fullmatch(rf"{schema_prefix}_[a-f0-9]{{32}}", schema or "")
+    )
+
+
+def _visible_reference(value: str | None) -> str | None:
+    try:
+        return validate_reference_url(value)
+    except InvalidJobIntakeError:
+        return None
+
+
+@router.get("/jobs", response_model=OpportunityList, response_model_exclude_unset=True)
 def list_job_postings(
-    search: str | None = Query(None, description="Search term for title, employer, location, description"),
+    search: str | None = Query(None, max_length=500, description="Search title, employer, location, and requirements"),
     workplace_type: str | None = Query(None, description="Filter by workplace type (remote, hybrid, onsite)"),
     tier: str | None = Query(None, description="Filter by fit tier (STRONG_MATCH, PARTIAL_MATCH, etc.)"),
     lifecycle_status: str | None = Query(None, description="Filter by lifecycle status (ACTIVE, etc.)"),
-    sort_by: str = Query("observed_desc", description="Sort order (observed_desc, observed_asc, score_desc, title_asc)"),
+    include_filtered: bool = Query(False, description="Include ATS postings outside the configured target roles"),
+    sort_by: str | None = Query(None, description="Sort by relevance when searching, otherwise newest first"),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """List job postings with their latest snapshot and deterministic fit evaluation."""
+    query = (search or "").strip()
+    sort_by = sort_by if sort_by is not None else ("relevance" if query else "observed_desc")
     if workplace_type is not None and workplace_type.lower() not in VALID_WORKPLACE_TYPES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -117,8 +157,15 @@ def list_job_postings(
     )
     if lifecycle_status:
         postings_query = postings_query.where(JobPosting.lifecycle_status == lifecycle_status.upper())
+    is_postgres = session.get_bind().dialect.name == "postgresql"
+    if query and is_postgres:
+        candidate_ids = indexed_job_ids(query)
+        if candidate_ids is not None:
+            postings_query = postings_query.where(JobPosting.id.in_(candidate_ids))
 
-    results = list(session.execute(postings_query).all())
+    results = list(session.execute(
+        postings_query.order_by(JobPosting.last_observed_at.desc(), JobPosting.id)
+    ).all())
     if not results:
         return {
             "items": [],
@@ -126,18 +173,20 @@ def list_job_postings(
             "limit": limit,
             "offset": offset,
             "candidate_evidence_count": len(candidate_evidence),
-            "is_synthetic_fixture": True,
+            "is_synthetic_fixture": False,
+            "demo_fixtures_available": _fixture_workspace(session),
         }
 
     posting_ids = [p.id for p, _ in results]
 
     # 2. Fetch latest snapshot for each posting
-    snapshots = list(
-        session.scalars(
-            select(JobPostingSnapshot)
-            .where(JobPostingSnapshot.posting_id.in_(posting_ids))
-            .order_by(JobPostingSnapshot.captured_at.desc())
+    snapshots_query = select(JobPostingSnapshot).where(JobPostingSnapshot.posting_id.in_(posting_ids))
+    if is_postgres:
+        snapshots_query = snapshots_query.ext(distinct_on(JobPostingSnapshot.posting_id)).order_by(
+            JobPostingSnapshot.posting_id
         )
+    snapshots = session.scalars(
+        snapshots_query.order_by(JobPostingSnapshot.captured_at.desc(), JobPostingSnapshot.id)
     )
     snapshots_by_posting: dict[str, JobPostingSnapshot] = {}
     for snap in snapshots:
@@ -146,11 +195,22 @@ def list_job_postings(
 
     # 3. Build item list with evaluation
     items: list[dict[str, Any]] = []
+    search_corpus: dict[str, str] = {}
+    search_snapshot_ids: dict[str, str] = {}
     has_fixtures = False
+    settings = (
+        session.get(UserSettingsModel, "default")
+        if any(sub.source_name in DISCOVERY_ATS_SOURCES for _, sub in results)
+        else None
+    )
 
     for posting, sub in results:
         snapshot = snapshots_by_posting.get(posting.id)
         if snapshot is None:
+            continue
+
+        targeting = _ats_targeting(snapshot, settings) if sub.source_name in DISCOVERY_ATS_SOURCES else {}
+        if not include_filtered and targeting.get("targeting_status") == "FILTERED_OUT":
             continue
 
         is_fixture = (sub.source_name in {"synthetic_fixtures", "fixture_source"} or "fixture" in (sub.source_name or "").lower()) if sub else False
@@ -175,20 +235,6 @@ def list_job_postings(
             candidate_evidence=candidate_evidence,
         )
 
-        # Filters
-        if search:
-            s_low = search.strip().lower()
-            text_corpus = " ".join([
-                snapshot.title,
-                sub.employer_handle,
-                snapshot.location or "",
-                snapshot.team or "",
-                snapshot.department or "",
-                snapshot.description_plain or "",
-            ]).lower()
-            if s_low not in text_corpus:
-                continue
-
         if workplace_type:
             wp_val = (snapshot.workplace_type or "").lower()
             if workplace_type.lower() != wp_val:
@@ -197,6 +243,10 @@ def list_job_postings(
         if tier:
             if assessment.fit_tier.value.upper() != tier.strip().upper():
                 continue
+
+        if query:
+            search_corpus[posting.id] = job_search_document(snapshot, sub.employer_handle)
+            search_snapshot_ids[posting.id] = snapshot.id
 
         pub_iso = snapshot.published_at.isoformat() if snapshot.published_at else None
 
@@ -218,6 +268,7 @@ def list_job_postings(
             "is_synthetic_fixture": is_fixture,
             "is_user_entered": is_user_entered,
             "is_reference_url_only": bool(snapshot.canonical_url and is_user_entered),
+            **targeting,
             "assessment": {
                 "fit_tier": assessment.fit_tier.value,
                 "overall_score": assessment.overall_score,
@@ -229,8 +280,32 @@ def list_job_postings(
             },
         })
 
+    if query:
+        by_id = {item["id"]: item for item in items}
+        folded_query = query.casefold()
+        direct_matches = {
+            posting_id for posting_id, document in search_corpus.items()
+            if folded_query in document.casefold()
+        }
+        matches = rank_job_corpus(
+            query, search_corpus, candidate_evidence,
+            limit=len(search_corpus), snapshot_ids=search_snapshot_ids,
+        )
+        matches.sort(key=lambda match: match["doc_id"] not in direct_matches)
+        items = []
+        for match in matches:
+            posting_id = match["doc_id"]
+            if posting_id in direct_matches or match["bm25_score"] > 0:
+                scores = {key: value for key, value in match.items() if key != "doc_id"}
+                items.append(by_id[posting_id] | {"search_scores": scores})
+
     # Sort
-    if sort_by == "score_desc":
+    if sort_by == "score_asc":
+        items.sort(key=lambda item: (
+            item["assessment"]["overall_score"] is None,
+            item["assessment"]["overall_score"] or 0.0,
+        ))
+    elif sort_by == "score_desc":
         items.sort(
             key=lambda x: (
                 x["assessment"]["overall_score"] is not None,
@@ -243,7 +318,7 @@ def list_job_postings(
         items.sort(key=lambda x: x["last_observed_at"])
     elif sort_by == "title_asc":
         items.sort(key=lambda x: x["title"].lower())
-    else:  # default "observed_desc"
+    elif sort_by == "observed_desc" or not query:
         items.sort(key=lambda x: x["last_observed_at"], reverse=True)
 
     total_count = len(items)
@@ -256,10 +331,12 @@ def list_job_postings(
         "offset": offset,
         "candidate_evidence_count": len(candidate_evidence),
         "is_synthetic_fixture": has_fixtures,
+        "demo_fixtures_available": _fixture_workspace(session),
     }
 
 
-@router.get("/jobs/{posting_id}")
+@router.get("/jobs/{posting_id}", response_model=OpportunityDetail, response_model_exclude_unset=True,
+            responses={404: error_response("Posting or snapshot unavailable")})
 def get_job_detail(
     posting_id: str,
     session: Session = Depends(get_session),
@@ -284,6 +361,11 @@ def get_job_detail(
     if snapshot is None:
         raise HTTPException(status_code=404, detail="SNAPSHOT_NOT_FOUND")
 
+    targeting = (
+        _ats_targeting(snapshot, session.get(UserSettingsModel, "default"))
+        if sub is not None and sub.source_name in DISCOVERY_ATS_SOURCES
+        else {}
+    )
     assessment = evaluate_job_posting_match(session, posting.id)
     is_fixture = (sub.source_name in {"synthetic_fixtures", "fixture_source"} or "fixture" in (sub.source_name or "").lower()) if sub else False
     is_user_entered = (sub.source_name in {"manual_intake", "user_import"} or "manual" in (sub.source_name or "").lower()) if sub else False
@@ -310,6 +392,7 @@ def get_job_detail(
             "last_observed_at": posting.last_observed_at.isoformat(),
             "is_synthetic_fixture": is_fixture,
             "is_user_entered": is_user_entered,
+            **targeting,
         },
         "snapshot": {
             "id": snapshot.id,
@@ -322,8 +405,8 @@ def get_job_detail(
             "workplace_type": snapshot.workplace_type,
             "published_at": pub_iso,
             "publication_date_status": snapshot.publication_date_status,
-            "canonical_url": snapshot.canonical_url,
-            "apply_url": snapshot.apply_url,
+            "canonical_url": _visible_reference(snapshot.canonical_url),
+            "apply_url": _visible_reference(snapshot.apply_url),
             "is_reference_url_only": bool(snapshot.canonical_url and is_user_entered),
             "description_plain": snapshot.description_plain,
             "lists_json": snapshot.lists_json,
@@ -350,7 +433,10 @@ def get_job_detail(
     }
 
 
-@router.get("/jobs/{posting_id}/application-draft")
+@router.get("/jobs/{posting_id}/application-draft", response_model=ApplicationDraft, responses={
+    400: error_response("Draft could not be prepared"),
+    404: error_response("Posting or snapshot unavailable"),
+})
 def get_job_application_draft(
     posting_id: str,
     session: Session = Depends(get_session),
@@ -483,12 +569,16 @@ SAMPLE_JOBS = [
 ]
 
 
-@router.post("/jobs/seed-fixtures")
+@router.post("/jobs/seed-fixtures", response_model=FixtureSeedResult, responses={
+    403: error_response("Fixture seeding requires an isolated workspace"),
+})
 def seed_synthetic_fixtures(
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
 ) -> dict[str, Any]:
     """Seed synthetic offline fixture data for demonstration and workbench testing."""
+    if not _fixture_workspace(session):
+        raise HTTPException(status_code=403, detail="DEMO_FIXTURES_REQUIRE_ISOLATED_WORKSPACE")
     sample_posting_ids = [j["posting_id"] for j in SAMPLE_JOBS]
     existing_postings_count = session.scalar(
         select(func.count(JobPosting.id)).where(
@@ -633,113 +723,4 @@ def seed_synthetic_fixtures(
         "postings_seeded": postings_created,
         "source": "synthetic_fixtures",
         "message": "Seeded synthetic job postings for offline demonstration.",
-    }
-
-
-
-@router.post("/jobs/intake", status_code=status.HTTP_201_CREATED)
-def intake_user_job(
-    request: JobIntakeRequest,
-    session: Session = Depends(get_session),
-    _guard: None = Depends(require_local_same_origin),
-) -> dict[str, Any]:
-    """Create a user-controlled job intake record for matching and review without live source access."""
-    clean_title = (request.title or "").strip()
-    if not clean_title:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="MISSING_TITLE: Job title cannot be empty or whitespace only",
-        )
-    if len(clean_title) > 500:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="TITLE_TOO_LONG: Job title exceeds 500 characters",
-        )
-
-    raw_desc = request.description_plain or request.description or ""
-    clean_desc = raw_desc.strip()
-    if not clean_desc or len(clean_desc) < 20:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="MISSING_DESCRIPTION: Job description must be at least 20 characters",
-        )
-    if len(clean_desc) > 50000:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="DESCRIPTION_TOO_LARGE: Job description exceeds 50,000 characters",
-        )
-
-    clean_employer = (request.employer_name or request.company or "").strip() or None
-    raw_url = request.canonical_url or request.url or None
-
-    clean_wp = request.workplace_type.strip().lower() if request.workplace_type else None
-    if clean_wp and clean_wp not in VALID_WORKPLACE_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"INVALID_WORKPLACE_TYPE: Must be one of {sorted(VALID_WORKPLACE_TYPES)}",
-        )
-
-    try:
-        intake_domain = UserJobIntake(
-            title=clean_title,
-            description_plain=clean_desc,
-            employer_name=clean_employer,
-            location=request.location.strip() if request.location else None,
-            workplace_type=clean_wp,
-            commitment=request.commitment.strip() if request.commitment else None,
-            team=request.team.strip() if request.team else None,
-            department=request.department.strip() if request.department else None,
-            level=request.level.strip() if request.level else None,
-            canonical_url=raw_url,
-            lists_json=request.lists_json,
-        )
-        posting, snapshot = create_user_job_intake(session, intake_domain)
-        assessment = evaluate_job_posting_match(session, posting.id)
-        session.commit()
-    except DuplicateJobPostingError as exc:
-        session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"DUPLICATE_JOB_POSTING: Job posting already exists with ID '{exc.posting_id}'",
-        )
-    except InvalidJobIntakeError as exc:
-        session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"{exc.code}: {exc.message}",
-        )
-    except Exception as exc:
-        session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
-        )
-
-    sub = session.get(EmployerSubscription, posting.subscription_id)
-
-    return {
-        "status": "SUCCESS",
-        "id": posting.id,
-        "posting_id": posting.posting_id,
-        "employer_handle": sub.employer_handle if sub else "user-provided",
-        "source_name": "manual_intake",
-        "source_type": "USER_INTAKE",
-        "source_verification_status": "UNVERIFIED_USER_SUPPLIED",
-        "is_synthetic_fixture": False,
-        "is_user_entered": True,
-        "lifecycle_status": posting.lifecycle_status,
-        "title": snapshot.title,
-        "location": snapshot.location,
-        "workplace_type": snapshot.workplace_type,
-        "canonical_url": snapshot.canonical_url,
-        "created_at": snapshot.captured_at.isoformat(),
-        "assessment": {
-            "fit_tier": assessment.fit_tier.value,
-            "overall_score": assessment.overall_score,
-            "confidence_level": assessment.confidence_level.value,
-            "required_coverage": assessment.scores.required_coverage,
-            "preferred_coverage": assessment.scores.preferred_coverage,
-            "gaps_count": len(assessment.qualification_gaps),
-            "uncertainties_count": len(assessment.uncertainties),
-        },
     }

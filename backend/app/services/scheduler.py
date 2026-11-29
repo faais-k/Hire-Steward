@@ -7,6 +7,7 @@ Enqueues tasks into the durable `background_tasks` queue with deterministic idem
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 import logging
@@ -49,7 +50,7 @@ class LocalScheduler:
     2. Deterministic Idempotency: Generates unique keys e.g. 'discovery:daily:2026-11-10:10:00'.
     3. Periodic Evaluation: Regularly checks if pending scheduled jobs are due and enqueues them.
     4. Lifecycle Controls: Thread-safe start(), pause(), resume(), and stop().
-    5. Local / Offline Invariant: Restricts tasks strictly to local operations.
+    5. Network Isolation: Only enqueues tasks. The worker owns discovery authorization.
     """
 
     def __init__(
@@ -57,6 +58,7 @@ class LocalScheduler:
         session_factory: sessionmaker[Session] | None = None,
         timezone_name: str = DEFAULT_TIMEZONE_NAME,
         tick_interval_seconds: float = 15.0,
+        on_queue_changed: Callable[[], None] | None = None,
     ) -> None:
         self._session_factory = session_factory
         try:
@@ -66,6 +68,7 @@ class LocalScheduler:
             self._timezone = ZoneInfo("UTC")
 
         self._tick_interval = tick_interval_seconds
+        self._on_queue_changed = on_queue_changed
         self._jobs: dict[str, ScheduledJobDefinition] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -95,7 +98,7 @@ class LocalScheduler:
                 job_id="daily_discovery",
                 task_type="DISCOVERY_POLL",
                 schedule_times=DEFAULT_DISCOVERY_TIMES,
-                payload={"source": "local_fixtures", "dry_run": True},
+                payload={},
                 idempotency_prefix="discovery:daily",
                 priority=100,
                 max_attempts=3,
@@ -108,14 +111,14 @@ class LocalScheduler:
                 job_id="checkpoint_maintenance",
                 task_type="MAINTENANCE_CHECKPOINT",
                 schedule_times=("03:00",),
-                payload={"action": "reconcile_checkpoints_and_purge_orphans"},
+                payload={},
                 idempotency_prefix="maintenance:checkpoint",
                 priority=50,
                 max_attempts=3,
                 backoff_base_seconds=30,
             )
         )
-        # 3. Daily task run history cleanup (04:00 IST)
+        # 3. Daily task run history inspection (04:00 IST)
         self.register_job(
             ScheduledJobDefinition(
                 job_id="task_run_cleanup",
@@ -236,8 +239,10 @@ class LocalScheduler:
                 )
             except Exception as exc:
                 session.rollback()
-                logger.warning("Failed to commit enqueued scheduled tasks: %s", exc)
+                logger.warning("Failed to commit enqueued scheduled tasks (%s)", type(exc).__name__)
                 return []
+            if self._on_queue_changed is not None:
+                self._on_queue_changed()
 
         return enqueued_ids
 
@@ -253,7 +258,7 @@ class LocalScheduler:
                     finally:
                         session.close()
             except Exception as exc:
-                logger.error("Unhandled exception in scheduler tick loop: %s", exc)
+                logger.error("Unhandled exception in scheduler tick loop (%s)", type(exc).__name__)
 
             self._stop_event.wait(timeout=self._tick_interval)
         logger.info("LocalScheduler thread terminated.")

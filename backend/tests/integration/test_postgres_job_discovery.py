@@ -1,6 +1,7 @@
 """PostgreSQL integration tests for job discovery persistence, constraints, triggers, and fencing."""
 
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 from uuid import uuid4
@@ -8,7 +9,8 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect, select, text
+from alembic.script import ScriptDirectory
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from conftest import PostgresDatabase, upgrade
@@ -19,6 +21,7 @@ from backend.app.db.models import (
     JobPosting,
     JobPostingSnapshot,
     JobSource,
+    JobSourceRequestState,
 )
 from backend.app.domain.job_posting import (
     DiscoveryRunStatus,
@@ -26,6 +29,7 @@ from backend.app.domain.job_posting import (
     NormalizedPosting,
     PostingLifecycleStatus,
     SourceCapabilityStatus,
+    SourceRateLimitError,
 )
 from backend.app.adapters.job_sources import FixtureJobSourceAdapter
 from backend.app.adapters.lever import LeverPostingsAdapter
@@ -39,9 +43,38 @@ from backend.app.services.job_discovery import (
     interrupt_discovery_run,
     renew_subscription_lease,
 )
+from backend.app.services.source_request_budget import SourceRequestBudget
 
 
 pytestmark = pytest.mark.postgres
+
+
+def test_one_source_request_permit_across_concurrent_postgres_connections(postgres_database):
+    upgrade(postgres_database)
+    with postgres_database.session_factory() as session:
+        source = session.get(JobSource, "lever")
+        source.capability_status = SourceCapabilityStatus.VERIFIED_READ_ONLY.value
+        source.is_enabled = True
+        source.terms_reviewed_at = session.scalar(select(func.clock_timestamp()))
+        source.terms_review_reference = "Synthetic test review"
+        source.rate_limit_requests_per_minute = 1
+        first = create_employer_subscription(session, "lever", "budget-first")
+        second = create_employer_subscription(session, "lever", "budget-second")
+        ids = (first.id, second.id)
+        session.commit()
+
+    def claim(subscription_id: str) -> bool:
+        budget = SourceRequestBudget(postgres_database.engine, "lever", subscription_id)
+        try:
+            budget.claim()
+        except SourceRateLimitError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert sorted(executor.map(claim, ids)) == [False, True]
+    with postgres_database.session_factory() as session:
+        assert len(session.get(JobSourceRequestState, "lever").request_times) == 1
 
 
 def test_upgrade_from_0003_adds_job_discovery_schema_and_seeds_lever(
@@ -64,9 +97,8 @@ def test_upgrade_from_0003_adds_job_discovery_schema_and_seeds_lever(
     } <= names
 
     with postgres_database.engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) in (
-            "0010_background_tasks",
-            "0011_plan_frozen_material",
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            ScriptDirectory.from_config(Config("backend/alembic.ini")).get_current_head()
         )
         lever_row = connection.execute(
             text("SELECT source_name, display_name, capability_status, is_enabled FROM job_sources WHERE source_name = 'lever'")
@@ -130,7 +162,7 @@ def test_job_posting_snapshots_trigger_enforces_strict_immutability(
         lever = session.get(JobSource, "lever")
         lever.capability_status = SourceCapabilityStatus.VERIFIED_READ_ONLY.value
         lever.is_enabled = True
-        lever.terms_reviewed_at = datetime.now(timezone.utc)
+        lever.terms_reviewed_at = session.scalar(select(func.clock_timestamp()))
         lever.terms_review_reference = "ADR-0012"
         session.commit()
 
@@ -182,7 +214,7 @@ def test_composite_foreign_keys_reject_cross_subscription_linkage(
         lever = session.get(JobSource, "lever")
         lever.capability_status = SourceCapabilityStatus.VERIFIED_READ_ONLY.value
         lever.is_enabled = True
-        lever.terms_reviewed_at = datetime.now(timezone.utc)
+        lever.terms_reviewed_at = session.scalar(select(func.clock_timestamp()))
         lever.terms_review_reference = "ADR-0012"
         session.commit()
 
@@ -219,7 +251,7 @@ def test_postgres_wall_clock_fencing_and_concurrent_lease_acquisition(
         lever = session.get(JobSource, "lever")
         lever.capability_status = SourceCapabilityStatus.VERIFIED_READ_ONLY.value
         lever.is_enabled = True
-        lever.terms_reviewed_at = datetime.now(timezone.utc)
+        lever.terms_reviewed_at = session.scalar(select(func.clock_timestamp()))
         lever.terms_review_reference = "ADR-0012"
         session.commit()
 
@@ -280,7 +312,7 @@ def test_postgres_atomic_rollback_on_snapshot_failure(
         lever = session.get(JobSource, "lever")
         lever.capability_status = SourceCapabilityStatus.VERIFIED_READ_ONLY.value
         lever.is_enabled = True
-        lever.terms_reviewed_at = datetime.now(timezone.utc)
+        lever.terms_reviewed_at = session.scalar(select(func.clock_timestamp()))
         lever.terms_review_reference = "ADR-0012"
         session.commit()
 
@@ -340,7 +372,7 @@ def test_postgres_posting_lifecycle_staleness_and_interruption(
         lever = session.get(JobSource, "lever")
         lever.capability_status = SourceCapabilityStatus.VERIFIED_READ_ONLY.value
         lever.is_enabled = True
-        lever.terms_reviewed_at = datetime.now(timezone.utc)
+        lever.terms_reviewed_at = session.scalar(select(func.clock_timestamp()))
         lever.terms_review_reference = "ADR-0012"
         session.commit()
 
@@ -371,7 +403,7 @@ def test_postgres_posting_lifecycle_staleness_and_interruption(
         assert db_post.consecutive_misses_count == 0
 
         # Simulate 31 days elapsed
-        now = datetime.now(timezone.utc)
+        now = session.scalar(select(func.clock_timestamp()))
         db_post.last_observed_at = now - timedelta(days=31)
         session.commit()
 
@@ -408,7 +440,7 @@ def test_postgres_orchestrate_discovery_run_e2e(
             display_name="Fixture PG ATS",
             capability_status=SourceCapabilityStatus.VERIFIED_READ_ONLY.value,
             is_enabled=True,
-            terms_reviewed_at=datetime.now(timezone.utc),
+            terms_reviewed_at=session.scalar(select(func.clock_timestamp())),
             terms_review_reference="ADR-0012-fixture-pg",
             rate_limit_requests_per_minute=10,
             min_poll_interval_seconds=43200,
@@ -489,7 +521,7 @@ def test_postgres_stale_worker_fenced_out_without_checkpoint_corruption(
             display_name="Fixture Stale PG",
             capability_status=SourceCapabilityStatus.VERIFIED_READ_ONLY.value,
             is_enabled=True,
-            terms_reviewed_at=datetime.now(timezone.utc),
+            terms_reviewed_at=session.scalar(select(func.clock_timestamp())),
             terms_review_reference="ADR-0012-fixture-stale-pg",
             rate_limit_requests_per_minute=10,
             min_poll_interval_seconds=43200,
@@ -507,7 +539,7 @@ def test_postgres_stale_worker_fenced_out_without_checkpoint_corruption(
                 with postgres_database.session_factory() as s2:
                     sub_db = s2.get(EmployerSubscription, sub_id)
                     sub_db.lease_token = "runner-2-active-lease"
-                    sub_db.lease_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+                    sub_db.lease_expires_at = s2.scalar(select(func.clock_timestamp())) + timedelta(minutes=10)
                     s2.commit()
                 return super().fetch_page(employer_handle, skip, limit)
 

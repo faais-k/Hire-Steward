@@ -8,12 +8,9 @@ import tempfile
 from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.db.models import (
     CandidateDocument,
@@ -25,6 +22,7 @@ from backend.app.db.models import (
 from backend.app.domain.candidate_evidence import FactType, FactVerificationState
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 def local_headers() -> dict[str, str]:
@@ -33,15 +31,7 @@ def local_headers() -> dict[str, str]:
 
 @pytest.fixture
 def api_client(tmp_path: Path):
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = Path(tempfile.gettempdir()) / "hire-steward-workbench-tests" / uuid4().hex
@@ -55,35 +45,39 @@ def api_client(tmp_path: Path):
     shutil.rmtree(storage_root, ignore_errors=True)
 
 
-def test_workbench_static_assets_served(api_client: TestClient) -> None:
-    # 1. Root index.html
+def test_workbench_static_assets_served(tmp_path, monkeypatch) -> None:
+    from backend.app import main
+
+    (tmp_path / "index.html").write_text(
+        '<title>Hire-Steward</title><div id="root"></div><script src="/assets/index.js"></script>',
+        encoding="utf-8",
+    )
+    (tmp_path / "app.css").write_text(":root { --fs-title: 1rem; }", encoding="utf-8")
+    monkeypatch.setattr(main, "FRONTEND_DIST", tmp_path)
+    api_client = TestClient(create_app(), base_url="http://localhost")
+    # 1. Root index.html serving React SPA entry point
     root_res = api_client.get("/")
     assert root_res.status_code == 200
     assert "text/html" in root_res.headers["content-type"]
     assert "Hire-Steward" in root_res.text
-    assert "Job Discovery Workbench" in root_res.text
-    assert '<h1 class="topbar-heading">Job Discovery Workbench</h1>' in root_res.text
+    assert '<div id="root"></div>' in root_res.text
+    assert "ssr-template" not in root_res.text
 
     # 2. Explicit /workbench route
     wb_res = api_client.get("/workbench")
     assert wb_res.status_code == 200
     assert "text/html" in wb_res.headers["content-type"]
+    assert '<div id="root"></div>' in wb_res.text
+    assert "Hire-Steward" in wb_res.text
 
     # 3. CSS stylesheet
     css_res = api_client.get("/app.css")
     assert css_res.status_code == 200
     assert "text/css" in css_res.headers["content-type"]
     assert "--fs-title" in css_res.text
-    assert ".mobile-back-btn" in css_res.text
-    assert "@media (max-width: 900px)" in css_res.text
 
-    # 4. JS application script
-    js_res = api_client.get("/app.js")
-    assert js_res.status_code == 200
-    assert any(t in js_res.headers["content-type"] for t in ["javascript", "text/plain"])
-    assert "fetchJobs" in js_res.text
-    assert "mobile-visible" in js_res.text
-    assert "mobile-back-btn" in js_res.text
+    # 4. SPA module assets
+    assert "/assets/" in root_res.text
 
 
 def test_list_jobs_empty_database(api_client: TestClient) -> None:
@@ -93,6 +87,17 @@ def test_list_jobs_empty_database(api_client: TestClient) -> None:
     assert data["items"] == []
     assert data["total"] == 0
     assert data["candidate_evidence_count"] == 0
+
+
+def test_demo_seed_refuses_a_persistent_sqlite_database_before_opening_it(tmp_path):
+    database = tmp_path / "persistent.db"
+    client = TestClient(create_app(database_url=f"sqlite:///{database.as_posix()}"), base_url="http://localhost")
+
+    response = client.post("/api/v1/jobs/seed-fixtures", headers={"Origin": "http://localhost"})
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "DEMO_FIXTURES_REQUIRE_ISOLATED_WORKSPACE"
+    assert not database.exists()
 
 
 def test_seed_synthetic_fixtures_and_list_jobs(api_client: TestClient) -> None:
@@ -159,6 +164,46 @@ def test_search_and_filter_jobs(api_client: TestClient) -> None:
     sort_res = api_client.get("/api/v1/jobs?sort_by=observed_desc")
     assert sort_res.status_code == 200
     assert sort_res.json()["total"] == 4
+
+
+def test_search_ranks_partial_query_matches_after_filters(api_client: TestClient) -> None:
+    fixtures = [
+        ("Queue Safety Engineer", "remote", "Build queue workers and measure their latency under load."),
+        ("Queue Latency Engineer", "remote", "Optimize task delivery and distributed reliability."),
+        ("Queue Latency Researcher", "onsite", "Analyze delivery bottlenecks in a lab environment."),
+        ("Garden Designer", "remote", "Maintain public gardens and plan seasonal exhibits."),
+    ]
+    for title, workplace, description in fixtures:
+        created = api_client.post(
+            "/api/v1/jobs/intake",
+            headers=local_headers(),
+            json={
+                "title": title,
+                "employer_name": "Search Contract Lab",
+                "workplace_type": workplace,
+                "description_plain": description,
+                "lists_json": [{"title": "Required Qualifications", "items": ["Experience testing worker leases"]}]
+                if title == "Queue Safety Engineer" else None,
+            },
+        )
+        assert created.status_code == 201
+
+    result = api_client.get("/api/v1/jobs", params={"search": "queue latency", "workplace_type": "remote"})
+    assert result.status_code == 200
+    items = result.json()["items"]
+    assert [item["title"] for item in items] == ["Queue Latency Engineer", "Queue Safety Engineer"]
+    assert items[1]["search_scores"]["bm25_score"] > 0
+    assert items[1]["search_scores"]["dense_score"] is not None
+    assert items[1]["search_scores"]["rrf_score"] > 0
+    next_page = api_client.get(
+        "/api/v1/jobs",
+        params={"search": "queue latency", "workplace_type": "remote", "limit": 1, "offset": 1},
+    ).json()
+    assert next_page["total"] == 2
+    assert next_page["items"][0]["title"] == "Queue Safety Engineer"
+    requirements_match = api_client.get("/api/v1/jobs", params={"search": "worker leases"}).json()["items"]
+    assert [item["title"] for item in requirements_match] == ["Queue Safety Engineer"]
+    assert api_client.get("/api/v1/jobs", params={"search": "notfoundtoken"}).json()["items"] == []
 
 
 def test_get_job_detail_and_match_explanation(api_client: TestClient) -> None:

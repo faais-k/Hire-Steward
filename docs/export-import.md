@@ -2,6 +2,8 @@
 
 **Status:** Implemented & Verified (Stage 8 & Final Operational Acceptance Loop, format: `hire-steward-export-v1`).
 
+The workbench's JSON bundle includes saved interview attempts, their rubric results and links to stored postings. Older exports without interview history remain compatible. Preview checks new interview records and job reference URLs before an import can proceed. Treat JSON exports as sensitive because they contain candidate evidence and rehearsal responses. The encrypted operator archive covers database and evidence recovery.
+
 ## 1. Goals
 
 - Move a user's history and selected evidence between Hire-steward installations.
@@ -86,12 +88,19 @@ Sensitive personal data (for example, national identity numbers, complete addres
 13. Disable live submission during import and reconciliation.
 14. Verify counts/hashes and produce an import report.
 
+The JSON import preview stays valid for the current API process and the destination records it reviewed. If those records change or the API restarts, generate a fresh preview and confirm it before committing. When a bundle overlaps existing Answer Bank entries, import preserves local withdrawals and archived entries. A bundle alone cannot reactivate consent.
+
+JSON import carries forward reported compensation and its source reference as an unverified observation. The destination requires verification before that observation can affect eligibility. An overlapping compensation assessment already verified in the destination keeps its local values and verification.
+
+Logical preview accepts up to 50 MiB of JSON. Commit permits the same bundle size plus up to 1 KiB for the preview token and options. Oversized requests return HTTP 413 before JSON parsing or blob validation.
+
 ## 7. Conflict handling
 
 - Never silently overwrite a destination's current candidate profile or facts.
 - For identical content hashes, deduplicate blobs while preserving source/version provenance.
 - For conflicting facts, show both values and source/verification statuses; require user resolution.
-- For application history conflicts, preserve both histories and flag duplicate logical applications for review.
+- When an older bundle overlaps a recorded application or approved packet, keep the destination's application, plans, completed attempts, and existing status history. The preview reports conflicting records. The source archive still contains the original versions for review.
+- Older JSON bundles can retain historical plan metadata without the original material needed for replay. Use the authenticated native backup and recovery workflow when the full frozen material must be preserved.
 - If a submission attempt is in an uncertain state, import it as uncertain and do not retry it automatically.
 - Preserve previous policy, score and model versions for historical assessments; don't re-evaluate history silently.
 

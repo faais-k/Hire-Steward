@@ -11,14 +11,21 @@ import html
 import json
 import re
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Sequence
 
 import httpx
 
+from backend.app.adapters.base import (
+    check_anti_bot_challenge,
+    parse_retry_after,
+    resolve_base_url,
+)
 from backend.app.adapters.job_sources import JobSourceAdapter
 from backend.app.adapters.lever import clean_control_characters, html_to_plain_text
 from backend.app.domain.job_posting import (
     EMPLOYER_HANDLE_PATTERN,
+    AntiBotChallengeError,
     InvalidPaginationBoundsError,
     InvalidPostingPayloadError,
     NormalizedPosting,
@@ -29,17 +36,34 @@ from backend.app.domain.job_posting import (
 )
 
 GREENHOUSE_SOURCE_NAME = "greenhouse"
+GREENHOUSE_DEFAULT_BASE_URL = "https://boards-api.greenhouse.io"
+GREENHOUSE_ENV_VAR = "GREENHOUSE_API_BASE_URL"
 DEFAULT_PAGE_LIMIT = 100
 
 
 class GreenhouseAdapter(JobSourceAdapter):
     """Adapter for Greenhouse Public Job Board API."""
 
-    def __init__(self, client: httpx.Client | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.Client | None = None,
+        base_url: str | None = None,
+    ) -> None:
         self._client = client
+        self._base_url = resolve_base_url(base_url, GREENHOUSE_ENV_VAR, GREENHOUSE_DEFAULT_BASE_URL)
+        self._board_cache: dict[str, list[Any]] = {}
+
+    def clear_cache(self) -> None:
+        """Clear cached board responses."""
+        self._board_cache.clear()
 
     @property
     def source_name(self) -> str:
+        return GREENHOUSE_SOURCE_NAME
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
         return GREENHOUSE_SOURCE_NAME
 
     def fetch_page(
@@ -55,7 +79,13 @@ class GreenhouseAdapter(JobSourceAdapter):
                 "skip must be >= 0 and limit must be > 0", "INVALID_PAGINATION_BOUNDS"
             )
 
-        url = f"https://boards-api.greenhouse.io/v1/boards/{employer_handle}/jobs?content=true"
+        if employer_handle in self._board_cache:
+            jobs = self._board_cache[employer_handle]
+            if skip >= len(jobs):
+                return []
+            return jobs[skip : skip + limit]
+
+        url = f"{self._base_url}/v1/boards/{employer_handle}/jobs?content=true"
         headers = {
             "Accept": "application/json",
             "User-Agent": "Hire-Steward-Discovery/1.0 (+http://127.0.0.1:8000/docs)",
@@ -75,14 +105,14 @@ class GreenhouseAdapter(JobSourceAdapter):
             )
 
         if resp.status_code == 429:
-            retry_after = None
-            raw_retry = resp.headers.get("Retry-After")
-            if raw_retry and raw_retry.isdigit():
-                retry_after = int(raw_retry)
+            retry_after = parse_retry_after(resp.headers.get("Retry-After"))
             raise SourceRateLimitError(
                 f"Greenhouse rate limit reached (HTTP 429). Retry after {retry_after}s.",
                 retry_after_seconds=retry_after,
             )
+
+        if resp.status_code == 403:
+            check_anti_bot_challenge(resp, "Greenhouse")
 
         if resp.status_code == 404:
             return []
@@ -110,6 +140,8 @@ class GreenhouseAdapter(JobSourceAdapter):
             raise InvalidPostingPayloadError(
                 "Greenhouse 'jobs' field is not a list", "INVALID_JOBS_TYPE"
             )
+
+        self._board_cache[employer_handle] = jobs
 
         if skip >= len(jobs):
             return []

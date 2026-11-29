@@ -24,7 +24,7 @@ To ensure total transparency and avoid misleading claims, all system capabilitie
 
 | Capability Area | Status | Verification & Operational Evidence |
 | :--- | :--- | :--- |
-| **Candidate Profile & Experience** | `IMPLEMENTED_AND_VERIFIED` | 100% authentic candidate data (Faais K) persisted in `jobpilot_workspace`, survives reloads and restarts. |
+| **Candidate Profile & Experience** | `IMPLEMENTED_AND_VERIFIED` | 100% authentic candidate data (the workspace owner) persisted in `jobpilot_workspace`, survives reloads and restarts. |
 | **Document Parsing & Evidence Storage** | `IMPLEMENTED_AND_VERIFIED` | PDF, DOCX, TXT, CSV, XLSX with decompression bomb safety, byte-span provenance, and review state machine. |
 | **Deterministic Compensation Engine** | `IMPLEMENTED_AND_VERIFIED` | Fail-closed: unverified evidence requires review; confirmed unpaid roles or below-floor jobs blocked. |
 | **Same-Company 30-Day Cooldown** | `IMPLEMENTED_AND_VERIFIED` | Authoritative eligibility service with 5d, 29d, 30d, >30d, rejected/withdrawn, and Asia/Kolkata boundary tests. |

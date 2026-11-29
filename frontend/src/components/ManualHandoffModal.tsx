@@ -1,0 +1,500 @@
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { api, ApiError } from '../api/client';
+import type { ManualHandoffPacket } from '../types';
+
+interface ManualHandoffModalProps {
+  applicationId: string;
+  isOpen: boolean;
+  onClose: () => void;
+  openerRef?: React.RefObject<HTMLButtonElement>;
+  onSubmissionConfirmed?: () => void;
+}
+
+export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
+  applicationId,
+  isOpen,
+  onClose,
+  openerRef,
+  onSubmissionConfirmed,
+}) => {
+  const [packet, setPacket] = useState<ManualHandoffPacket | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<'resume' | 'cover_letter' | 'answers'>('resume');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+
+  // Manual submission confirmation state
+  const [notes, setNotes] = useState('');
+  const [appliedAt, setAppliedAt] = useState(() => {
+    const now = new Date();
+    now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+    return now.toISOString().slice(0, 16);
+  });
+  const [isConfirming, setIsConfirming] = useState(false);
+  const [confirmSuccess, setConfirmSuccess] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
+  const submittedAtId = useId();
+  const confirmationNotesId = useId();
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!isOpen || !dialog) return;
+    const opener = openerRef?.current ?? document.activeElement;
+    dialog.showModal?.();
+    if (!dialog.open) dialog.open = true;
+    closeRef.current?.focus();
+    return () => {
+      dialog.close?.();
+      if (opener instanceof HTMLElement) opener.focus();
+    };
+  }, [isOpen, openerRef]);
+
+  useEffect(() => {
+    if (isOpen && applicationId) {
+      let current = true;
+      setIsLoading(true);
+      setPacket(null);
+      setLoadError(null);
+      setCopiedKey(null);
+      setCopyError(null);
+      setConfirmSuccess(false);
+      setConfirmError(null);
+      api.getApplicationHandoff(applicationId)
+        .then((res) => {
+          if (current) setPacket(res);
+        })
+        .catch((err: unknown) => {
+          if (current) setLoadError(err instanceof Error ? err.message : 'Failed to generate manual handoff packet.');
+        })
+        .finally(() => {
+          if (current) setIsLoading(false);
+        });
+      return () => { current = false; };
+    }
+  }, [isOpen, applicationId]);
+
+  if (!isOpen) return null;
+
+  const handleCopy = async (text: string, key: string) => {
+    setCopyError(null);
+    setCopiedKey(null);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+    } catch {
+      setCopyError('Clipboard access failed. Select and copy the text manually.');
+    }
+  };
+
+  const handleConfirmSubmission = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!packet || isConfirming) return;
+    setIsConfirming(true);
+    setConfirmError(null);
+    try {
+      await api.confirmSubmission(applicationId, {
+        applied_at: new Date(appliedAt).toISOString(),
+        notes: notes.trim() || undefined,
+        expected_version: packet.application_version,
+        ...(packet.handoff_plan_id ? {
+          handoff_plan_id: packet.handoff_plan_id,
+          resume_markdown: packet.resume_markdown,
+          cover_letter_markdown: packet.cover_letter_markdown,
+        } : { record_without_materials: true }),
+      });
+      setConfirmSuccess(true);
+      if (onSubmissionConfirmed) {
+        onSubmissionConfirmed();
+      }
+    } catch (err: unknown) {
+      const staleHandoff = err instanceof ApiError && err.status === 409 && [
+        'CONCURRENCY_CONFLICT', 'FACT_VERIFICATION_INVALID', 'HANDOFF_REVIEW_REQUIRED', 'HANDOFF_MATERIALS_CHANGED',
+      ].includes(err.message);
+      setConfirmError(staleHandoff
+        ? 'The application or its evidence changed. Close and reopen Handoff to review the current materials.'
+        : err instanceof Error ? err.message : 'Failed to record application confirmation.');
+    } finally {
+      setIsConfirming(false);
+    }
+  };
+
+  const handleDownloadJson = () => {
+    if (!packet) return;
+    const blob = new Blob([JSON.stringify(packet, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `handoff-packet-${packet.employer_handle}-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <dialog
+      id="manual-handoff-modal"
+      className="intake-dialog"
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!isConfirming) onClose();
+      }}
+      style={{
+        backgroundColor: 'var(--color-bg-card, #ffffff)',
+        border: 0,
+        padding: 0,
+        borderRadius: '8px',
+        color: 'inherit',
+        maxWidth: '750px',
+        maxHeight: 'min(90vh, calc(100dvh - 32px))',
+        display: 'flex',
+        flexDirection: 'column',
+        boxShadow: '0 10px 25px rgba(0,0,0,0.2)',
+        overflow: 'hidden',
+      }}
+    >
+        {/* Header */}
+        <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--color-border, #e2e8f0)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div>
+            <h2 id={titleId} style={{ margin: 0, fontSize: '17px', fontWeight: 600 }}>
+              📦 Manual Application Handoff Packet
+            </h2>
+            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary, #64748b)' }}>
+              {packet ? `${packet.job_title} at ${packet.employer_handle}` : isLoading ? 'Loading handoff materials…' : null}
+            </span>
+          </div>
+          <button
+            type="button"
+            id="close-handoff-modal-btn"
+            ref={closeRef}
+            aria-label="Close handoff"
+            onClick={onClose}
+            disabled={isConfirming}
+            style={{ background: 'none', border: 'none', fontSize: '18px', cursor: 'pointer', color: '#64748b' }}
+          >
+            ✕
+          </button>
+        </div>
+
+        {/* Content Body */}
+        <div style={{ padding: '20px', overflowY: 'auto', flex: 1 }}>
+          {isLoading && (
+            <div role="status" style={{ textAlign: 'center', padding: '40px', color: '#64748b' }}>
+              Preparing application materials and checking eligibility…
+            </div>
+          )}
+
+          {loadError && (
+            <div role="alert" style={{ padding: '14px', backgroundColor: '#fee2e2', color: '#991b1b', borderRadius: '6px', fontSize: '13px' }}>
+              ⚠️ {loadError}
+            </div>
+          )}
+
+          {packet && (
+            <div>
+              {/* Destination URL & Status Banner */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '16px', backgroundColor: '#f8fafc', padding: '12px', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
+                <div>
+                  <span style={{ fontSize: '11px', color: '#64748b', display: 'block' }}>Job reference</span>
+                  {packet.destination_url ? (
+                    <a
+                      href={packet.destination_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ fontSize: '13px', fontWeight: 600, color: '#0284c7', textDecoration: 'underline' }}
+                    >
+                      {packet.destination_url} ↗
+                    </a>
+                  ) : (
+                    <span style={{ fontSize: '13px', color: '#334155' }}>No valid reference URL available</span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <span
+                    className="badge"
+                    style={{
+                      fontSize: '11px',
+                      padding: '4px 8px',
+                      backgroundColor: packet.review_required ? '#fef3c7' : '#dcfce7',
+                      color: packet.review_required ? '#92400e' : '#166534',
+                      fontWeight: 600,
+                    }}
+                  >
+                    {packet.material_status}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleDownloadJson}
+                    className="btn-secondary"
+                    style={{ fontSize: '11px', padding: '4px 8px' }}
+                  >
+                    💾 Download JSON
+                  </button>
+                </div>
+              </div>
+
+              {/* Unresolved Gates Warnings */}
+              {packet.unresolved_gates && packet.unresolved_gates.length > 0 ? (
+                <div style={{ padding: '12px', backgroundColor: '#fffbeb', border: '1px solid #fef3c7', borderRadius: '6px', marginBottom: '16px', fontSize: '12px', color: '#92400e' }}>
+                  <strong>⚠️ Unresolved Submission Gates:</strong>
+                  <ul style={{ margin: '4px 0 0 0', paddingLeft: '20px' }}>
+                    {packet.unresolved_gates.map((g, idx) => (
+                      <li key={idx}>{g.replace(/_/g, ' ')}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <div style={{ padding: '10px', backgroundColor: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '6px', marginBottom: '16px', fontSize: '12px', color: '#166534' }}>
+                  ✓ Current eligibility and candidate approval verified.
+                </div>
+              )}
+              {packet.instructions && <p>{packet.instructions}</p>}
+              {copyError && <p role="alert">{copyError}</p>}
+
+              {/* Materials Tabs Header */}
+              <div style={{ display: 'flex', borderBottom: '1px solid #e2e8f0', marginBottom: '12px' }}>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('resume')}
+                  style={{
+                    padding: '8px 16px',
+                    fontSize: '13px',
+                    fontWeight: activeTab === 'resume' ? 600 : 400,
+                    border: 'none',
+                    borderBottom: activeTab === 'resume' ? '2px solid #0284c7' : 'none',
+                    background: 'none',
+                    cursor: 'pointer',
+                    color: activeTab === 'resume' ? '#0284c7' : '#64748b',
+                  }}
+                >
+                  Tailored Resume
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('cover_letter')}
+                  style={{
+                    padding: '8px 16px',
+                    fontSize: '13px',
+                    fontWeight: activeTab === 'cover_letter' ? 600 : 400,
+                    border: 'none',
+                    borderBottom: activeTab === 'cover_letter' ? '2px solid #0284c7' : 'none',
+                    background: 'none',
+                    cursor: 'pointer',
+                    color: activeTab === 'cover_letter' ? '#0284c7' : '#64748b',
+                  }}
+                >
+                  Tailored Cover Letter
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('answers')}
+                  style={{
+                    padding: '8px 16px',
+                    fontSize: '13px',
+                    fontWeight: activeTab === 'answers' ? 600 : 400,
+                    border: 'none',
+                    borderBottom: activeTab === 'answers' ? '2px solid #0284c7' : 'none',
+                    background: 'none',
+                    cursor: 'pointer',
+                    color: activeTab === 'answers' ? '#0284c7' : '#64748b',
+                  }}
+                >
+                  Answer Bank ({packet.answers?.length || 0})
+                </button>
+              </div>
+
+              {/* Tab 1: Resume */}
+              {activeTab === 'resume' && (
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '8px' }}>
+                    <button
+                      type="button"
+                      id="copy-resume-btn"
+                      className="btn-secondary"
+                      onClick={() => handleCopy(packet.resume_markdown || 'No resume available', 'resume')}
+                      style={{ fontSize: '11px', padding: '4px 10px' }}
+                    >
+                      {copiedKey === 'resume' ? '✓ Copied!' : '📋 Copy Resume Markdown'}
+                    </button>
+                  </div>
+                  <pre
+                    style={{
+                      maxHeight: '220px',
+                      overflowY: 'auto',
+                      backgroundColor: '#f8fafc',
+                      padding: '12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      lineHeight: '1.5',
+                      border: '1px solid #e2e8f0',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      margin: 0,
+                    }}
+                  >
+                    {packet.resume_markdown || 'No tailored resume generated yet.'}
+                  </pre>
+                </div>
+              )}
+
+              {/* Tab 2: Cover Letter */}
+              {activeTab === 'cover_letter' && (
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '8px' }}>
+                    <button
+                      type="button"
+                      id="copy-cover-letter-btn"
+                      className="btn-secondary"
+                      onClick={() => handleCopy(packet.cover_letter_markdown || 'No cover letter available', 'cover_letter')}
+                      style={{ fontSize: '11px', padding: '4px 10px' }}
+                    >
+                      {copiedKey === 'cover_letter' ? '✓ Copied!' : '📋 Copy Cover Letter'}
+                    </button>
+                  </div>
+                  <pre
+                    style={{
+                      maxHeight: '220px',
+                      overflowY: 'auto',
+                      backgroundColor: '#f8fafc',
+                      padding: '12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      lineHeight: '1.5',
+                      border: '1px solid #e2e8f0',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      margin: 0,
+                    }}
+                  >
+                    {packet.cover_letter_markdown || 'No tailored cover letter generated.'}
+                  </pre>
+                </div>
+              )}
+
+              {/* Tab 3: Answers */}
+              {activeTab === 'answers' && (
+                <div style={{ maxHeight: '240px', overflowY: 'auto' }}>
+                  {(!packet.answers || packet.answers.length === 0) ? (
+                    <div style={{ textAlign: 'center', padding: '20px', color: '#64748b', fontSize: '13px' }}>
+                      No consented answers attached to this application.
+                    </div>
+                  ) : (
+                    packet.answers.map((ans, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          marginBottom: '10px',
+                          padding: '10px',
+                          backgroundColor: '#f8fafc',
+                          borderRadius: '6px',
+                          border: '1px solid #e2e8f0',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '4px' }}>
+                          <span style={{ fontSize: '12px', fontWeight: 600 }}>Q: {ans.question}</span>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => handleCopy(ans.answer, `ans_${idx}`)}
+                            style={{ fontSize: '10px', padding: '2px 6px' }}
+                          >
+                            {copiedKey === `ans_${idx}` ? '✓ Copied' : 'Copy'}
+                          </button>
+                        </div>
+                        <div style={{ fontSize: '12px', color: '#334155' }}>A: {ans.answer}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {/* Confirm Submission Section */}
+              <div
+                hidden={packet.unresolved_gates.includes('APPLICATION_NOT_OPEN_FOR_SUBMISSION')}
+                style={{ marginTop: '20px', borderTop: '1px solid #e2e8f0', paddingTop: '16px' }}
+              >
+                <h3 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '6px' }}>
+                  {packet.handoff_plan_id ? 'Confirm Manual Application Submission' : 'Record a Past Submission'}
+                </h3>
+                <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 12px 0' }}>
+                  {packet.handoff_plan_id
+                    ? 'Confirm that you already submitted these materials on the employer’s portal.'
+                    : 'Record the date and any notes for a submission you already made.'}
+                </p>
+
+                {confirmSuccess ? (
+                  <div role="status" style={{ padding: '12px', backgroundColor: '#dcfce7', color: '#166534', borderRadius: '6px', fontSize: '13px' }}>
+                    ✅ Manual submission recorded. The application status is <strong>APPLIED</strong>.
+                  </div>
+                ) : (
+                  <form onSubmit={handleConfirmSubmission}>
+                    {confirmError && (
+                      <div role="alert" style={{ padding: '8px', backgroundColor: '#fee2e2', color: '#991b1b', borderRadius: '4px', fontSize: '12px', marginBottom: '8px' }}>
+                        ⚠️ {confirmError}
+                      </div>
+                    )}
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
+                      <div>
+                        <label htmlFor={submittedAtId} style={{ display: 'block', fontSize: '11px', fontWeight: 600, marginBottom: '4px' }}>
+                          Submission Timestamp
+                        </label>
+                        <input
+                          id={submittedAtId}
+                          type="datetime-local"
+                          required
+                          value={appliedAt}
+                          onChange={(e) => setAppliedAt(e.target.value)}
+                          className="form-control"
+                          style={{ width: '100%', padding: '6px', fontSize: '12px', borderRadius: '4px', border: '1px solid #cbd5e1' }}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor={confirmationNotesId} style={{ display: 'block', fontSize: '11px', fontWeight: 600, marginBottom: '4px' }}>
+                          Confirmation Notes
+                        </label>
+                        <input
+                          id={confirmationNotesId}
+                          type="text"
+                          value={notes}
+                          onChange={(e) => setNotes(e.target.value)}
+                          placeholder="e.g. Applied via Greenhouse portal with referral"
+                          className="form-control"
+                          style={{ width: '100%', padding: '6px', fontSize: '12px', borderRadius: '4px', border: '1px solid #cbd5e1' }}
+                        />
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={onClose}
+                        disabled={isConfirming}
+                        style={{ padding: '8px 16px', fontSize: '12px' }}
+                      >
+                        Close
+                      </button>
+                      <button
+                        type="submit"
+                        id="confirm-manual-submission-btn"
+                        className="btn-primary"
+                        disabled={isConfirming}
+                        style={{ padding: '8px 16px', fontSize: '12px', fontWeight: 600 }}
+                      >
+                        {isConfirming ? 'Recording…' : packet.handoff_plan_id ? 'Confirm Manual Submission' : 'Record Past Submission'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+    </dialog>
+  );
+};

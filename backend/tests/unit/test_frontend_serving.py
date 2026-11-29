@@ -1,87 +1,46 @@
-"""Tests verifying frontend static asset serving, routes, and 13 workbench views."""
+"""Tests verifying frontend React SPA static asset serving, routes, and entry points."""
 
 from __future__ import annotations
 
 from fastapi.testclient import TestClient
+from backend.app import main
 from backend.app.main import create_app
 
 
-def test_frontend_workbench_serving_and_views() -> None:
+def test_frontend_workbench_serving_and_views(tmp_path, monkeypatch) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text(
+        '<title>Hire-Steward</title><div id="root"></div><script src="/assets/index.js"></script>',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(main, "FRONTEND_DIST", dist)
     app = create_app()
     with TestClient(app, base_url="http://localhost") as client:
-        # 1. Root index.html
+        # 1. Root index.html serving React SPA entry point
         res = client.get("/")
         assert res.status_code == 200
         assert "text/html" in res.headers["content-type"]
         html = res.text
 
-        # Verify all 13 view containers are present
-        views = [
-            "overview-view",
-            "workbench-view",
-            "pipeline-view",
-            "preparation-view",
-            "profile-view",
-            "evidence-view",
-            "answers-view",
-            "sources-view",
-            "ai-view",
-            "settings-view",
-            "portability-view",
-            "activity-view",
-            "system-view",
-        ]
-        for v in views:
-            assert f'id="{v}"' in html, f"View container {v} missing in index.html"
-
-        # Verify navigation items
-        assert 'id="nav-overview-btn"' in html
-        assert 'id="nav-opportunities-btn"' in html
-        assert 'id="nav-pipeline-btn"' in html
-        assert 'id="nav-preparation-btn"' in html
-        assert 'id="nav-profile-btn"' in html
-        assert 'id="nav-evidence-btn"' in html
-        assert 'id="nav-answers-btn"' in html
-        assert 'id="nav-sources-btn"' in html
-        assert 'id="nav-ai-btn"' in html
-        assert 'id="nav-settings-btn"' in html
-        assert 'id="nav-portability-btn"' in html
-        assert 'id="nav-activity-btn"' in html
-        assert 'id="nav-system-btn"' in html
-
-        # Verify mobile drawer toggle and scaffolding
-        assert 'id="mobile-menu-btn"' in html
-        assert 'id="app-sidebar"' in html
-        assert 'id="sidebar-backdrop"' in html
+        # Verify React root mount and SPA assets
+        assert '<div id="root"></div>' in html
+        assert any(marker in html for marker in ['/assets/', 'main.tsx'])
+        assert "Hire-Steward" in html
+        assert "ssr-template" not in html
+        assert "script-src 'self'" in res.headers["content-security-policy"]
 
         # 2. Explicit /workbench route
         res_wb = client.get("/workbench")
         assert res_wb.status_code == 200
+        assert '<div id="root"></div>' in res_wb.text
         assert "Hire-Steward" in res_wb.text
-
-        # 3. CSS Stylesheet
-        res_css = client.get("/app.css")
-        assert res_css.status_code == 200
-        assert "text/css" in res_css.headers["content-type"]
-        assert "--fs-title" in res_css.text
-        assert ".dashboard-kpi-grid" in res_css.text
-        assert ".toast-container" in res_css.text
-        assert ".sidebar.sidebar-open" in res_css.text
-        assert ".mobile-menu-btn" in res_css.text
-        assert ".sidebar-backdrop" in res_css.text
-
-        # 4. JS Application Script
-        res_js = client.get("/app.js")
-        assert res_js.status_code == 200
-        assert "switchView" in res_js.text
-        assert "loadOverviewData" in res_js.text
-        assert "loadProfileData" in res_js.text
-        assert "openNewAnswerModal" in res_js.text
-        assert "toggleAnswerConsent" in res_js.text
-        assert "showToast" in res_js.text
-        assert 'aria-label="Close dialog"' in res_js.text
+        assert "ssr-template" not in res_wb.text
 
 
-def test_homepage_serves_html_and_contains_expected_containers() -> None:
-    """Explicit named alias verifying root page serving and all expected containers."""
-    test_frontend_workbench_serving_and_views()
+def test_missing_frontend_build_does_not_serve_source_files(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(main, "FRONTEND_DIST", tmp_path / "missing")
+    client = TestClient(create_app(), base_url="http://localhost")
+    assert client.get("/workbench").json() == {"detail": "FRONTEND_BUILD_REQUIRED"}
+    assert client.get("/vite.config.ts").status_code == 404
+    assert client.get("/health").status_code == 200

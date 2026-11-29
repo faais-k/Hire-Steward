@@ -8,9 +8,8 @@ from uuid import uuid4
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.db.models import (
     DiscoveryCheckpoint,
@@ -48,6 +47,7 @@ from backend.app.services.job_discovery import (
     set_employer_subscription_enabled,
     verify_source_authorization_gate,
 )
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 def test_migration_0004_metadata_fits_constraints() -> None:
@@ -135,17 +135,8 @@ def test_domain_errors_inherit_from_job_discovery_error() -> None:
 @pytest.fixture
 def sqlite_session():
     """Provides an isolated in-memory SQLite database upgraded via Alembic migrations."""
-    from alembic import command
 
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
 
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     session = session_factory()

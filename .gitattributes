@@ -1,0 +1,2 @@
+# Ensure evaluation fixture JSON files preserve CRLF line endings across platforms
+backend/tests/fixtures/real_matching_eval/** text eol=crlf

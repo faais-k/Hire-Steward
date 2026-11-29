@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TypedDict
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
+from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
+from backend.app.db.models import AnswerBankItem
 from backend.app.domain.answer_bank import AnswerBankError
 from backend.app.services import answer_bank as service
 
-router = APIRouter(prefix="/api/v1/answers", tags=["Answer Bank"])
+router = APIRouter(
+    prefix="/api/v1/answers", tags=["Answer Bank"], responses={503: DATABASE_UNAVAILABLE_RESPONSE}
+)
+ANSWER_NOT_FOUND = error_response("ANSWER_NOT_FOUND: The saved answer does not exist.")
+INVALID_ANSWER = error_response("Invalid request shape, answer data, or consent change.")
 
 
 class AnswerCreateRequest(BaseModel):
@@ -31,7 +37,20 @@ class AnswerUpdateRequest(BaseModel):
     is_revoked: bool | None = None
 
 
-def _item_to_dict(item: Any) -> dict[str, Any]:
+class AnswerResponse(TypedDict):
+    id: str
+    question: str
+    answer: str
+    category: str
+    fact_ids: list[str]
+    reuse_consent: bool
+    version: int
+    is_revoked: bool
+    created_at: str | None
+    updated_at: str | None
+
+
+def _item_to_dict(item: AnswerBankItem) -> AnswerResponse:
     return {
         "id": item.id,
         "question": item.question,
@@ -52,7 +71,7 @@ def list_answers(
     include_revoked: bool = Query(default=False),
     consent_only: bool = Query(default=False),
     session: Session = Depends(get_session),
-) -> list[dict[str, Any]]:
+) -> list[AnswerResponse]:
     items = service.list_answer_items(
         session,
         category=category,
@@ -62,12 +81,12 @@ def list_answers(
     return [_item_to_dict(i) for i in items]
 
 
-@router.post("", status_code=status.HTTP_201_CREATED)
+@router.post("", status_code=status.HTTP_201_CREATED, responses={422: INVALID_ANSWER})
 def create_answer(
     payload: AnswerCreateRequest,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
-) -> dict[str, Any]:
+) -> AnswerResponse:
     try:
         with session.begin():
             item = service.create_answer_item(
@@ -80,27 +99,27 @@ def create_answer(
             )
         return _item_to_dict(item)
     except AnswerBankError as exc:
-        raise HTTPException(status_code=422, detail=exc.message) from exc
+        raise HTTPException(status_code=422, detail=exc.code) from exc
 
 
-@router.get("/{answer_id}")
+@router.get("/{answer_id}", responses={404: ANSWER_NOT_FOUND})
 def get_answer(
     answer_id: str,
     session: Session = Depends(get_session),
-) -> dict[str, Any]:
+) -> AnswerResponse:
     item = service.get_answer_item(session, answer_id)
     if item is None:
         raise HTTPException(status_code=404, detail="ANSWER_NOT_FOUND")
     return _item_to_dict(item)
 
 
-@router.patch("/{answer_id}")
+@router.patch("/{answer_id}", responses={404: ANSWER_NOT_FOUND, 422: INVALID_ANSWER})
 def update_answer(
     answer_id: str,
     payload: AnswerUpdateRequest,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
-) -> dict[str, Any]:
+) -> AnswerResponse:
     try:
         with session.begin():
             item = service.update_answer_item(
@@ -115,18 +134,23 @@ def update_answer(
             )
         return _item_to_dict(item)
     except AnswerBankError as exc:
-        raise HTTPException(status_code=422, detail=exc.message) from exc
+        if exc.code == "ANSWER_NOT_FOUND":
+            raise HTTPException(status_code=404, detail=exc.code) from exc
+        detail = exc.code
+        if exc.code == "REVOKED_ANSWER_CONSENT_FORBIDDEN":
+            detail = f"{exc.code}: {exc.message}"
+        raise HTTPException(status_code=422, detail=detail) from exc
 
 
-@router.delete("/{answer_id}")
+@router.delete("/{answer_id}", responses={404: ANSWER_NOT_FOUND})
 def revoke_answer(
     answer_id: str,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
-) -> dict[str, Any]:
+) -> AnswerResponse:
     try:
         with session.begin():
             item = service.revoke_answer_item(session, answer_id)
         return _item_to_dict(item)
     except AnswerBankError as exc:
-        raise HTTPException(status_code=404, detail=exc.message) from exc
+        raise HTTPException(status_code=404, detail=exc.code) from exc

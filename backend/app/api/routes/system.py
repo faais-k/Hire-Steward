@@ -4,14 +4,23 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from datetime import datetime, timezone
-import os
-from pathlib import Path
-from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from backend.app.api.dependencies import require_local_same_origin
+from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
+from backend.app.api.system_schemas import (
+    ActivityItem,
+    AiProviderStatus,
+    SystemStatusResponse,
+    TaskActionResponse,
+    TaskDetail,
+    TaskPage,
+    WorkerActionResponse,
+)
 from backend.app.db.models import (
     ApplicationStatusHistory,
     AuditEvent,
@@ -23,9 +32,16 @@ from backend.app.db.models import (
     JobPosting,
     TrackedApplication,
 )
+from backend.app.evaluation.budget import BudgetExceededError
 from backend.app.evaluation.credentials import load_provider_credentials
+from backend.app.services import ai_spend
 
 router = APIRouter(prefix="/api/v1/system", tags=["System"])
+WORKER_UNAVAILABLE = error_response("WORKER_UNAVAILABLE: The worker in this process could not be controlled.")
+TASK_LOOKUP_ERRORS = {
+    404: error_response("TASK_NOT_FOUND: The local task does not exist."),
+    503: DATABASE_UNAVAILABLE_RESPONSE,
+}
 
 
 def get_optional_session(request: Request) -> Generator[Session | None, None, None]:
@@ -45,7 +61,7 @@ def get_optional_session(request: Request) -> Generator[Session | None, None, No
 def get_system_status(
     request: Request,
     session: Session | None = Depends(get_optional_session),
-) -> dict[str, Any]:
+) -> SystemStatusResponse:
     """Return operational health, storage status, worker, scheduler, and system metrics."""
     # 1. Database check
     db_ok = False
@@ -54,9 +70,9 @@ def get_system_status(
         try:
             session.execute(text("SELECT 1"))
             db_ok = True
-        except Exception as exc:
+        except Exception:
             db_ok = False
-            db_error = str(exc)
+            db_error = "DATABASE_UNAVAILABLE"
     else:
         db_error = "DATABASE_NOT_CONFIGURED"
 
@@ -64,15 +80,9 @@ def get_system_status(
     storage = getattr(request.app.state, "evidence_storage", None)
     storage_path = None
     storage_writable = False
-    if storage:
-        if hasattr(storage, "settings") and hasattr(storage.settings, "storage_root"):
-            storage_path = str(storage.settings.storage_root)
-        elif hasattr(storage, "base_dir"):
-            storage_path = str(storage.base_dir)
-        if storage_path:
-            p = Path(storage_path)
-            p.mkdir(parents=True, exist_ok=True)
-            storage_writable = os.access(str(p), os.W_OK)
+    if storage is not None:
+        storage_path = str(storage.settings.storage_root)
+        storage_writable = storage.is_writable()
 
     # 3. Counts
     total_jobs = 0
@@ -91,7 +101,7 @@ def get_system_status(
     # 4. Background Worker status
     worker_obj = getattr(request.app.state, "background_worker", None)
     if worker_obj is not None:
-        worker_info = worker_obj.get_status()
+        worker_info = worker_obj.get_status(session)
     elif db_ok and session is not None:
         try:
             active_worker = session.scalar(
@@ -174,14 +184,19 @@ def get_system_status(
         "pending": 0,
         "failed": 0,
     }
+    redis_runtime = getattr(request.app.state, "redis_runtime", None)
     if db_ok and session is not None:
         try:
-            rows = session.execute(
-                select(BackgroundTask.status, func.count(BackgroundTask.id)).group_by(
-                    BackgroundTask.status
-                )
-            ).all()
-            counts = {status: count for status, count in rows}
+            counts = redis_runtime.read_counts() if redis_runtime is not None else None
+            if counts is None:
+                rows = session.execute(
+                    select(BackgroundTask.status, func.count(BackgroundTask.id)).group_by(
+                        BackgroundTask.status
+                    )
+                ).all()
+                counts = {status: count for status, count in rows}
+                if redis_runtime is not None:
+                    redis_runtime.write_counts(counts)
             queue_info = {
                 "pending_tasks": counts.get("PENDING", 0),
                 "running_tasks": counts.get("RUNNING", 0),
@@ -195,12 +210,18 @@ def get_system_status(
 
     # 7. AI Provider status (Zero secret exposure)
     creds = load_provider_credentials()
-    ai_status = {
+    budget = None
+    if db_ok and session is not None:
+        try:
+            budget = ai_spend.get_summary(session)
+        except (BudgetExceededError, SQLAlchemyError):
+            pass
+    ai_status: AiProviderStatus = {
         "anthropic_configured": creds.has_anthropic,
         "openai_configured": creds.has_openai,
         "paid_ai_enabled": False,  # Strict default: disabled
-        "budget_cap_usd": 5.0,
-        "committed_spend_usd": 0.0,
+        "budget_cap_usd": budget.budget_cap_usd if budget is not None else None,
+        "committed_spend_usd": budget.committed_spend_usd if budget is not None else None,
     }
 
     return {
@@ -220,9 +241,14 @@ def get_system_status(
             "candidate_facts": total_facts,
             "documents": total_docs,
         },
-        "worker": worker_info,
+        "worker": {**worker_info, "controllable": worker_obj is not None},
         "scheduler": scheduler_info,
         "queue": queue_info,
+        "redis": {
+            "configured": redis_runtime is not None,
+            "connected": redis_runtime.available() if redis_runtime is not None else False,
+            "error": getattr(request.app.state, "redis_configuration_error", None),
+        },
         "ai_provider": ai_status,
     }
 
@@ -232,87 +258,58 @@ def get_system_status(
 # =========================================================================
 
 
-@router.post("/worker/pause")
+@router.post("/worker/pause", responses={503: WORKER_UNAVAILABLE})
 def pause_worker(
     request: Request,
-    session: Session | None = Depends(get_optional_session),
-) -> dict[str, Any]:
-    """Pause background worker task consumption."""
+    _guard: None = Depends(require_local_same_origin),
+) -> WorkerActionResponse:
+    """Pause the worker running in this application process."""
     worker = getattr(request.app.state, "background_worker", None)
-    if worker is not None:
-        worker.pause()
-        st = worker.get_status()
-        return {
-            "status": "PAUSED",
-            "worker_id": st.get("worker_id"),
-            "message": "Background worker paused successfully.",
-        }
-    if session is not None:
-        try:
-            active_worker = session.scalar(
-                select(BackgroundWorker)
-                .order_by(BackgroundWorker.last_heartbeat_at.desc())
-                .limit(1)
-            )
-            if active_worker:
-                active_worker.status = "PAUSED"
-                session.commit()
-                return {
-                    "status": "PAUSED",
-                    "worker_id": active_worker.worker_id,
-                    "message": "Background worker status marked PAUSED in database.",
-                }
-        except Exception:
-            pass
-    return {
-        "status": "PAUSED",
-        "worker_id": None,
-        "message": "Worker paused (in-process worker not registered).",
-    }
+    if worker is None:
+        raise HTTPException(status_code=503, detail="WORKER_UNAVAILABLE")
+    worker.pause()
+    state = worker.get_status()
+    if state["status"] != "PAUSED":
+        raise HTTPException(status_code=503, detail="WORKER_UNAVAILABLE")
+    return {"status": state["status"], "worker_id": state["worker_id"], "message": "Background worker paused."}
 
 
-@router.post("/worker/resume")
+@router.post("/worker/resume", responses={503: WORKER_UNAVAILABLE})
 def resume_worker(
     request: Request,
-    session: Session | None = Depends(get_optional_session),
-) -> dict[str, Any]:
-    """Resume background worker task consumption."""
+    _guard: None = Depends(require_local_same_origin),
+) -> WorkerActionResponse:
+    """Resume the worker running in this application process."""
     worker = getattr(request.app.state, "background_worker", None)
-    if worker is not None:
-        worker.resume()
-        st = worker.get_status()
-        return {
-            "status": "ACTIVE",
-            "worker_id": st.get("worker_id"),
-            "message": "Background worker resumed successfully.",
-        }
-    if session is not None:
-        try:
-            active_worker = session.scalar(
-                select(BackgroundWorker)
-                .order_by(BackgroundWorker.last_heartbeat_at.desc())
-                .limit(1)
-            )
-            if active_worker:
-                active_worker.status = "ACTIVE"
-                session.commit()
-                return {
-                    "status": "ACTIVE",
-                    "worker_id": active_worker.worker_id,
-                    "message": "Background worker status marked ACTIVE in database.",
-                }
-        except Exception:
-            pass
-    return {
-        "status": "ACTIVE",
-        "worker_id": None,
-        "message": "Worker resumed (in-process worker not registered).",
-    }
+    if worker is None:
+        raise HTTPException(status_code=503, detail="WORKER_UNAVAILABLE")
+    worker.resume()
+    state = worker.get_status()
+    if state["status"] != "ACTIVE":
+        raise HTTPException(status_code=503, detail="WORKER_UNAVAILABLE")
+    return {"status": state["status"], "worker_id": state["worker_id"], "message": "Background worker resumed."}
 
 
 # =========================================================================
 # Task Queue Management Routes
 # =========================================================================
+
+
+def _discovery_outcome(task: BackgroundTask) -> dict[str, str | int] | None:
+    result = task.result_json
+    if task.task_type != "DISCOVERY_POLL" or task.status != "COMPLETED" or not isinstance(result, dict):
+        return None
+    outcome = result.get("status")
+    if not isinstance(outcome, str) or outcome not in {"COMPLETED", "DEFERRED", "FAILED", "PARTIAL", "SKIPPED"}:
+        return None
+
+    summary: dict[str, str | int] = {"status": outcome}
+    fields = ("boards_completed", "boards_failed", "boards_skipped", "boards_deferred", "jobs_ingested", "jobs_updated")
+    for field in fields:
+        count = result.get(field)
+        if type(count) is int and 0 <= count < 2**53:
+            summary[field] = count
+    return summary
 
 
 @router.get("/tasks")
@@ -322,7 +319,7 @@ def list_tasks(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     session: Session | None = Depends(get_optional_session),
-) -> dict[str, Any]:
+) -> TaskPage:
     """List background tasks with filtering and pagination."""
     if session is None:
         return {"total": 0, "limit": limit, "offset": offset, "tasks": []}
@@ -352,6 +349,7 @@ def list_tasks(
                 "payload_json": t.payload_json,
                 "priority": t.priority,
                 "status": t.status,
+                "discovery_outcome": _discovery_outcome(t),
                 "idempotency_key": t.idempotency_key,
                 "scheduled_at": t.scheduled_at.isoformat() if t.scheduled_at else None,
                 "started_at": t.started_at.isoformat() if t.started_at else None,
@@ -369,11 +367,11 @@ def list_tasks(
     }
 
 
-@router.get("/tasks/{task_id}")
+@router.get("/tasks/{task_id}", responses=TASK_LOOKUP_ERRORS)
 def get_task_detail(
     task_id: str,
     session: Session | None = Depends(get_optional_session),
-) -> dict[str, Any]:
+) -> TaskDetail:
     """Retrieve detailed task record including all execution attempt runs."""
     if session is None:
         raise HTTPException(status_code=503, detail="DATABASE_NOT_CONFIGURED")
@@ -394,6 +392,7 @@ def get_task_detail(
         "payload_json": task.payload_json,
         "priority": task.priority,
         "status": task.status,
+        "discovery_outcome": _discovery_outcome(task),
         "idempotency_key": task.idempotency_key,
         "scheduled_at": task.scheduled_at.isoformat() if task.scheduled_at else None,
         "started_at": task.started_at.isoformat() if task.started_at else None,
@@ -421,16 +420,21 @@ def get_task_detail(
     }
 
 
-@router.post("/tasks/{task_id}/retry")
+@router.post("/tasks/{task_id}/retry", responses={
+    **TASK_LOOKUP_ERRORS,
+    409: error_response("TASK_ALREADY_RUNNING or TASK_NOT_RETRYABLE in the current task state."),
+})
 def retry_task(
     task_id: str,
+    request: Request,
     session: Session | None = Depends(get_optional_session),
-) -> dict[str, Any]:
+    _guard: None = Depends(require_local_same_origin),
+) -> TaskActionResponse:
     """Requeue a FAILED or CANCELLED background task for immediate retry."""
     if session is None:
         raise HTTPException(status_code=503, detail="DATABASE_NOT_CONFIGURED")
 
-    task = session.get(BackgroundTask, task_id)
+    task = session.get(BackgroundTask, task_id, with_for_update=True, populate_existing=True)
     if task is None:
         raise HTTPException(status_code=404, detail="TASK_NOT_FOUND")
 
@@ -443,6 +447,8 @@ def retry_task(
             "task_id": task.id,
             "message": "Task is already pending execution.",
         }
+    if task.status not in {"FAILED", "CANCELLED"}:
+        raise HTTPException(status_code=409, detail="TASK_NOT_RETRYABLE")
 
     now_utc = datetime.now(timezone.utc)
     task.status = "PENDING"
@@ -454,9 +460,13 @@ def retry_task(
     task.worker_id = None
     task.attempts_count = 0
     task.last_error = None
+    task.result_json = None
     task.updated_at = now_utc
 
     session.commit()
+    redis_runtime = getattr(request.app.state, "redis_runtime", None)
+    if redis_runtime is not None:
+        redis_runtime.invalidate_queue_counts()
 
     return {
         "status": "PENDING",
@@ -465,16 +475,21 @@ def retry_task(
     }
 
 
-@router.post("/tasks/{task_id}/cancel")
+@router.post("/tasks/{task_id}/cancel", responses={
+    **TASK_LOOKUP_ERRORS,
+    409: error_response("CANNOT_CANCEL_RUNNING_TASK: The task is already running."),
+})
 def cancel_task(
     task_id: str,
+    request: Request,
     session: Session | None = Depends(get_optional_session),
-) -> dict[str, Any]:
+    _guard: None = Depends(require_local_same_origin),
+) -> TaskActionResponse:
     """Cancel a PENDING background task."""
     if session is None:
         raise HTTPException(status_code=503, detail="DATABASE_NOT_CONFIGURED")
 
-    task = session.get(BackgroundTask, task_id)
+    task = session.get(BackgroundTask, task_id, with_for_update=True, populate_existing=True)
     if task is None:
         raise HTTPException(status_code=404, detail="TASK_NOT_FOUND")
 
@@ -496,6 +511,9 @@ def cancel_task(
     task.updated_at = now_utc
 
     session.commit()
+    redis_runtime = getattr(request.app.state, "redis_runtime", None)
+    if redis_runtime is not None:
+        redis_runtime.invalidate_queue_counts()
 
     return {
         "status": "CANCELLED",
@@ -508,9 +526,9 @@ def cancel_task(
 def get_activity_feed(
     limit: int = 20,
     session: Session | None = Depends(get_optional_session),
-) -> list[dict[str, Any]]:
+) -> list[ActivityItem]:
     """Return recent immutable activity timeline from application tracking and documents."""
-    feed: list[dict[str, Any]] = []
+    feed: list[ActivityItem] = []
 
     if session is not None:
         try:

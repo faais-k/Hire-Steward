@@ -16,7 +16,7 @@ A comprehensive, evidence-backed UI/UX and automated browser audit was executed 
 2. **Mobile Navigation Drawer:** Repaired class mismatch where the mobile drawer failed to open on narrow screens (<= 900px).
 3. **Screen Inventory:** All 13 distinct application screens were visited, inspected, and verified in real headless Chrome.
 4. **Interactive Workflows:** Modal opening and keyboard Escape dismissal, `Ctrl+K` search focusing, opportunity match tier filtering, and mobile drawer transitions passed with zero failures.
-5. **Database Safety:** The personal workspace database `jobpilot_workspace` was strictly protected. Candidate profile for Faais K (100% complete) was verified intact.
+5. **Database Safety:** The personal workspace database `jobpilot_workspace` was strictly protected. Candidate profile for the workspace owner (100% complete) was verified intact.
 
 **Overall Verdict: 13 / 13 SCREENS PASS — VERIFIED READY FOR RELEASE**
 
@@ -98,7 +98,7 @@ The repaired scrolling architecture was verified using Playwright in real Chrome
 | **Add Job Modal Open & Escape** | Click `+ Add Job`, verify `#intake-modal-backdrop`, press `Escape` | Modal opens, Escape cleanly dismisses | Opened and closed cleanly | **PASS** |
 | **Global Search Shortcut** | Press `Ctrl+K` from anywhere | `#search-input` receives focus and text selection | `#search-input` focused | **PASS** |
 | **Match Tier Filtering** | Click `Strong` tier filter pill on Workbench | Only Strong jobs displayed, pill receives `.active` | Filter active, 0ms latency | **PASS** |
-| **Candidate Profile Integrity** | Inspect `#prof-name`, `#prof-email`, and completeness badge | Values match verified personal workspace profile | Name: "Faais K", 100% complete | **PASS** |
+| **Candidate Profile Integrity** | Inspect `#prof-name`, `#prof-email`, and completeness badge | Values match verified personal workspace profile | Name: "the workspace owner", 100% complete | **PASS** |
 | **Mobile Drawer Navigation** | Viewport 375×667, click `#mobile-menu-btn`, tap outside backdrop | Drawer opens with class `.sidebar-open`, tap dismisses | Opened & dismissed cleanly | **PASS** |
 
 ---

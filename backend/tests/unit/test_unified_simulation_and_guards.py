@@ -22,11 +22,9 @@ import json
 from datetime import datetime, timezone
 from decimal import Decimal
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
-from alembic import command
-from alembic.config import Config
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 from fastapi.testclient import TestClient
 
 from backend.app.api.dependencies import get_session
@@ -42,10 +40,13 @@ from backend.app.db.models import (
 )
 from backend.app.domain.submission_plan import SubmissionPlan
 from backend.app.main import create_app
+from backend.app.services.preferences import set_minimum_compensation
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
     SimulationPolicyError,
+    approve_submission_plan_and_application,
     execute_simulation,
+    review_frozen_plan,
     verify_plan_integrity,
 )
 from backend.app.services.submission_eligibility import (
@@ -54,6 +55,7 @@ from backend.app.services.submission_eligibility import (
     evaluate_submission_eligibility,
 )
 from backend.app.domain.application_tracking import ApplicationStatus
+from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
 
 
 def _sha256(text: str) -> str:
@@ -71,15 +73,7 @@ def local_headers() -> dict[str, str]:
 
 @pytest.fixture
 def test_db():
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    cfg = Config("backend/alembic.ini")
-    with engine.connect() as conn:
-        cfg.attributes["connection"] = conn
-        command.upgrade(cfg, "head")
+    engine = create_migrated_sqlite_engine()
 
     session_maker = sessionmaker(bind=engine)
     with session_maker() as sess:
@@ -111,10 +105,10 @@ def test_db():
         sess.add(snap)
         profile = CandidateProfile(
             id="default",
-            name="Faais K",
+            name="Alex Example",
             headline="AI Systems Engineer",
             summary="Specialist in distributed AI systems.",
-            contact_info={"email": "faais@example.com"},
+            contact_info={"email": "candidate@example.test"},
         )
         sess.add(profile)
         sess.commit()
@@ -148,15 +142,17 @@ def _make_plan_and_app(
     cover_text: str = "My Cover Letter",
     app_id: str = "app-1",
     plan_id: str = "plan-1",
+    *,
+    authorize: bool = False,
 ) -> tuple[TrackedApplication, SubmissionPlanModel]:
+    if authorize:
+        seed_trusted_compensation(session, "job-1")
     app = TrackedApplication(
         id=app_id,
         job_posting_id="job-1",
         status="READY_FOR_REVIEW",
         reviewed_resume_markdown=resume_text,
         reviewed_cover_letter_markdown=cover_text,
-        review_approval_state="APPROVED",
-        reviewed_at=datetime.now(timezone.utc),
     )
     session.add(app)
     session.flush()
@@ -173,7 +169,7 @@ def _make_plan_and_app(
         is_compensation_eligible=True,
         is_cooldown_clear=True,
         compensation_threshold_version=1,
-        review_state="USER_REVIEWED",
+        review_state="UNREVIEWED",
     )
     plan_model = SubmissionPlanModel(
         id=plan.plan_id,
@@ -187,6 +183,7 @@ def _make_plan_and_app(
         resume_markdown=resume_text,
         cover_letter_markdown=cover_text,
         review_state=plan.review_state,
+        review_evidence={"posting_hash": session.get(JobPosting, "job-1").current_raw_hash},
         answers_json=[],
         is_compensation_eligible=plan.is_compensation_eligible,
         is_cooldown_clear=plan.is_cooldown_clear,
@@ -194,10 +191,10 @@ def _make_plan_and_app(
         status=plan.status,
     )
     session.add(plan_model)
-    app.approved_submission_plan_id = plan.plan_id
-    app.reviewed_resume_sha256 = plan.resume_sha256
-    app.reviewed_cover_letter_sha256 = plan.cover_letter_sha256
     session.commit()
+    if authorize:
+        review_frozen_plan(session, plan_model.id, plan_model.packet_sha256)
+        approve_submission_plan_and_application(session, plan_model.id)
     return app, plan_model
 
 
@@ -298,8 +295,7 @@ class TestExecuteSimulation:
     """Tests for execute_simulation() — the shared service function."""
 
     def test_eligible_simulation_succeeds_and_persists_attempt(self, test_db: Session):
-        _make_eligible_assessment(test_db)
-        app, plan_model = _make_plan_and_app(test_db)
+        _, plan_model = _make_plan_and_app(test_db, authorize=True)
 
         result = execute_simulation(test_db, posting_id="job-1", plan_id=plan_model.id)
 
@@ -315,8 +311,7 @@ class TestExecuteSimulation:
         assert attempt.status in ("COMPLETED", "SIMULATED_SUCCESS")
 
     def test_idempotency_returns_same_receipt(self, test_db: Session):
-        _make_eligible_assessment(test_db, assess_id="assess-idem")
-        app, plan_model = _make_plan_and_app(test_db, app_id="app-idem", plan_id="plan-idem")
+        _, plan_model = _make_plan_and_app(test_db, app_id="app-idem", plan_id="plan-idem", authorize=True)
 
         r1 = execute_simulation(test_db, posting_id="job-1", plan_id=plan_model.id)
         r2 = execute_simulation(test_db, posting_id="job-1", plan_id=plan_model.id)
@@ -327,20 +322,16 @@ class TestExecuteSimulation:
 
     def test_policy_blocked_persists_failed_attempt(self, test_db: Session):
         """BLOCKED eligibility persists a FAILED attempt and raises SimulationPolicyError."""
-        # No compensation assessment → REVIEW_REQUIRED normally, but add UNPAID indicator
-        snap = test_db.get(JobPostingSnapshot, "snap-1")
-        snap.description_plain = "unpaid volunteer internship"
-        snap.title = "Unpaid Intern"
-        test_db.commit()
-
-        app, plan_model = _make_plan_and_app(
-            test_db, app_id="app-blocked", plan_id="plan-blocked"
+        _, plan_model = _make_plan_and_app(
+            test_db, app_id="app-blocked", plan_id="plan-blocked", authorize=True
         )
+        set_minimum_compensation(test_db, Decimal("1000000.00"))
+        test_db.commit()
 
         with pytest.raises(SimulationPolicyError) as exc_info:
             execute_simulation(test_db, posting_id="job-1", plan_id=plan_model.id)
 
-        assert exc_info.value.code in ("POLICY_BLOCKED", "POLICY_REVIEW_REQUIRED")
+        assert exc_info.value.code == "POLICY_BLOCKED"
         # Failure attempt persisted
         attempt = test_db.scalar(
             select(ApplicationAttempt).where(
@@ -417,7 +408,8 @@ class TestBothSimulationRoutesUnifiedBehavior:
 
     @pytest.fixture
     def client_with_assessment(self, test_db):
-        _make_eligible_assessment(test_db, assess_id="assess-both")
+        seed_trusted_compensation(test_db, "job-1")
+        test_db.commit()
         app_obj = create_app()
         app_obj.dependency_overrides[get_session] = lambda: test_db
         try:
@@ -438,6 +430,8 @@ class TestBothSimulationRoutesUnifiedBehavior:
         plan_id = plan_res.json()["plan_id"]
 
         # Explicit candidate approval action
+        reviewed = review_frozen_test_packet(client, plan_res.json(), headers=local_headers())
+        assert reviewed.status_code == 200, reviewed.text
         app_res = client.post(f"/api/v1/preparation/plan/{plan_id}/approve", headers=local_headers())
         assert app_res.status_code == 200
 
@@ -458,9 +452,12 @@ class TestBothSimulationRoutesUnifiedBehavior:
             json={"job_posting_id": "job-1", "resume_text": "# Resume idem", "cover_letter_text": "Cover idem"},
             headers=local_headers(),
         )
+        assert plan_res.status_code == 200, plan_res.text
         plan_id = plan_res.json()["plan_id"]
 
         # Explicit approval
+        reviewed = review_frozen_test_packet(client, plan_res.json(), headers=local_headers())
+        assert reviewed.status_code == 200, reviewed.text
         app_res = client.post(f"/api/v1/preparation/plan/{plan_id}/approve", headers=local_headers())
         assert app_res.status_code == 200
 
@@ -713,13 +710,13 @@ class TestStrictSimulationApprovalAndReplayOrdering:
 
     def test_successful_simulation_followed_by_resume_tampering_rejected_on_replay(self, test_db: Session):
         """Simulation succeeds, then resume is tampered. Replaying same idempotency key fails with integrity error."""
-        _make_eligible_assessment(test_db, "job-1", "assess-tamper-r")
         app, plan = _make_plan_and_app(
             test_db,
             resume_text="# Perfect Resume Text",
             cover_text="Cover text",
             app_id="app-tamper-r",
             plan_id="plan-tamper-r",
+            authorize=True,
         )
 
         # Run 1: succeeds
@@ -738,13 +735,13 @@ class TestStrictSimulationApprovalAndReplayOrdering:
 
     def test_successful_simulation_followed_by_cover_letter_tampering_rejected_on_replay(self, test_db: Session):
         """Simulation succeeds, then cover letter is tampered. Replaying same idempotency key fails with integrity error."""
-        _make_eligible_assessment(test_db, "job-1", "assess-tamper-cl")
         app, plan = _make_plan_and_app(
             test_db,
             resume_text="# Clean Resume Text",
             cover_text="Original cover letter",
             app_id="app-tamper-cl",
             plan_id="plan-tamper-cl",
+            authorize=True,
         )
 
         res1 = execute_simulation(test_db, plan_id=plan.id, idempotency_key="idemp-tamper-cl")
@@ -760,13 +757,13 @@ class TestStrictSimulationApprovalAndReplayOrdering:
 
     def test_successful_simulation_followed_by_packet_hash_tampering_rejected_on_replay(self, test_db: Session):
         """Simulation succeeds, then packet_sha256 is tampered. Replay fails with integrity error."""
-        _make_eligible_assessment(test_db, "job-1", "assess-tamper-pkt")
         app, plan = _make_plan_and_app(
             test_db,
             resume_text="# Packet Test Resume",
             cover_text="Packet test cover",
             app_id="app-tamper-pkt",
             plan_id="plan-tamper-pkt",
+            authorize=True,
         )
 
         res1 = execute_simulation(test_db, plan_id=plan.id, idempotency_key="idemp-tamper-pkt")
@@ -782,13 +779,13 @@ class TestStrictSimulationApprovalAndReplayOrdering:
 
     def test_successful_simulation_followed_by_answer_mutation_rejected_on_replay(self, test_db: Session):
         """Simulation succeeds, then answers_json is mutated. Replay fails with integrity error."""
-        _make_eligible_assessment(test_db, "job-1", "assess-tamper-ans")
         app, plan = _make_plan_and_app(
             test_db,
             resume_text="# Answer Test Resume",
             cover_text="Answer test cover",
             app_id="app-tamper-ans",
             plan_id="plan-tamper-ans",
+            authorize=True,
         )
 
         res1 = execute_simulation(test_db, plan_id=plan.id, idempotency_key="idemp-tamper-ans")
@@ -804,13 +801,13 @@ class TestStrictSimulationApprovalAndReplayOrdering:
 
     def test_approval_revocation_followed_by_replay_rejected(self, test_db: Session):
         """Simulation succeeds, then approval is revoked. Replay fails with USER_REVIEW_REQUIRED."""
-        _make_eligible_assessment(test_db, "job-1", "assess-revoke")
         app, plan = _make_plan_and_app(
             test_db,
             resume_text="# Revocation Resume",
             cover_text="Revocation cover",
             app_id="app-revoke",
             plan_id="plan-revoke",
+            authorize=True,
         )
 
         res1 = execute_simulation(test_db, plan_id=plan.id, idempotency_key="idemp-revoke")
@@ -827,13 +824,13 @@ class TestStrictSimulationApprovalAndReplayOrdering:
 
     def test_new_plan_created_after_previously_approved_plan_requires_new_approval(self, test_db: Session):
         """Plan 1 is approved. Creating Plan 2 does not approve Plan 2; simulating Plan 2 fails with USER_REVIEW_REQUIRED."""
-        _make_eligible_assessment(test_db, "job-1", "assess-multi-plan")
         app, plan1 = _make_plan_and_app(
             test_db,
             resume_text="# Version 1 Resume",
             cover_text="Version 1 cover",
             app_id="app-multi-plan",
             plan_id="plan-v1",
+            authorize=True,
         )
 
         # Plan 1 can simulate
@@ -876,6 +873,7 @@ class TestStrictSimulationApprovalAndReplayOrdering:
             resume_markdown=v2_resume,
             cover_letter_markdown=v2_cover,
             review_state="UNREVIEWED",
+            review_evidence={"posting_hash": test_db.get(JobPosting, "job-1").current_raw_hash},
             answers_json=[],
             is_compensation_eligible=True,
             is_cooldown_clear=True,
@@ -892,13 +890,13 @@ class TestStrictSimulationApprovalAndReplayOrdering:
 
     def test_same_idempotency_key_replay_with_intact_plan_preserves_idempotency(self, test_db: Session):
         """Valid unchanged plan returns identical cached receipt and is_idempotent_replay=True."""
-        _make_eligible_assessment(test_db, "job-1", "assess-idemp-intact")
         app, plan = _make_plan_and_app(
             test_db,
             resume_text="# Intact Resume",
             cover_text="Intact cover",
             app_id="app-idemp-intact",
             plan_id="plan-idemp-intact",
+            authorize=True,
         )
 
         res1 = execute_simulation(test_db, plan_id=plan.id, idempotency_key="idemp-key-intact-99")
@@ -910,6 +908,24 @@ class TestStrictSimulationApprovalAndReplayOrdering:
         assert res2.is_idempotent_replay is True
         assert res2.receipt == res1.receipt
         assert res2.simulation_id == res1.simulation_id
+
+    def test_cached_receipt_is_unavailable_without_recorded_review(self, test_db: Session):
+        app, plan = _make_plan_and_app(test_db, authorize=True)
+        first = execute_simulation(test_db, plan_id=plan.id, idempotency_key="legacy-review-replay")
+        assert first.success and first.receipt
+
+        plan.review_evidence = None
+        test_db.commit()
+        assert app.review_approval_state == "APPROVED"
+        assert plan.review_state == "USER_REVIEWED"
+
+        replay = execute_simulation(
+            test_db, plan_id=plan.id, idempotency_key="legacy-review-replay", raise_on_policy_failure=False,
+        )
+        assert replay.error_code == "USER_REVIEW_REQUIRED"
+        assert replay.success is False
+        assert replay.is_idempotent_replay is False
+        assert not replay.receipt
 
 
 # ---------------------------------------------------------------------------
@@ -988,7 +1004,7 @@ class TestPlanCreationRoutesNeverAutoApprove:
         assert app_in_db.review_approval_state != "APPROVED"
 
     def test_simulation_endpoints_approval_matrix(self, test_db: Session):
-        """Test both simulation endpoints across all 8 approval condition combinations."""
+        """Exercise approval conditions and legacy review records on both routes."""
         _make_eligible_assessment(test_db, "job-1", "assess-matrix")
         app_id = "app-matrix"
         plan_id = "plan-matrix"
@@ -1105,6 +1121,7 @@ class TestPlanCreationRoutesNeverAutoApprove:
         a = test_db.get(TrackedApplication, app_id)
         a.review_approval_state = "APPROVED"
         a.approved_submission_plan_id = plan_id
+        a.reviewed_at = datetime.now(timezone.utc)
         a.reviewed_resume_sha256 = p.resume_sha256
         a.reviewed_cover_letter_sha256 = p.cover_letter_sha256
         test_db.commit()
@@ -1140,9 +1157,24 @@ class TestPlanCreationRoutesNeverAutoApprove:
         test_db.commit()
         _test_both(422, False, "USER_REVIEW_REQUIRED")
 
-        # 8. Fully valid approval via explicit approval endpoint
-        # Reset plan to unreviewed and call approve endpoint
+        # Legacy flags and matching artifacts cannot substitute for a recorded review.
+        a = test_db.get(TrackedApplication, app_id)
+        a.review_approval_state = "APPROVED"
+        a.approved_submission_plan_id = plan_id
+        test_db.commit()
+        assert test_db.get(SubmissionPlanModel, plan_id).review_evidence is None
+        _test_both(422, False, "USER_REVIEW_REQUIRED")
+
+        # Record review, then authorize the exact packet through both real actions.
         _update_plan_review_state("UNREVIEWED")
+        seed_trusted_compensation(test_db, "job-1")
+        p = test_db.get(SubmissionPlanModel, plan_id)
+        p.review_evidence = {"posting_hash": test_db.get(JobPosting, "job-1").current_raw_hash}
+        test_db.commit()
+        reviewed = review_frozen_test_packet(
+            client, {"plan_id": plan_id, "packet_sha256": p.packet_sha256}, headers=local_headers(),
+        )
+        assert reviewed.status_code == 200, reviewed.text
 
         app_resp = client.post(f"/api/v1/preparation/plan/{plan_id}/approve", headers=local_headers())
         assert app_resp.status_code == 200

@@ -15,8 +15,10 @@ Conforms to Hire-Steward specification R3:
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import partial
 import logging
 import os
 import random
@@ -24,20 +26,52 @@ import socket
 import threading
 import time
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import false, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from backend.app.adapters.source_registry import (
+    SourceDisabledError,
+    is_live_discovery_enabled,
+    list_registered_sources,
+    open_public_source,
+)
 from backend.app.db.models import (
     AuditEvent,
     BackgroundTask,
     BackgroundTaskRun,
     BackgroundWorker as BackgroundWorkerModel,
+    DiscoveryRun,
+    EmployerSubscription,
+    JobSource,
 )
+from backend.app.domain.job_posting import DiscoveryRunStatus, JobDiscoveryError
+from backend.app.logging_config import correlation_id_ctx
+from backend.app.services.job_discovery import (
+    DiscoveryRunResult,
+    THROTTLED_RUN_MAX_AGE,
+    get_subscription_checkpoint,
+    orchestrate_discovery_run,
+    verify_source_authorization_gate,
+)
+from backend.app.services.source_request_budget import SourceRequestBudget
+from backend.app.services.redis_queue import QueueDelivery, RedisQueue, RedisQueueUnavailable
 
 logger = logging.getLogger("hire_steward.background_worker")
+_TASK_TRACE_KEY = "_trace_id"
+
+
+def _task_trace(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return UUID(value).hex
+    except ValueError:
+        return None
 
 
 class TaskStatus(str, Enum):
@@ -76,6 +110,7 @@ class TaskHandlerNotFoundError(WorkerEngineError):
     """Raised when no handler is registered for a task type."""
 
 
+# Handlers write through the supplied session. The worker owns its transaction.
 TaskHandler = Callable[[dict[str, Any], Session], dict[str, Any] | None]
 
 
@@ -95,6 +130,40 @@ def _get_db_wall_clock(session: Session) -> datetime:
     return now or datetime.now(timezone.utc)
 
 
+def _get_locked_task(session: Session, task_id: str) -> BackgroundTask | None:
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite has no row locks. Start its serialized write transaction before reading.
+        session.execute(
+            update(BackgroundTask)
+            .where(BackgroundTask.id == task_id)
+            .values(updated_at=BackgroundTask.updated_at)
+        )
+    return session.scalar(
+        select(BackgroundTask)
+        .where(BackgroundTask.id == task_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def _lease_is_current(task: BackgroundTask, lease_token: str, now: datetime) -> bool:
+    expires_at = task.lease_expires_at
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return (
+        task.status == TaskStatus.RUNNING.value
+        and task.lease_token == lease_token
+        and expires_at is not None
+        and expires_at > now
+    )
+
+
+def _dispatch_generation(updated_at: datetime) -> str:
+    if updated_at.tzinfo is None:
+        updated_at = updated_at.replace(tzinfo=timezone.utc)
+    return updated_at.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
 def enqueue_task(
     session: Session,
     task_type: str,
@@ -104,6 +173,8 @@ def enqueue_task(
     idempotency_key: str | None = None,
     max_attempts: int = 3,
     backoff_base_seconds: int = 10,
+    *,
+    revive_existing: bool = True,
 ) -> tuple[BackgroundTask, bool]:
     """Enqueue a new background task with idempotency deduplication.
 
@@ -113,37 +184,16 @@ def enqueue_task(
     """
     now = _get_db_wall_clock(session)
     effective_scheduled_at = scheduled_at or now
+    task_payload = dict(payload or {})
+    task_payload.pop(_TASK_TRACE_KEY, None)
+    trace_id = _task_trace(correlation_id_ctx.get())
+    if trace_id is not None:
+        task_payload[_TASK_TRACE_KEY] = trace_id
 
-    if idempotency_key:
-        existing = session.scalar(
-            select(BackgroundTask).where(BackgroundTask.idempotency_key == idempotency_key)
-        )
-        if existing is not None:
-            if existing.status in (
-                TaskStatus.COMPLETED.value,
-                TaskStatus.PENDING.value,
-                TaskStatus.RUNNING.value,
-            ):
-                return existing, False
-
-            # If failed or cancelled, re-enqueue existing task
-            existing.status = TaskStatus.PENDING.value
-            existing.payload_json = payload or {}
-            existing.priority = priority
-            existing.scheduled_at = effective_scheduled_at
-            existing.attempts_count = 0
-            existing.last_error = None
-            existing.lease_token = None
-            existing.lease_expires_at = None
-            existing.result_json = None
-            existing.updated_at = now
-            session.flush()
-            return existing, False
-
-    task = BackgroundTask(
+    values = dict(
         id=str(uuid4()),
         task_type=task_type,
-        payload_json=payload or {},
+        payload_json=task_payload,
         priority=priority,
         status=TaskStatus.PENDING.value,
         idempotency_key=idempotency_key,
@@ -154,23 +204,44 @@ def enqueue_task(
         created_at=now,
         updated_at=now,
     )
-    if idempotency_key:
-        try:
-            session.add(task)
-            session.flush()
-        except IntegrityError:
-            # Handle concurrent race condition on duplicate idempotency_key enqueue
-            session.rollback()
-            existing = session.scalar(
-                select(BackgroundTask).where(BackgroundTask.idempotency_key == idempotency_key)
-            )
-            if existing is not None:
-                return existing, False
-            raise
-    else:
+    if not idempotency_key:
+        task = BackgroundTask(**values)
         session.add(task)
         session.flush()
-    return task, True
+        return task, True
+
+    insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgres_insert
+    task = session.scalar(
+        insert(BackgroundTask)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=[BackgroundTask.idempotency_key])
+        .returning(BackgroundTask)
+    )
+    if task is not None:
+        return task, True
+
+    existing = session.scalars(
+        select(BackgroundTask)
+        .where(BackgroundTask.idempotency_key == idempotency_key)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one()
+    if revive_existing and existing.status in (TaskStatus.FAILED.value, TaskStatus.CANCELLED.value, TaskStatus.PAUSED.value):
+        existing.status = TaskStatus.PENDING.value
+        existing.payload_json = task_payload
+        existing.priority = priority
+        existing.scheduled_at = effective_scheduled_at
+        existing.attempts_count = 0
+        existing.started_at = None
+        existing.finished_at = None
+        existing.worker_id = None
+        existing.last_error = None
+        existing.lease_token = None
+        existing.lease_expires_at = None
+        existing.result_json = None
+        existing.updated_at = _get_db_wall_clock(session)
+        session.flush()
+    return existing, False
 
 
 def claim_next_task(
@@ -178,6 +249,8 @@ def claim_next_task(
     worker_id: str,
     lease_duration_seconds: int = 60,
     max_claim_attempts: int = 5,
+    *,
+    delivery: QueueDelivery | None = None,
 ) -> tuple[BackgroundTask | None, str | None]:
     """Atomically claim the next eligible PENDING task using dialect-aware locking.
 
@@ -185,6 +258,9 @@ def claim_next_task(
     """
     bind = session.get_bind()
     is_sqlite = bind.dialect.name == "sqlite"
+    if is_sqlite and delivery is not None:
+        # Serialize the generation check with the following conditional update.
+        session.execute(update(BackgroundTask).where(false()).values(updated_at=BackgroundTask.updated_at))
     lease_token = str(uuid4())
     now = _get_db_wall_clock(session)
     new_lease = now + timedelta(seconds=lease_duration_seconds)
@@ -202,11 +278,15 @@ def claim_next_task(
             .order_by(BackgroundTask.priority.desc(), BackgroundTask.scheduled_at.asc())
             .limit(1)
         )
+        if delivery is not None:
+            stmt = stmt.where(BackgroundTask.id == delivery.task_id)
         if not is_sqlite:
             stmt = stmt.with_for_update(skip_locked=True)
 
         task = session.scalar(stmt)
         if task is None:
+            return None, None
+        if delivery is not None and _dispatch_generation(task.updated_at) != delivery.generation:
             return None, None
 
         if is_sqlite:
@@ -253,13 +333,9 @@ def renew_task_lease(
     duration_seconds: int = 60,
 ) -> bool:
     """Extend runner lease expiry for active task. Returns True if lease renewed, False if fenced out."""
+    task = _get_locked_task(session, task_id)
     now = _get_db_wall_clock(session)
-    task = session.get(BackgroundTask, task_id)
-    if (
-        task is None
-        or task.lease_token != lease_token
-        or task.status != TaskStatus.RUNNING.value
-    ):
+    if task is None or not _lease_is_current(task, lease_token, now):
         return False
     task.lease_expires_at = now + timedelta(seconds=duration_seconds)
     task.updated_at = now
@@ -276,16 +352,14 @@ def complete_task(
     duration_ms: int = 0,
 ) -> bool:
     """Atomically complete a background task with strict lease fencing."""
+    task = _get_locked_task(session, task_id)
+    if task is None:
+        raise LeaseFencingError(f"Task '{task_id}' no longer exists")
     now = _get_db_wall_clock(session)
-    task = session.get(BackgroundTask, task_id)
-    attempts = task.attempts_count if task else 1
-    started = task.started_at if task and task.started_at else now
+    attempts = max(1, task.attempts_count)
+    started = task.started_at or now
 
-    if (
-        task is None
-        or task.lease_token != lease_token
-        or task.status != TaskStatus.RUNNING.value
-    ):
+    if not _lease_is_current(task, lease_token, now):
         # Fenced out
         run_record = BackgroundTaskRun(
             id=str(uuid4()),
@@ -336,19 +410,19 @@ def fail_task(
     duration_ms: int = 0,
 ) -> bool:
     """Record task failure with lease fencing, bounded exponential backoff retry, or permanent failure."""
-    now = _get_db_wall_clock(session)
-    error_msg = str(error) if isinstance(error, Exception) else error
+    error_msg = type(error).__name__ if isinstance(error, Exception) else error
 
-    task = session.get(BackgroundTask, task_id)
+    task = _get_locked_task(session, task_id)
     if task is None:
         return False
 
-    attempts = task.attempts_count
+    now = _get_db_wall_clock(session)
+    attempts = max(1, task.attempts_count)
     max_attempts = task.max_attempts
     started = task.started_at or now
 
     # Lease fencing check
-    if task.lease_token != lease_token or task.status != TaskStatus.RUNNING.value:
+    if not _lease_is_current(task, lease_token, now):
         run_record = BackgroundTaskRun(
             id=str(uuid4()),
             task_id=task_id,
@@ -420,13 +494,15 @@ def fail_task(
 
 def reap_zombies(session: Session, stale_threshold_seconds: int = 60) -> int:
     """Recover tasks abandoned by dead or partitioned workers whose lease has expired."""
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(update(BackgroundTask).where(false()).values(updated_at=BackgroundTask.updated_at))
     now = _get_db_wall_clock(session)
 
     stale_tasks = session.scalars(
         select(BackgroundTask).where(
             BackgroundTask.status == TaskStatus.RUNNING.value,
             BackgroundTask.lease_expires_at <= now,
-        )
+        ).with_for_update(skip_locked=True).execution_options(populate_existing=True)
     ).all()
 
     reaped_count = 0
@@ -480,15 +556,12 @@ def reap_zombies(session: Session, stale_threshold_seconds: int = 60) -> int:
 
     # Reclaim stale active workers whose heartbeat has lapsed
     stale_cutoff = now - timedelta(seconds=stale_threshold_seconds)
-    stale_workers = session.scalars(
-        select(BackgroundWorkerModel).where(
+    session.execute(
+        update(BackgroundWorkerModel).where(
             BackgroundWorkerModel.status == WorkerStatus.ACTIVE.value,
             BackgroundWorkerModel.last_heartbeat_at <= stale_cutoff,
-        )
-    ).all()
-    for w in stale_workers:
-        w.status = WorkerStatus.STOPPED.value
-        w.current_task_id = None
+        ).values(status=WorkerStatus.STOPPED.value, current_task_id=None)
+    )
 
     session.flush()
     return reaped_count
@@ -505,6 +578,8 @@ class BackgroundWorker:
         heartbeat_interval_seconds: float = 15.0,
         poll_interval_seconds: float = 1.0,
         zombie_reap_interval_seconds: float = 60.0,
+        dispatch_queue: RedisQueue | None = None,
+        on_queue_changed: Callable[[], None] | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.worker_id = (
@@ -514,11 +589,14 @@ class BackgroundWorker:
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.poll_interval_seconds = poll_interval_seconds
         self.zombie_reap_interval_seconds = zombie_reap_interval_seconds
+        self._dispatch_queue = dispatch_queue
+        self._on_queue_changed = on_queue_changed
+        self._next_dispatch_at = 0.0
+        self._redis_retry_at = 0.0
 
         self._status = WorkerStatus.STOPPED
         self._handlers: dict[str, TaskHandler] = {}
-        self._current_task_id: str | None = None
-        self._current_lease_token: str | None = None
+        self._current_lease: tuple[str, str] | None = None
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
@@ -536,19 +614,224 @@ class BackgroundWorker:
             return self._status
 
     def _register_default_handlers(self) -> None:
-        """Register safe built-in local offline mock handlers."""
-        def default_discovery_handler(payload: dict[str, Any], session: Session) -> dict[str, Any]:
-            return {"source": payload.get("source", "local_fixtures"), "dry_run": True, "status": "completed"}
+        self._handlers["DISCOVERY_POLL"] = self._poll_scheduled_discovery
+        self._handlers["MAINTENANCE_CHECKPOINT"] = self._inspect_checkpoints
+        self._handlers["MAINTENANCE_RUNS"] = self._inspect_run_history
 
-        def default_maintenance_checkpoint(payload: dict[str, Any], session: Session) -> dict[str, Any]:
-            return {"action": payload.get("action", "checkpoint"), "status": "reconciled"}
+    def _poll_scheduled_discovery(self, payload: dict[str, Any], session: Session) -> dict[str, Any]:
+        saved_results = payload.get("discovery_results")
+        saved_results = {
+            board_id: counts
+            for board_id, counts in saved_results.items()
+            if isinstance(counts, list) and len(counts) == 2
+            and all(type(count) is int and count >= 0 for count in counts)
+        } if isinstance(saved_results, dict) else {}
+        live_enabled = is_live_discovery_enabled()
+        if not live_enabled and not saved_results:
+            return {"status": "SKIPPED", "reason": "LIVE_DISCOVERY_DISABLED"}
+        if payload.get("dry_run"):
+            return {"status": "SKIPPED", "reason": "DISCOVERY_DRY_RUN"}
+        sources = list_registered_sources()
+        requested_source = payload.get("source")
+        if requested_source is not None:
+            if requested_source not in sources:
+                return {"status": "SKIPPED", "reason": "DISCOVERY_SOURCE_NOT_APPROVED"}
+            sources = [requested_source]
+        expected_run_id = payload.get("continuation_run_id")
+        target_board = payload.get("subscription_id")
+        if expected_run_id is not None and (not isinstance(expected_run_id, str) or not isinstance(target_board, str)):
+            return {"status": "SKIPPED", "reason": "INVALID_DISCOVERY_CONTINUATION"}
+        query = (
+            select(EmployerSubscription.id, EmployerSubscription.source_name)
+            .join(JobSource, JobSource.source_name == EmployerSubscription.source_name)
+            .where(
+                EmployerSubscription.is_enabled.is_(True),
+                EmployerSubscription.source_name.in_(sources),
+                JobSource.is_enabled.is_(True),
+            )
+            .order_by(EmployerSubscription.source_name, EmployerSubscription.id)
+        )
+        if expected_run_id is not None:
+            query = query.where(EmployerSubscription.id == target_board)
+        boards = session.execute(query).all() if live_enabled else []
+        session.rollback()
 
-        def default_maintenance_runs(payload: dict[str, Any], session: Session) -> dict[str, Any]:
-            return {"pruned_count": 0, "status": "runs_cleaned"}
+        # Discovery commits a separately fenced run and each successful page.
+        task_lease = session.info.get("background_task_lease")
+        task_runs = payload.get("discovery_runs")
+        if not isinstance(task_runs, dict):
+            task_runs = {}
+        completed = len(saved_results)
+        ingested = sum(counts[0] for counts in saved_results.values())
+        updated = sum(counts[1] for counts in saved_results.values())
+        failed = skipped = deferred = 0
+        continuations: list[tuple[str, str, DiscoveryRunResult, str | None]] = []
+        for subscription_id, source_name in boards:
+            if subscription_id in saved_results:
+                continue
+            resume_run_id = expected_run_id or task_runs.get(subscription_id)
+            if not isinstance(resume_run_id, str):
+                resume_run_id = None
+            on_run_progress = None
+            if task_lease is not None:
+                on_run_progress = partial(self._remember_discovery_run, task_lease, subscription_id)
+            try:
+                with self.session_factory() as discovery:
+                    result = self._poll_discovery_board(
+                        discovery, source_name, subscription_id, resume_run_id, on_run_progress,
+                    )
+            except (JobDiscoveryError, SourceDisabledError):
+                skipped += 1
+                continue
+            if result is None:
+                skipped += 1
+                continue
+            if result.status == DiscoveryRunStatus.SUCCEEDED:
+                completed += 1
+            elif (
+                result.error_code == "RATE_LIMIT_EXCEEDED"
+                or (resume_run_id is not None and result.status == DiscoveryRunStatus.SKIPPED_CONCURRENT_LEASE)
+            ):
+                continuations.append((subscription_id, source_name, result, resume_run_id))
+            elif result.status == DiscoveryRunStatus.SKIPPED_CONCURRENT_LEASE:
+                skipped += 1
+            else:
+                failed += 1
+            ingested += result.items_new_this_attempt
+            updated += result.items_updated_this_attempt
 
-        self._handlers["DISCOVERY_POLL"] = default_discovery_handler
-        self._handlers["MAINTENANCE_CHECKPOINT"] = default_maintenance_checkpoint
-        self._handlers["MAINTENANCE_RUNS"] = default_maintenance_runs
+        # Queue successor rows only after all board reads. The caller commits them with
+        # parent settlement, or rolls them back if the parent task lost its lease.
+        for subscription_id, source_name, result, resume_run_id in continuations:
+            if self._defer_discovery_board(session, source_name, subscription_id, result, resume_run_id):
+                deferred += 1
+            elif result.status == DiscoveryRunStatus.SKIPPED_CONCURRENT_LEASE:
+                skipped += 1
+            else:
+                failed += 1
+
+        if completed:
+            status = "PARTIAL" if failed or deferred else "COMPLETED"
+        elif deferred:
+            status = "DEFERRED"
+        else:
+            status = "FAILED" if failed else "SKIPPED"
+        return {
+            "status": status,
+            "boards_completed": completed,
+            "boards_failed": failed,
+            "boards_skipped": skipped,
+            "boards_deferred": deferred,
+            "jobs_ingested": ingested,
+            "jobs_updated": updated,
+        }
+
+    @staticmethod
+    def _remember_discovery_run(
+        task_lease: tuple[str, str],
+        subscription_id: str,
+        session: Session,
+        run_id: str,
+        result: DiscoveryRunResult | None,
+    ) -> None:
+        task_id, lease_token = task_lease
+        task = _get_locked_task(session, task_id)
+        if task is None or not _lease_is_current(task, lease_token, _get_db_wall_clock(session)):
+            raise LeaseFencingError("Discovery task lost its lease before recording run progress.")
+        payload = dict(task.payload_json or {})
+        key = "discovery_runs" if result is None else "discovery_results"
+        progress = payload.get(key)
+        progress = dict(progress) if isinstance(progress, dict) else {}
+        progress[subscription_id] = run_id if result is None else [
+            result.items_new_this_attempt, result.items_updated_this_attempt,
+        ]
+        payload[key] = progress
+        task.payload_json = payload
+
+    @staticmethod
+    def _defer_discovery_board(
+        session: Session,
+        source_name: str,
+        subscription_id: str,
+        result: DiscoveryRunResult,
+        expected_run_id: str | None,
+    ) -> bool:
+        now = _get_db_wall_clock(session)
+        observation = session.get(DiscoveryRun, result.run_id)
+        if observation is None or observation.subscription_id != subscription_id or observation.finished_at is None:
+            return False
+        if result.status == DiscoveryRunStatus.SKIPPED_CONCURRENT_LEASE:
+            subscription = session.get(EmployerSubscription, subscription_id)
+            run = session.get(DiscoveryRun, expected_run_id) if expected_run_id else None
+            if subscription is None or run is None or run.subscription_id != subscription_id:
+                return False
+            lease_until = subscription.lease_expires_at or now
+            retry_at = max(now, lease_until.replace(tzinfo=lease_until.tzinfo or timezone.utc)) + timedelta(seconds=1)
+        else:
+            run = observation
+            delay = result.retry_after_seconds
+            if run.status != DiscoveryRunStatus.FAILED or run.error_code != "RATE_LIMIT_EXCEEDED" or delay is None:
+                return False
+            if not 0 < delay < THROTTLED_RUN_MAX_AGE.total_seconds():
+                return False
+            retry_at = max(now, run.finished_at.replace(tzinfo=run.finished_at.tzinfo or timezone.utc) + timedelta(seconds=delay))
+        started_at = run.started_at.replace(tzinfo=run.started_at.tzinfo or timezone.utc)
+        if retry_at >= started_at + THROTTLED_RUN_MAX_AGE:
+            return False
+        queued, _ = enqueue_task(
+            session,
+            "DISCOVERY_POLL",
+            {"source": source_name, "subscription_id": subscription_id, "continuation_run_id": run.id},
+            scheduled_at=retry_at,
+            idempotency_key=f"discovery:continue:{observation.id}:{observation.finished_at.isoformat()}",
+            revive_existing=False,
+        )
+        return queued.status in (TaskStatus.PENDING.value, TaskStatus.RUNNING.value)
+
+    @staticmethod
+    def _poll_discovery_board(
+        session: Session,
+        source_name: str,
+        subscription_id: str,
+        expected_run_id: str | None = None,
+        on_run_progress: Callable[[Session, str, DiscoveryRunResult | None], None] | None = None,
+    ) -> DiscoveryRunResult | None:
+        source, _ = verify_source_authorization_gate(session, source_name, subscription_id)
+        interval = timedelta(seconds=source.min_poll_interval_seconds)
+        session.rollback()
+        with open_public_source(
+            source_name, SourceRequestBudget(session.get_bind(), source_name, subscription_id)
+        ) as adapter:
+            checkpoint = get_subscription_checkpoint(session, subscription_id)
+            if checkpoint is not None and checkpoint.last_successful_run_at is not None:
+                latest = checkpoint.last_successful_run_at
+                if latest.tzinfo is None:
+                    latest = latest.replace(tzinfo=timezone.utc)
+                if _get_db_wall_clock(session) - latest < interval:
+                    return None
+            session.rollback()
+            return orchestrate_discovery_run(
+                session, subscription_id, adapter, expected_run_id=expected_run_id, on_run_progress=on_run_progress,
+            )
+
+    @staticmethod
+    def _inspect_checkpoints(_payload: dict[str, Any], session: Session) -> dict[str, Any]:
+        now = _get_db_wall_clock(session)
+        expired = session.scalar(
+            select(func.count()).select_from(EmployerSubscription).where(EmployerSubscription.lease_expires_at <= now)
+        )
+        return {"status": "INSPECTED", "expired_subscription_leases": expired}
+
+    @staticmethod
+    def _inspect_run_history(payload: dict[str, Any], session: Session) -> dict[str, Any]:
+        retention_days = payload.get("retention_days", 30)
+        if type(retention_days) is not int or not 1 <= retention_days <= 3650:
+            raise ValueError("Invalid task-history retention period")
+        cutoff = _get_db_wall_clock(session) - timedelta(days=retention_days)
+        older_runs = session.scalar(
+            select(func.count()).select_from(BackgroundTaskRun).where(BackgroundTaskRun.finished_at < cutoff)
+        )
+        return {"status": "INSPECTED", "runs_older_than_retention": older_runs}
 
     def register_handler(self, task_type: str, handler: TaskHandler) -> None:
         """Register a callable handler for a specific task type."""
@@ -563,7 +846,12 @@ class BackgroundWorker:
             self._stop_event.clear()
             self._pause_event.set()
 
-        self._register_worker_row()
+        try:
+            with self.session_factory() as session:
+                self._record_heartbeat(session, None)
+                session.commit()
+        except SQLAlchemyError as exc:
+            logger.warning("Could not register worker row (%s)", type(exc).__name__)
 
         self._heartbeat_thread = threading.Thread(
             target=self._heartbeat_loop,
@@ -624,42 +912,101 @@ class BackgroundWorker:
         self._update_worker_row_status(WorkerStatus.STOPPED.value)
         logger.info("BackgroundWorker '%s' stopped.", self.worker_id)
 
+    def _notify_queue_changed(self) -> None:
+        if self._on_queue_changed is not None:
+            try:
+                self._on_queue_changed()
+            except Exception as exc:
+                logger.debug("Queue change notification failed (%s)", type(exc).__name__)
+
+    def _defer_redis_retry(self) -> None:
+        self._redis_retry_at = time.monotonic() + 5.0
+        self._next_dispatch_at = 0.0
+
+    def _receive_delivery(self, queue: RedisQueue) -> QueueDelivery | None:
+        monotonic_now = time.monotonic()
+        if monotonic_now >= self._next_dispatch_at:
+            with self.session_factory() as session:
+                now = _get_db_wall_clock(session)
+                due = session.execute(
+                    select(BackgroundTask.id, BackgroundTask.updated_at)
+                    .where(BackgroundTask.status == TaskStatus.PENDING.value, BackgroundTask.scheduled_at <= now)
+                    .order_by(BackgroundTask.priority.desc(), BackgroundTask.scheduled_at.asc())
+                    .limit(32)
+                ).all()
+            for task_id, updated_at in due:
+                queue.publish(task_id, _dispatch_generation(updated_at))
+            self._next_dispatch_at = monotonic_now + self.poll_interval_seconds
+        return queue.receive(self.worker_id)
+
+    def _acknowledge(self, delivery: QueueDelivery) -> None:
+        if self._dispatch_queue is not None:
+            try:
+                self._dispatch_queue.acknowledge(delivery)
+            except RedisQueueUnavailable:
+                self._defer_redis_retry()
+
     def run_once(self) -> bool:
         """Synchronously claim and execute at most one pending task.
 
         Returns True if a task was processed; False if no task was available.
         Ideal for deterministic test execution without background threads.
         """
-        task_id: str | None = None
-        task_type: str | None = None
-        payload_json: dict[str, Any] = {}
-        lease_token: str | None = None
+        delivery = None
+        if self._dispatch_queue is not None and time.monotonic() >= self._redis_retry_at:
+            try:
+                delivery = self._receive_delivery(self._dispatch_queue)
+            except RedisQueueUnavailable:
+                self._defer_redis_retry()
+            else:
+                if delivery is None:
+                    return False
+                try:
+                    UUID(delivery.task_id)
+                except ValueError:
+                    self._acknowledge(delivery)
+                    return False
 
         with self.session_factory() as session:
             task, lease_token = claim_next_task(
-                session, self.worker_id, self.lease_duration_seconds
+                session, self.worker_id, self.lease_duration_seconds, delivery=delivery,
             )
             if task is None or lease_token is None:
-                return False
+                obsolete = False
+                if delivery is not None:
+                    current = session.get(BackgroundTask, delivery.task_id)
+                    obsolete = (
+                        current is None
+                        or current.status != TaskStatus.PENDING.value
+                        or _dispatch_generation(current.updated_at) != delivery.generation
+                    )
+            else:
+                task_id = task.id
+                task_type = task.task_type
+                payload_json = dict(task.payload_json or {})
+                session.commit()
 
-            task_id = task.id
-            task_type = task.task_type
-            payload_json = dict(task.payload_json or {})
-            self._current_task_id = task_id
-            self._current_lease_token = lease_token
-            session.commit()
+        if task is None or lease_token is None:
+            if delivery is not None and obsolete:
+                self._acknowledge(delivery)
+            return False
+
+        self._current_lease = (task_id, lease_token)
+        self._notify_queue_changed()
 
         start_time = time.perf_counter()
-        duration_ms = 0
-
-        with self.session_factory() as session:
-            try:
+        settled = False
+        trace_id = _task_trace(payload_json.pop(_TASK_TRACE_KEY, None)) or task_id
+        trace_context = correlation_id_ctx.set(trace_id)
+        try:
+            with self.session_factory() as session:
                 handler = self._handlers.get(task_type)
                 if handler is None:
                     raise TaskHandlerNotFoundError(
                         f"No handler registered for task type '{task_type}'"
                     )
 
+                session.info["background_task_lease"] = (task_id, lease_token)
                 result = handler(payload_json, session)
                 duration_ms = int((time.perf_counter() - start_time) * 1000)
 
@@ -672,33 +1019,62 @@ class BackgroundWorker:
                     duration_ms=duration_ms,
                 )
                 session.commit()
-            except Exception as exc:
-                duration_ms = int((time.perf_counter() - start_time) * 1000)
-                try:
-                    fail_task(
-                        session,
-                        task_id=task_id,
-                        lease_token=lease_token,
-                        worker_id=self.worker_id,
-                        error=exc,
-                        duration_ms=duration_ms,
-                    )
+            settled = True
+        except Exception as exc:
+            duration_ms = int((time.perf_counter() - start_time) * 1000)
+            try:
+                with self.session_factory() as session:
+                    try:
+                        updated = fail_task(
+                            session,
+                            task_id=task_id,
+                            lease_token=lease_token,
+                            worker_id=self.worker_id,
+                            error=exc,
+                            duration_ms=duration_ms,
+                        )
+                    except LeaseFencingError:
+                        # Preserve the fenced-out audit in its own transaction.
+                        updated = False
                     session.commit()
-                except Exception as fail_exc:
-                    session.rollback()
-                    logger.warning("Error recording task failure: %s", fail_exc)
-            finally:
-                self._current_task_id = None
-                self._current_lease_token = None
+                settled = updated
+            except Exception as fail_exc:
+                logger.warning("Error recording task failure (%s)", type(fail_exc).__name__)
+        finally:
+            self._current_lease = None
+            correlation_id_ctx.reset(trace_context)
 
+        if settled:
+            if delivery is not None:
+                self._acknowledge(delivery)
+            self._notify_queue_changed()
         return True
 
-    def get_status(self) -> dict[str, Any]:
-        """Return diagnostic status dictionary for system telemetry."""
+    def get_status(self, session: Session | None = None) -> dict[str, Any]:
+        """Report this worker's threads and its last durable heartbeat."""
+        status = self.status.value
+        heartbeat = None
+        try:
+            with (nullcontext(session) if session is not None else self.session_factory()) as reader:
+                row = reader.get(BackgroundWorkerModel, self.worker_id)
+                if row is not None:
+                    heartbeat = row.last_heartbeat_at
+                    if heartbeat.tzinfo is None:
+                        heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+                if status in (WorkerStatus.ACTIVE.value, WorkerStatus.PAUSED.value):
+                    if (
+                        row is None or heartbeat is None or row.status != status
+                        or not self._worker_thread or not self._worker_thread.is_alive()
+                        or not self._heartbeat_thread or not self._heartbeat_thread.is_alive()
+                        or _get_db_wall_clock(reader) - heartbeat >= timedelta(seconds=60)
+                    ):
+                        status = "UNAVAILABLE"
+        except SQLAlchemyError:
+            status = "UNAVAILABLE"
         return {
-            "status": self.status.value,
-            "last_heartbeat": datetime.now(timezone.utc).isoformat(),
-            "active_tasks": 1 if self._current_task_id else 0,
+            "status": status,
+            "last_heartbeat": heartbeat.isoformat() if heartbeat is not None else None,
+            "active_tasks": 1 if self._current_lease else 0,
             "worker_id": self.worker_id,
         }
 
@@ -714,17 +1090,19 @@ class BackgroundWorker:
                 self._last_zombie_reap = now_mono
                 try:
                     with self.session_factory() as session:
-                        reap_zombies(session)
+                        reaped = reap_zombies(session)
                         session.commit()
+                    if reaped:
+                        self._notify_queue_changed()
                 except Exception as exc:
-                    logger.debug("Zombie reap exception: %s", exc)
+                    logger.debug("Zombie reap exception (%s)", type(exc).__name__)
 
             try:
                 did_work = self.run_once()
                 if not did_work:
                     self._stop_event.wait(timeout=self.poll_interval_seconds)
             except Exception as exc:
-                logger.debug("Exception in worker loop: %s", exc)
+                logger.debug("Exception in worker loop (%s)", type(exc).__name__)
                 self._stop_event.wait(timeout=self.poll_interval_seconds)
 
     def _heartbeat_loop(self) -> None:
@@ -736,47 +1114,26 @@ class BackgroundWorker:
 
             try:
                 with self.session_factory() as session:
-                    now = _get_db_wall_clock(session)
-                    w_row = session.get(BackgroundWorkerModel, self.worker_id)
-                    if w_row:
-                        w_row.last_heartbeat_at = now
-                        w_row.status = self.status.value
-                        w_row.current_task_id = self._current_task_id
-                        session.flush()
-
-                    if self._current_task_id and self._current_lease_token:
-                        renew_task_lease(
-                            session,
-                            self._current_task_id,
-                            self._current_lease_token,
-                            self.lease_duration_seconds,
-                        )
+                    lease = self._current_lease
+                    if lease is not None:
+                        renew_task_lease(session, *lease, self.lease_duration_seconds)
+                    self._record_heartbeat(session, lease[0] if lease is not None else None)
                     session.commit()
             except Exception as exc:
-                logger.debug("Heartbeat loop exception: %s", exc)
+                logger.debug("Heartbeat loop exception (%s)", type(exc).__name__)
 
-    def _register_worker_row(self) -> None:
-        """Insert or refresh worker registration in background_workers table."""
-        try:
-            with self.session_factory() as session:
-                now = _get_db_wall_clock(session)
-                w_row = session.get(BackgroundWorkerModel, self.worker_id)
-                if w_row is None:
-                    w_row = BackgroundWorkerModel(
-                        worker_id=self.worker_id,
-                        hostname=socket.gethostname(),
-                        pid=os.getpid(),
-                        status=WorkerStatus.ACTIVE.value,
-                        started_at=now,
-                        last_heartbeat_at=now,
-                    )
-                    session.add(w_row)
-                else:
-                    w_row.status = WorkerStatus.ACTIVE.value
-                    w_row.last_heartbeat_at = now
-                session.commit()
-        except Exception as exc:
-            logger.warning("Could not register worker row: %s", exc)
+    def _record_heartbeat(self, session: Session, current_task_id: str | None) -> None:
+        """A later heartbeat can recover a registration missed during a database outage."""
+        now = _get_db_wall_clock(session)
+        row = session.get(BackgroundWorkerModel, self.worker_id)
+        if row is None:
+            row = BackgroundWorkerModel(
+                worker_id=self.worker_id, hostname=socket.gethostname(), pid=os.getpid(), started_at=now,
+            )
+            session.add(row)
+        row.last_heartbeat_at = now
+        row.status = self.status.value
+        row.current_task_id = current_task_id
 
     def _update_worker_row_status(self, status: str) -> None:
         """Update worker state in background_workers table."""
@@ -789,4 +1146,4 @@ class BackgroundWorker:
                     w_row.last_heartbeat_at = now
                     session.commit()
         except Exception as exc:
-            logger.debug("Could not update worker row status: %s", exc)
+            logger.debug("Could not update worker row status (%s)", type(exc).__name__)

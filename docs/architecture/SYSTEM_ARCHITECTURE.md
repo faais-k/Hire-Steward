@@ -95,3 +95,48 @@ graph TD
 - **Credential Storage:** Keys loaded from environment (`HIRE_STEWARD_*_API_KEY`) wrapped in Pydantic `SecretStr` to prevent leakage in stack traces or logs.
 - **Budget Tracking:** Pre-dispatch liability reservation enforcing a hard $5.00 spend ceiling.
 - **Pluggable Transports:** Adapters support custom `httpx.BaseTransport` for 100% offline unit and integration testing without external network egress.
+
+---
+
+## 4. Architecture Graph Reconciliation & Modeling Boundaries
+
+### 4.1 Graph Topological Metrics
+The system context diagram in Section 1 models:
+- **Node Count:** Exactly 28 nodes across 5 hierarchical subgraphs (Application Core, API Layer, Domain Engines & Services, Storage & System of Record, and AI & External Adapters).
+- **Edge Count:** Exactly 31 directed communication edges representing primary control flow, request routing, and persistent storage boundaries.
+
+### 4.2 Database Migrations
+The relational storage layer is managed by Alembic through exactly 11 numbered migrations:
+1. `0001_initial_schema`
+2. `0002_add_missing_indexes`
+3. `0003_candidate_profile_and_settings`
+4. `0004_answer_bank_and_reconciliation`
+5. `0005_ai_usage_and_budget_tracking`
+6. `0006_application_preparation_and_plans`
+7. `0007_application_attempts_and_auditing`
+8. `0008_compensation_policy_tables`
+9. `0009_eval_blind_attempts`
+10. `0010_background_tasks`
+11. `0011_plan_frozen_material`
+
+### 4.3 Authoritative Application Lifecycle Statuses
+Tracked applications strictly obey a 9-state finite state machine enforced by PostgreSQL check constraints (`ck_tracked_apps_status` and `ck_app_status_history_to_status`):
+1. `SAVED` — Initial saved job opportunity.
+2. `PREPARING` — Tailoring materials (resumes, cover letters, answers) in progress.
+3. `READY_FOR_REVIEW` — Materials assembled; awaiting explicit candidate audit and approval.
+4. `APPLIED` — Simulated or manual application successfully submitted.
+5. `INTERVIEWING` — Candidate in active recruitment rounds with employer.
+6. `OFFER_RECEIVED` — Candidate received employment offer.
+7. `REJECTED` — Application not selected by employer (terminal state).
+8. `WITHDRAWN` — Candidate voluntarily withdrew candidacy (terminal state).
+9. `ARCHIVED` — Closed or inactive application record (terminal state).
+
+*(Note: Legacy references in previous specifications to `SUBMITTED` or `ACCEPTED` are obsolete and superseded by `APPLIED` and `OFFER_RECEIVED` respectively).*
+
+### 4.4 Explicit Graph Modeling Exclusions (What the Context Graph Does Not Model)
+For readability, the high-level architecture graph intentionally abstracts several lower-level implementation details:
+1. **Relational Schema Granularity:** Collapses 28 distinct relational database tables into a single `DB[(PostgreSQL 17.11 System of Record)]` node.
+2. **Internal Domain Orchestration:** Omits internal inter-service call paths, such as `PrepEngine` delegating to `JobMatchingEngine`, `CandidateEvidenceService`, and deterministic policy evaluation functions (`evaluate_compensation_eligibility`, `evaluate_same_company_cooldown`).
+3. **Background Worker Semantics:** Omits the durable background worker's internal polling loop, lease renewal heartbeats, concurrency locking, and execution retry policies.
+4. **Double-Blind Evaluation Subsystem:** Omits the offline evaluation harness, candidate/job partition isolation, PII-stripping blinding decorators, fixture SHA-256 manifest verification, and multi-model judging workflows.
+5. **Fine-Grained Middleware Pipelines:** Collapses individual HTTP interceptors (correlation ID propagation, request timing, security headers, exception handling) into the single `ReverseProxy` ASGI stack.

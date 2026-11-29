@@ -16,7 +16,11 @@ import pytest
 from backend.app.adapters.ashby import AshbyAdapter
 from backend.app.adapters.greenhouse import GreenhouseAdapter
 from backend.app.adapters.lever import LeverAdapter
-from backend.app.adapters.source_registry import get_source_adapter, list_registered_sources
+from backend.app.adapters.source_registry import (
+    get_offline_adapter,
+    get_source_adapter,
+    list_registered_sources,
+)
 from backend.app.domain.job_posting import (
     InvalidPaginationBoundsError,
     InvalidPostingPayloadError,
@@ -218,3 +222,88 @@ def test_source_registry_lookups():
 
     with pytest.raises(SourceNotApprovedError):
         get_source_adapter("unsupported_job_board_xyz")
+
+
+# ---------------------------------------------------------------------------
+# Base URL Resolution & Anti-Bot Precedence Unit Tests
+# ---------------------------------------------------------------------------
+
+def test_greenhouse_base_url_explicit_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Greenhouse base_url honors Constructor > Env Var > Vendor Default."""
+    # 1. Default vendor URL
+    ad_default = GreenhouseAdapter()
+    assert ad_default.base_url == "https://boards-api.greenhouse.io"
+
+    # 2. Env var override
+    monkeypatch.setenv("GREENHOUSE_API_BASE_URL", "https://custom-env.greenhouse.internal/")
+    ad_env = GreenhouseAdapter()
+    assert ad_env.base_url == "https://custom-env.greenhouse.internal"
+
+    # 3. Explicit constructor override beats env var and strips slashes
+    ad_explicit = GreenhouseAdapter(base_url="https://override.greenhouse.internal///")
+    assert ad_explicit.base_url == "https://override.greenhouse.internal"
+
+
+def test_lever_base_url_explicit_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Lever base_url honors Constructor > Env Var > Vendor Default."""
+    ad_default = LeverAdapter()
+    assert ad_default.base_url == "https://api.lever.co"
+
+    monkeypatch.setenv("LEVER_API_BASE_URL", "http://lever-mock:8080/")
+    ad_env = LeverAdapter()
+    assert ad_env.base_url == "http://lever-mock:8080"
+
+    ad_explicit = LeverAdapter(base_url="http://explicit-lever:9000/")
+    assert ad_explicit.base_url == "http://explicit-lever:9000"
+
+
+def test_ashby_base_url_explicit_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Ashby base_url honors Constructor > Env Var > Vendor Default."""
+    ad_default = AshbyAdapter()
+    assert ad_default.base_url == "https://api.ashbyhq.com"
+
+    monkeypatch.setenv("ASHBY_API_BASE_URL", "https://ashby.corp.local/api/")
+    ad_env = AshbyAdapter()
+    assert ad_env.base_url == "https://ashby.corp.local/api"
+
+    ad_explicit = AshbyAdapter(base_url="https://explicit-ashby:8443/")
+    assert ad_explicit.base_url == "https://explicit-ashby:8443"
+
+
+def test_source_registry_base_url_forwarding() -> None:
+    """Verify source registry forwards base_url to created adapter instances."""
+    ad_gh = get_source_adapter("greenhouse", base_url="http://custom-gh-registry:8000/")
+    assert ad_gh.base_url == "http://custom-gh-registry:8000"
+
+    ad_offline_lever = get_offline_adapter("lever", base_url="http://custom-lever-offline:8001/")
+    assert ad_offline_lever.base_url == "http://custom-lever-offline:8001"
+
+
+def test_anti_bot_challenge_detection_503_and_turnstile() -> None:
+    """Verify anti-bot challenge detects 503 and Cloudflare Turnstile markers."""
+    from backend.app.adapters.base import check_anti_bot_challenge
+    from backend.app.domain.job_posting import AntiBotChallengeError
+
+    # 1. HTTP 503 challenge
+    resp_503 = httpx.Response(
+        status_code=503,
+        headers={"cf-mitigated": "challenge"},
+        text="<html><title>Just a moment...</title><body>Checking your browser</body></html>",
+    )
+    with pytest.raises(AntiBotChallengeError) as exc_info:
+        check_anti_bot_challenge(resp_503, "greenhouse")
+    assert exc_info.value.status_code == 503
+
+    # 2. HTTP 403 Turnstile
+    resp_403 = httpx.Response(
+        status_code=403,
+        headers={"content-type": "text/html"},
+        text="<div>Attention Required! | Cloudflare</div><div class='cf-turnstile'></div>",
+    )
+    with pytest.raises(AntiBotChallengeError) as exc_info:
+        check_anti_bot_challenge(resp_403, "lever")
+    assert exc_info.value.status_code == 403
+
+    # 3. Clean HTTP 200 does not raise
+    resp_200 = httpx.Response(status_code=200, text="OK")
+    check_anti_bot_challenge(resp_200, "ashby")

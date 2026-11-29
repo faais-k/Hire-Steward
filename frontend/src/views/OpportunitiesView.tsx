@@ -1,5 +1,18 @@
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { api, type JobDetail } from '../api/client';
 import type { JobPosting, TrackedApplication } from '../types';
+
+const fitTiers: Record<string, string> = {
+  Strong: 'STRONG_MATCH',
+  Partial: 'PARTIAL_MATCH',
+  Weak: 'WEAK_MATCH',
+  Blocked: 'BLOCKED_OR_CONTRADICTED',
+};
+
+function tierLabel(tier?: string): string | undefined {
+  return Object.keys(fitTiers).find((label) => fitTiers[label] === tier)
+    ?? (tier === 'INSUFFICIENT_DATA' ? 'Insufficient data' : tier);
+}
 
 interface OpportunitiesViewProps {
   jobs: JobPosting[];
@@ -20,60 +33,125 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
 }) => {
   const [selectedTier, setSelectedTier] = useState<string>('all');
   const [workplaceFilter, setWorkplaceFilter] = useState<string>('');
-  const [sortBy, setSortBy] = useState<string>('observed_desc');
+  const [sortBy, setSortBy] = useState('');
   const [activeTab, setActiveTab] = useState<'assessment' | 'requirements' | 'description'>('assessment');
   const [isTracking, setIsTracking] = useState(false);
+  const [searchResult, setSearchResult] = useState<{ key: string; items: JobPosting[]; error?: boolean }>();
+  const [jobDetail, setJobDetail] = useState<{ id: string; detail?: JobDetail }>();
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const lastResult = useRef<HTMLDivElement | null>(null);
+  const returningToResults = useRef(false);
+
+  const query = searchQuery.trim();
+  const sortOrder = sortBy || (query ? 'relevance' : 'observed_desc');
+  const searchKey = JSON.stringify([query, workplaceFilter, selectedTier, sortBy]);
+  const currentSearch = searchResult?.key === searchKey ? searchResult : undefined;
+
+  useEffect(() => {
+    if (!query) return;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(async () => {
+      try {
+        const { items } = await api.getJobs({
+          search: query,
+          workplace: workplaceFilter,
+          tier: fitTiers[selectedTier],
+          sort: sortBy,
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) setSearchResult({ key: searchKey, items });
+      } catch {
+        if (!controller.signal.aborted) setSearchResult({ key: searchKey, items: [], error: true });
+      }
+    }, 150);
+    return () => {
+      window.clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [query, workplaceFilter, selectedTier, sortBy, searchKey, jobs]);
 
   const trackedJobIds = useMemo(() => {
     return new Set(trackedApplications.map((a) => a.job_posting_id));
   }, [trackedApplications]);
 
   const filteredJobs = useMemo(() => {
+    if (query) return currentSearch?.items ?? [];
     return jobs.filter((job) => {
-      // Search
-      if (searchQuery) {
-        const q = searchQuery.toLowerCase();
-        const matchesTitle = job.title.toLowerCase().includes(q);
-        const matchesEmployer = job.employer_name.toLowerCase().includes(q);
-        const matchesDesc = job.description_text.toLowerCase().includes(q);
-        if (!matchesTitle && !matchesEmployer && !matchesDesc) return false;
-      }
-
-      // Tier
-      if (selectedTier && selectedTier !== 'all') {
-        const tier = job.match_tier || 'UNKNOWN';
-        if (selectedTier === 'Strong' || selectedTier === 'STRONG_MATCH') {
-          if (tier !== 'Strong' && tier !== 'STRONG_MATCH') return false;
-        } else if (selectedTier === 'Partial' || selectedTier === 'PARTIAL_MATCH') {
-          if (tier !== 'Partial' && tier !== 'PARTIAL_MATCH') return false;
-        } else if (selectedTier === 'Weak' || selectedTier === 'WEAK_MATCH') {
-          if (tier !== 'Weak' && tier !== 'WEAK_MATCH') return false;
-        } else if (selectedTier === 'Blocked' || selectedTier === 'BLOCKED_OR_CONTRADICTED') {
-          if (tier !== 'Blocked' && tier !== 'BLOCKED_OR_CONTRADICTED') return false;
-        }
-      }
-
-      // Workplace
-      if (workplaceFilter) {
-        if (job.workplace_type !== workplaceFilter) return false;
-      }
-
-      return true;
+      return (selectedTier === 'all' || tierLabel(job.match_tier) === selectedTier)
+        && (!workplaceFilter || job.workplace_type === workplaceFilter);
     }).sort((a, b) => {
-      if (sortBy === 'observed_desc') return new Date(b.observed_at).getTime() - new Date(a.observed_at).getTime();
-      if (sortBy === 'observed_asc') return new Date(a.observed_at).getTime() - new Date(b.observed_at).getTime();
-      if (sortBy === 'score_desc') return (b.match_score || 0) - (a.match_score || 0);
-      if (sortBy === 'score_asc') return (a.match_score || 0) - (b.match_score || 0);
-      return 0;
+      if (sortOrder === 'observed_asc') return new Date(a.observed_at).getTime() - new Date(b.observed_at).getTime();
+      if (sortOrder === 'score_desc') return (b.match_score ?? -1) - (a.match_score ?? -1);
+      if (sortOrder === 'score_asc') return (a.match_score ?? 2) - (b.match_score ?? 2);
+      return new Date(b.observed_at).getTime() - new Date(a.observed_at).getTime();
     });
-  }, [jobs, searchQuery, selectedTier, workplaceFilter, sortBy]);
+  }, [jobs, query, currentSearch, selectedTier, workplaceFilter, sortOrder]);
 
-  const selectedJob = useMemo(() => {
-    if (selectedJobId) {
-      return jobs.find((j) => j.id === selectedJobId) || null;
+  const selectedJob = filteredJobs.find((job) => job.id === selectedJobId) ?? filteredJobs[0];
+  const detailId = selectedJob?.id;
+  const currentDetail = jobDetail?.id === detailId ? jobDetail : undefined;
+  const assessment = currentDetail?.detail?.assessment;
+  const gaps = assessment ? [...assessment.qualification_gaps, ...assessment.uncertainties] : [];
+  const requirements = assessment
+    ? [...assessment.required_evaluations, ...assessment.preferred_evaluations, ...assessment.structural_evaluations]
+    : [];
+  const postingUrl = currentDetail?.detail?.snapshot.canonical_url ?? selectedJob?.url;
+
+  useEffect(() => {
+    setMobileDetailOpen(false);
+  }, [searchKey]);
+
+  useLayoutEffect(() => {
+    if (mobileDetailOpen) {
+      backButton.current?.focus();
+    } else if (returningToResults.current) {
+      returningToResults.current = false;
+      lastResult.current?.focus();
     }
-    return filteredJobs.length > 0 ? filteredJobs[0] : null;
-  }, [jobs, selectedJobId, filteredJobs]);
+  }, [mobileDetailOpen]);
+
+  const openResult = (id: string, option: HTMLDivElement) => {
+    onSelectJob(id);
+    if (window.matchMedia?.('(max-width: 900px)').matches) {
+      lastResult.current = option;
+      setMobileDetailOpen(true);
+    }
+  };
+
+  const handleResultKey = (event: React.KeyboardEvent<HTMLDivElement>, id: string, index: number) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      openResult(id, event.currentTarget);
+      return;
+    }
+    const moves: Record<string, number> = {
+      ArrowDown: Math.min(index + 1, filteredJobs.length - 1),
+      ArrowUp: Math.max(index - 1, 0),
+      Home: 0,
+      End: filteredJobs.length - 1,
+    };
+    const nextIndex = moves[event.key];
+    if (typeof nextIndex !== 'number') return;
+    event.preventDefault();
+    onSelectJob(filteredJobs[nextIndex].id);
+    event.currentTarget.parentElement?.querySelectorAll<HTMLElement>('[role="option"]')[nextIndex]?.focus();
+  };
+
+  useEffect(() => {
+    if (!detailId) return;
+    const controller = new AbortController();
+    async function loadDetail(id: string) {
+      try {
+        const detail = await api.getJob(id, controller.signal);
+        if (!controller.signal.aborted) setJobDetail({ id, detail });
+      } catch {
+        if (!controller.signal.aborted) setJobDetail({ id });
+      }
+    }
+    void loadDetail(detailId);
+    return () => controller.abort();
+  }, [detailId, jobs]);
 
   const isCurrentJobTracked = selectedJob ? trackedJobIds.has(selectedJob.id) : false;
 
@@ -88,7 +166,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
   };
 
   return (
-    <main className="workbench view-container" id="workbench-view" style={{ padding: 0 }}>
+    <main className={`workbench${mobileDetailOpen && selectedJob ? ' workbench-detail-open' : ''}`} id="workbench-view">
       <section className="jobs-pane" aria-label="Opportunities list">
         <div className="jobs-pane-header">
           <div className="jobs-count">
@@ -165,9 +243,10 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               className="form-input"
               style={{ padding: '4px 8px', fontSize: '12px', height: 'auto', width: 'auto' }}
               aria-label="Sort opportunities"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
+              value={sortOrder}
+              onChange={(e) => setSortBy(e.target.value === 'relevance' ? '' : e.target.value)}
             >
+              {query && <option value="relevance">Relevance</option>}
               <option value="observed_desc">Newest First</option>
               <option value="observed_asc">Oldest First</option>
               <option value="score_desc">Highest Match</option>
@@ -176,18 +255,21 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
           </div>
         </div>
 
-        <div id="jobs-container" className="jobs-list" tabIndex={0} role="listbox" aria-label="Select an opportunity to review">
-          {filteredJobs.length === 0 ? (
+        <div id="jobs-container" className="jobs-list" role="listbox" aria-label="Select an opportunity to review">
+          {query && !currentSearch ? (
+            <div className="state-box" role="status">Searching opportunities…</div>
+          ) : currentSearch?.error && query ? (
+            <div className="state-box" role="alert">Search is unavailable. Try changing your query or filters.</div>
+          ) : filteredJobs.length === 0 ? (
             <div className="state-box">
               <div className="state-title">No Opportunities Found</div>
               <div className="state-desc">Try adjusting your search query, clearing filters, or adding a new job listing.</div>
             </div>
           ) : (
-            filteredJobs.map((job) => {
+            filteredJobs.map((job, index) => {
               const isSelected = selectedJob?.id === job.id;
               const isTracked = trackedJobIds.has(job.id);
-              const scorePct = Math.round((job.match_score || 0.85) * 100);
-              const tier = job.match_tier || 'Strong';
+              const tier = tierLabel(job.match_tier);
 
               return (
                 <div
@@ -196,7 +278,9 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
                   data-id={job.id}
                   role="option"
                   aria-selected={isSelected}
-                  onClick={() => onSelectJob(job.id)}
+                  tabIndex={isSelected ? 0 : -1}
+                  onClick={(event) => openResult(job.id, event.currentTarget)}
+                  onKeyDown={(event) => handleResultKey(event, job.id, index)}
                 >
                   <div className="job-card-header">
                     <div>
@@ -204,9 +288,9 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
                       <div className="job-company">{job.employer_name}</div>
                     </div>
                     <div style={{ textAlign: 'right' }}>
-                      <span className={`badge tier-badge tier-${tier.toLowerCase()}`}>{tier}</span>
+                      {tier && <span className={`badge tier-badge tier-${tier.toLowerCase().replaceAll(' ', '-')}`}>{tier}</span>}
                       <div className="job-score" style={{ fontSize: '11px', color: 'var(--jp-text-muted)', marginTop: '2px' }}>
-                        {scorePct}% Fit
+                        {job.match_score === undefined ? 'Fit unavailable' : `${Math.round(job.match_score * 100)}% Fit`}
                       </div>
                     </div>
                   </div>
@@ -224,6 +308,15 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
       </section>
 
       <section className="detail-pane" id="detail-pane" aria-label="Opportunity details and match explanation">
+        {mobileDetailOpen && <button
+          type="button"
+          className="btn-secondary mobile-back-btn"
+          ref={backButton}
+          onClick={() => {
+            returningToResults.current = true;
+            setMobileDetailOpen(false);
+          }}
+        >Back to opportunities</button>}
         {!selectedJob ? (
           <div className="state-box" style={{ marginTop: '60px' }}>
             <div className="state-title">Select an Opportunity</div>
@@ -238,8 +331,8 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
                 <div className="detail-meta">
                   {selectedJob.location && <span>📍 {selectedJob.location}</span>}
                   {selectedJob.workplace_type && <span>🏢 {selectedJob.workplace_type}</span>}
-                  {selectedJob.url && (
-                    <a href={selectedJob.url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--jp-primary)' }}>
+                  {postingUrl && /^https?:\/\//i.test(postingUrl) && (
+                    <a href={postingUrl} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--jp-primary)' }}>
                       Original Posting ↗
                     </a>
                   )}
@@ -247,9 +340,11 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               </div>
 
               <div className="detail-header-actions" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px' }}>
-                <span className="badge match-score-badge" style={{ fontSize: '14px', padding: '6px 12px' }}>
-                  {Math.round((selectedJob.match_score || 0.85) * 100)}% Match ({selectedJob.match_tier || 'Strong'})
-                </span>
+                {selectedJob.match_score !== undefined && (
+                  <span className="badge match-score-badge" style={{ fontSize: '14px', padding: '6px 12px' }}>
+                    {Math.round(selectedJob.match_score * 100)}% Match
+                  </span>
+                )}
                 <button
                   type="button"
                   id="detail-track-job-btn"
@@ -287,48 +382,47 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
             </div>
 
             <div className="detail-body" style={{ padding: '20px' }}>
-              {activeTab === 'assessment' && (
+              {!currentDetail && <p role="status">Loading opportunity details…</p>}
+              {currentDetail && !currentDetail.detail && <p role="alert">Opportunity details are unavailable.</p>}
+              {activeTab === 'assessment' && assessment && (
                 <div>
-                  <h4 style={{ marginBottom: '8px' }}>Deterministic Qualification Strengths</h4>
-                  <ul style={{ paddingLeft: '20px', marginBottom: '16px' }}>
-                    {(selectedJob.match_explanation?.strengths || [
-                      'Verified core engineering competencies match posting requirements.',
-                      'Relevant systems architecture tenure aligns with seniority.',
-                      'Zero compensation mismatch (complies with minimum threshold).',
-                    ]).map((s, i) => (
-                      <li key={i} style={{ color: 'var(--jp-success)', marginBottom: '4px' }}>✓ {s}</li>
-                    ))}
-                  </ul>
-
-                  <h4 style={{ marginBottom: '8px' }}>Uncertainties &amp; Evidence Gaps</h4>
-                  <ul style={{ paddingLeft: '20px', marginBottom: '16px' }}>
-                    {(selectedJob.match_explanation?.gaps || [
-                      'Domain-specific niche tooling requires self-declaration or confirmation.',
-                    ]).map((g, i) => (
-                      <li key={i} style={{ color: 'var(--jp-text-muted)', marginBottom: '4px' }}>• {g}</li>
-                    ))}
-                  </ul>
+                  <p>{assessment.overall_explanation || 'No assessment summary is available.'}</p>
+                  {assessment.heuristic_notice && <p>{assessment.heuristic_notice}</p>}
+                  {gaps.length > 0 && (
+                    <>
+                      <h4>Uncertainties &amp; Evidence Gaps</h4>
+                      <ul style={{ paddingLeft: '20px' }}>
+                        {gaps.map((gap, index) => (
+                          <li key={index}>{gap}</li>
+                        ))}
+                      </ul>
+                    </>
+                  )}
                 </div>
               )}
 
-              {activeTab === 'requirements' && (
+              {activeTab === 'requirements' && assessment && (
                 <div>
                   <h4>Extracted Posting Requirements</h4>
-                  <p style={{ color: 'var(--jp-text-muted)', fontSize: '13px' }}>
-                    All candidate match evaluations are grounded in immutable facts from your Evidence Library.
-                  </p>
-                  <div style={{ marginTop: '12px' }}>
-                    <div className="badge badge-info" style={{ marginRight: '6px' }}>Python / FastAPI</div>
-                    <div className="badge badge-info" style={{ marginRight: '6px' }}>PostgreSQL</div>
-                    <div className="badge badge-info" style={{ marginRight: '6px' }}>Distributed Systems</div>
-                    <div className="badge badge-info" style={{ marginRight: '6px' }}>Docker</div>
-                  </div>
+                  {requirements.length === 0 ? (
+                    <p>No structured requirements were extracted from this posting.</p>
+                  ) : (
+                    <ul style={{ paddingLeft: '20px' }}>
+                      {requirements.map((evaluation) => (
+                        <li key={evaluation.requirement_id}>
+                          <strong>{evaluation.text}</strong>
+                          <div>{evaluation.status.toLowerCase().replaceAll('_', ' ')}</div>
+                          {evaluation.explanation && <div>{evaluation.explanation}</div>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               )}
 
-              {activeTab === 'description' && (
+              {activeTab === 'description' && currentDetail?.detail && (
                 <div style={{ whiteSpace: 'pre-wrap', fontFamily: 'inherit', lineHeight: '1.6', fontSize: '14px' }}>
-                  {selectedJob.description_text}
+                  {currentDetail.detail.snapshot.description_plain || 'No posting description is available.'}
                 </div>
               )}
             </div>

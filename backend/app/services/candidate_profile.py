@@ -1,88 +1,69 @@
-"""Service layer for Candidate Profile persistence and completeness management (Stage 2)."""
+"""Transactional persistence for the local candidate profile and its edit history."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
-from sqlalchemy import select
+
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from backend.app.db.models import CandidateProfile
-from backend.app.domain.candidate_profile import CompletenessReport, calculate_profile_completeness
+from backend.app.db.models import CandidateProfile, CandidateProfileRevision
+from backend.app.domain.candidate_profile import (
+    CompletenessReport, ProfileUpdateRequest, calculate_profile_completeness, normalized_profile_fields,
+)
+
+PROFILE_FIELDS = (
+    "name", "headline", "summary", "contact_info", "education", "employment",
+    "projects", "skills", "certifications",
+)
 
 
-def get_or_create_profile(session: Session, profile_id: str = "default") -> CandidateProfile:
-    """Retrieve candidate profile or create initialized singleton profile."""
-    profile = session.scalar(select(CandidateProfile).where(CandidateProfile.id == profile_id))
+def get_or_create_profile(
+    session: Session, profile_id: str = "default", *, for_update: bool = False,
+) -> CandidateProfile:
+    """Serialize edits against the latest committed singleton, including its first insert."""
+    profile = session.get(CandidateProfile, profile_id, populate_existing=for_update, with_for_update=for_update)
     if profile is None:
-        profile = CandidateProfile(
-            id=profile_id,
-            name="",
-            headline="",
-            summary="",
-            contact_info={},
-            education=[],
-            employment=[],
-            projects=[],
-            skills=[],
-            certifications=[],
-            completeness_score=0.0,
-        )
-        session.add(profile)
-        session.flush()
+        insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+        session.execute(insert(CandidateProfile).values(id=profile_id).on_conflict_do_nothing(index_elements=["id"]))
+        profile = session.get_one(CandidateProfile, profile_id, with_for_update=for_update)
     return profile
 
 
+def _profile_fields(profile: CandidateProfile) -> dict[str, Any]:
+    return {key: getattr(profile, key) for key in PROFILE_FIELDS}
+
+
 def update_profile(
-    session: Session, profile_data: dict[str, Any], profile_id: str = "default"
+    session: Session, profile_data: dict[str, Any] | ProfileUpdateRequest, profile_id: str = "default"
 ) -> CandidateProfile:
-    """Update profile fields, recalculating completeness score deterministically."""
-    profile = get_or_create_profile(session, profile_id)
+    """Flush the current state and its corresponding snapshot in the caller's transaction."""
+    payload = ProfileUpdateRequest.model_validate(profile_data)
+    changes = normalized_profile_fields(payload)
+    profile = get_or_create_profile(session, profile_id, for_update=True)
+    if payload.contact_info is None and "contact_info" in changes:
+        # A flat alias updates one contact field. An explicit contact object replaces the section.
+        changes["contact_info"] = {**profile.contact_info, **changes["contact_info"]}
+    if all(getattr(profile, key) == value for key, value in changes.items()):
+        return profile
 
-    # Allowed updatable fields
-    fields = [
-        "name",
-        "headline",
-        "summary",
-        "contact_info",
-        "education",
-        "employment",
-        "projects",
-        "skills",
-        "certifications",
-    ]
-    for f in fields:
-        if f in profile_data:
-            setattr(profile, f, profile_data[f])
-
-    # Re-evaluate completeness score
-    report = calculate_profile_completeness({
-        "name": profile.name,
-        "headline": profile.headline,
-        "summary": profile.summary,
-        "contact_info": profile.contact_info,
-        "education": profile.education,
-        "employment": profile.employment,
-        "projects": profile.projects,
-        "skills": profile.skills,
-        "certifications": profile.certifications,
-    })
-    profile.completeness_score = report.score
-
+    for key, value in changes.items():
+        setattr(profile, key, value)
+    snapshot = _profile_fields(profile)
+    profile.completeness_score = calculate_profile_completeness(snapshot).score
+    profile.revision += 1
+    profile.updated_at = datetime.now(timezone.utc)
+    session.add(CandidateProfileRevision(
+        profile_id=profile.id,
+        revision=profile.revision,
+        snapshot={**snapshot, "completeness_score": profile.completeness_score},
+        updated_at=profile.updated_at,
+    ))
     session.flush()
     return profile
 
 
 def get_profile_report(session: Session, profile_id: str = "default") -> CompletenessReport:
-    """Generate detailed completeness report with strengths and recommendations."""
-    profile = get_or_create_profile(session, profile_id)
-    return calculate_profile_completeness({
-        "name": profile.name,
-        "headline": profile.headline,
-        "summary": profile.summary,
-        "contact_info": profile.contact_info,
-        "education": profile.education,
-        "employment": profile.employment,
-        "projects": profile.projects,
-        "skills": profile.skills,
-        "certifications": profile.certifications,
-    })
+    return calculate_profile_completeness(_profile_fields(get_or_create_profile(session, profile_id)))

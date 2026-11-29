@@ -1,18 +1,87 @@
 import type {
   JobPosting,
   TrackedApplication,
+  TrackedApplicationDetail,
   CandidateProfile,
   CandidateFact,
+  FactProvenance,
   ParsedDocumentResult,
   AnswerBankItem,
-  SourceRegistryItem,
+  SourceConnectorConfig,
+  SourceSubscription,
+  SourceSyncResult,
   AiStatus,
+  AiProviderInfo,
+  AiSpendApprovalResponse,
   SystemStatus,
   ActivityEvent,
   UserSettings,
   ImportPreviewResponse,
   BackgroundTask,
+  InterviewQuestion,
+  InterviewEvaluationResult,
+  PracticeSessionRecord,
+  ManualHandoffPacket,
 } from '../types';
+
+export interface AiAnswer {
+  answer: string;
+  source: string;
+  verification_warning: string | null;
+  provenance: Array<{
+    fact_id: string;
+    document_version_id: string;
+    byte_start: number;
+    byte_end: number;
+  }>;
+}
+
+type JobListItem = Omit<Partial<JobPosting>, 'workplace_type'> & Pick<JobPosting, 'id' | 'title'> & {
+  employer_handle?: string;
+  last_observed_at?: string;
+  created_at?: string;
+  canonical_url?: string | null;
+  workplace_type?: JobPosting['workplace_type'] | 'onsite';
+  assessment?: { fit_tier: string; overall_score: number | null };
+};
+
+function normalizePosting(job: JobListItem): JobPosting {
+  return {
+    ...job,
+    employer_name: job.employer_name || job.employer_handle || '',
+    observed_at: job.last_observed_at ?? job.observed_at ?? job.created_at ?? '',
+    location: job.location ?? null,
+    workplace_type: job.workplace_type === 'onsite' ? 'on_site' : job.workplace_type ?? null,
+    employment_type: job.employment_type ?? null,
+    description_text: job.description_text ?? '',
+    salary_min: job.salary_min ?? null,
+    salary_max: job.salary_max ?? null,
+    salary_currency: job.salary_currency ?? null,
+    url: job.url ?? job.canonical_url ?? null,
+    match_tier: job.assessment ? job.assessment.fit_tier : job.match_tier,
+    match_score: job.assessment ? job.assessment.overall_score ?? undefined : job.match_score,
+  };
+}
+
+type RequirementEvaluation = {
+  requirement_id: string;
+  text: string;
+  status: string;
+  explanation: string;
+};
+
+export interface JobDetail {
+  snapshot: { description_plain: string | null; canonical_url: string | null };
+  assessment: {
+    overall_explanation?: string;
+    heuristic_notice?: string | null;
+    qualification_gaps: string[];
+    uncertainties: string[];
+    required_evaluations: RequirementEvaluation[];
+    preferred_evaluations: RequirementEvaluation[];
+    structural_evaluations: RequirementEvaluation[];
+  };
+}
 
 export class ApiError extends Error {
   constructor(
@@ -61,29 +130,36 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
 export const api = {
   // Jobs
-  async getJobs(params?: { search?: string; workplace?: string; tier?: string; sort?: string }): Promise<{ items: JobPosting[]; total: number }> {
+  async getJobs(params?: { search?: string; workplace?: string; tier?: string; sort?: string; signal?: AbortSignal }): Promise<{ items: JobPosting[]; total: number; demo_fixtures_available?: boolean }> {
     const q = new URLSearchParams();
     if (params?.search) q.append('search', params.search);
-    if (params?.workplace) q.append('workplace', params.workplace);
+    if (params?.workplace) q.append('workplace_type', params.workplace === 'on_site' ? 'onsite' : params.workplace);
     if (params?.tier) q.append('tier', params.tier);
-    if (params?.sort) q.append('sort', params.sort);
+    if (params?.sort) q.append('sort_by', params.sort);
     const qs = q.toString();
-    return request<{ items: JobPosting[]; total: number }>(`/api/v1/jobs${qs ? `?${qs}` : ''}`);
+    const response = await request<{ items: JobListItem[]; total: number; demo_fixtures_available?: boolean }>(
+      `/api/v1/jobs${qs ? `?${qs}` : ''}`, { signal: params?.signal },
+    );
+    return {
+      ...response,
+      items: response.items.map(normalizePosting),
+    };
   },
 
-  async getJob(id: string): Promise<JobPosting> {
-    return request<JobPosting>(`/api/v1/jobs/${encodeURIComponent(id)}`);
+  async getJob(id: string, signal?: AbortSignal): Promise<JobDetail> {
+    return request<JobDetail>(`/api/v1/jobs/${encodeURIComponent(id)}`, { signal });
   },
 
   async createJob(job: Partial<JobPosting>): Promise<JobPosting> {
-    return request<JobPosting>('/api/v1/jobs', {
+    const created = await request<JobListItem>('/api/v1/jobs', {
       method: 'POST',
-      body: JSON.stringify(job),
+      body: JSON.stringify({ ...job, workplace_type: job.workplace_type === 'on_site' ? 'onsite' : job.workplace_type }),
     });
+    return normalizePosting(created);
   },
 
-  async seedJobs(): Promise<{ seeded_count: number; message: string }> {
-    return request<{ seeded_count: number; message: string }>('/api/v1/jobs/seed', {
+  async seedJobs(): Promise<{ postings_seeded: number; message: string }> {
+    return request<{ postings_seeded: number; message: string }>('/api/v1/jobs/seed-fixtures', {
       method: 'POST',
     });
   },
@@ -93,13 +169,25 @@ export const api = {
     return request<TrackedApplication[]>('/api/v1/applications');
   },
 
-  async getApplication(id: string): Promise<TrackedApplication> {
-    return request<TrackedApplication>(`/api/v1/applications/${encodeURIComponent(id)}`);
+  async getApplication(id: string): Promise<TrackedApplicationDetail> {
+    return request<TrackedApplicationDetail>(`/api/v1/applications/${encodeURIComponent(id)}`);
   },
 
   async createApplication(data: { job_posting_id: string; notes?: string }): Promise<TrackedApplication> {
     return request<TrackedApplication>('/api/v1/applications', {
       method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  async updateApplicationDetails(id: string, data: {
+    expected_version: number;
+    follow_up_deadline?: string | null;
+    next_interview_at?: string | null;
+    notes?: string;
+  }): Promise<TrackedApplicationDetail> {
+    return request<TrackedApplicationDetail>(`/api/v1/applications/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
       body: JSON.stringify(data),
     });
   },
@@ -124,20 +212,29 @@ export const api = {
   },
 
   async parseDocument(fileBytes: Uint8Array, filename: string): Promise<ParsedDocumentResult> {
+    const fallback = filename.replace(/[^\x20-\x7E]/gu, '_');
+    const headers: Record<string, string> = {
+      'x-filename': fallback,
+      'Content-Type': 'application/octet-stream',
+    };
+    if (fallback !== filename) {
+      const encoded = encodeURIComponent(filename).replace(/['()*]/g, (character) =>
+        '%' + character.charCodeAt(0).toString(16).toUpperCase()
+      );
+      headers['x-filename-utf8'] = `UTF-8''${encoded}`;
+    }
     return request<ParsedDocumentResult>('/api/v1/profile/parse-document', {
       method: 'POST',
-      headers: {
-        'x-filename': filename,
-        'Content-Type': 'application/octet-stream',
-      },
+      headers,
       body: fileBytes as unknown as BodyInit,
     });
   },
 
   async mapFact(data: {
     document_version_id: string;
-    section_heading: string;
+    section_heading: string | null;
     section_text: string;
+    excerpt: string;
     fact_type: string;
     byte_start: number;
     byte_end: number;
@@ -150,6 +247,10 @@ export const api = {
 
   async getFacts(): Promise<CandidateFact[]> {
     return request<CandidateFact[]>('/api/v1/facts');
+  },
+
+  async getFactProvenance(id: string): Promise<FactProvenance[]> {
+    return request<FactProvenance[]>(`/api/v1/facts/${encodeURIComponent(id)}/provenance?include_source=true`);
   },
 
   async createFact(data: { fact_type: string; value: Record<string, unknown> }): Promise<CandidateFact> {
@@ -187,7 +288,11 @@ export const api = {
   async generateTailoredDraft(jobPostingId: string): Promise<{
     tailored_resume: string;
     tailored_cover_letter: string;
+    draft_evidence_token?: string;
     grounded_claims: Array<{ claim: string; fact_id?: string; source_excerpt?: string }>;
+    generation_mode?: 'OLLAMA' | 'DETERMINISTIC';
+    has_sufficient_evidence?: boolean;
+    unreviewed_claims?: unknown[];
   }> {
     return request('/api/v1/preparation/tailor', {
       method: 'POST',
@@ -199,10 +304,29 @@ export const api = {
     job_posting_id: string;
     resume_text: string;
     cover_letter_text: string;
-  }): Promise<{ plan_id: string; plan_hash: string; message: string; is_compensation_eligible?: boolean; is_cooldown_clear?: boolean }> {
+    draft_evidence_token?: string;
+  }): Promise<{
+    plan_id: string;
+    plan_hash: string;
+    message: string;
+    is_compensation_eligible: boolean;
+    is_cooldown_clear: boolean;
+    resume_markdown: string;
+    cover_letter_markdown: string;
+    answers: Array<{ question: string; answer: string; category: string }>;
+  }> {
     return request('/api/v1/preparation/plan', {
       method: 'POST',
       body: JSON.stringify(data),
+    });
+  },
+
+  async reviewSubmissionPlan(planId: string, packetHash: string): Promise<{
+    review_state: string; approval_state: string; packet_hash: string;
+  }> {
+    return request(`/api/v1/preparation/plan/${encodeURIComponent(planId)}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ packet_sha256: packetHash }),
     });
   },
 
@@ -285,8 +409,8 @@ export const api = {
   },
 
   // Sources
-  async getSources(): Promise<SourceRegistryItem[]> {
-    return request<SourceRegistryItem[]>('/api/v1/sources');
+  async getSources(): Promise<SourceConnectorConfig[]> {
+    return request('/api/v1/sources');
   },
 
   // AI & Headroom
@@ -294,8 +418,16 @@ export const api = {
     return request<AiStatus>('/api/v1/ai/status');
   },
 
-  async askAi(question: string): Promise<{ answer: string; citations?: string[] }> {
-    return request<{ answer: string; citations?: string[] }>('/api/v1/ai/answer-question', {
+  async getSearchIndexStatus(): Promise<{ vector_count: number; job_vector_count: number }> {
+    return request('/api/v1/ai/vector/status');
+  },
+
+  async rebuildSearchIndex(): Promise<{ status: 'REBUILT'; indexed_facts: number; indexed_jobs: number }> {
+    return request('/api/v1/ai/vector/rebuild', { method: 'POST' });
+  },
+
+  async askAi(question: string): Promise<AiAnswer> {
+    return request('/api/v1/ai/answer-question', {
       method: 'POST',
       body: JSON.stringify({ question }),
     });
@@ -364,7 +496,9 @@ export const api = {
     if (params?.status) q.append('status', params.status);
     if (params?.limit) q.append('limit', String(params.limit));
     const qs = q.toString();
-    return request<BackgroundTask[]>(`/api/v1/system/tasks${qs ? `?${qs}` : ''}`);
+    const { tasks } = await request<{ tasks: BackgroundTask[] }>(`/api/v1/system/tasks${qs ? `?${qs}` : ''}`);
+    if (!Array.isArray(tasks)) throw new Error('Invalid background task response.');
+    return tasks;
   },
 
   async retryTask(taskId: string): Promise<{ status: string }> {
@@ -376,6 +510,119 @@ export const api = {
   async cancelTask(taskId: string): Promise<{ status: string }> {
     return request<{ status: string }>(`/api/v1/system/tasks/${encodeURIComponent(taskId)}/cancel`, {
       method: 'POST',
+    });
+  },
+
+  // AI Multi-Provider & Spend Approval
+  async getAiProviders(): Promise<AiProviderInfo[]> {
+    return request<AiProviderInfo[]>('/api/v1/ai/providers');
+  },
+
+  async approveAiSpend(data: {
+    task: string;
+    provider: string;
+    estimated_cost_usd: number;
+  }): Promise<AiSpendApprovalResponse> {
+    return request<AiSpendApprovalResponse>('/api/v1/ai/approve-spend', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  // Interview Simulator (FR-43)
+  async getInterviewQuestions(params?: {
+    role?: string;
+    job_id?: string;
+    category?: 'technical' | 'behavioral' | 'situational';
+    count?: number;
+  }): Promise<{ questions: InterviewQuestion[]; role: string; category?: string; job_id?: string; job_title?: string }> {
+    return request('/api/v1/interview/questions', {
+      method: 'POST',
+      body: JSON.stringify(params || {}),
+    });
+  },
+
+  async evaluateInterviewAnswer(data: {
+    question_id: string;
+    question_text: string;
+    category: string;
+    candidate_answer: string;
+    role?: string;
+    job_id?: string;
+    duration_seconds?: number;
+  }): Promise<InterviewEvaluationResult> {
+    return request<InterviewEvaluationResult>('/api/v1/interview/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  async getInterviewAttempts(): Promise<PracticeSessionRecord[]> {
+    return request('/api/v1/interview/attempts', { cache: 'no-store' });
+  },
+
+  // Manual Application Handoff (FR-40 / FR-41)
+  async getApplicationHandoff(applicationId: string): Promise<ManualHandoffPacket> {
+    return request<ManualHandoffPacket>(`/api/v1/applications/${encodeURIComponent(applicationId)}/handoff`);
+  },
+
+  async confirmSubmission(
+    applicationId: string,
+    data?: {
+      resume_markdown?: string;
+      cover_letter_markdown?: string;
+      applied_at?: string;
+      notes?: string;
+      expected_version?: number;
+      handoff_plan_id?: string;
+      record_without_materials?: boolean;
+    }
+  ): Promise<TrackedApplication> {
+    return request<TrackedApplication>(`/api/v1/applications/${encodeURIComponent(applicationId)}/confirm-submission`, {
+      method: 'POST',
+      body: JSON.stringify(data || {}),
+    });
+  },
+
+  // Sources Discovery & Sync
+  async syncSource(sourceName: string, subscriptionId: string): Promise<SourceSyncResult> {
+    return request(`/api/v1/sources/${encodeURIComponent(sourceName)}/sync`, {
+      method: 'POST',
+      body: JSON.stringify({ subscription_id: subscriptionId }),
+    });
+  },
+
+  async updateSource(
+    sourceName: string,
+    data: {
+      is_enabled?: boolean;
+      capability_status?: string;
+      rate_limit_requests_per_minute?: number;
+      terms_reviewed_at?: string;
+      terms_review_reference?: string;
+    }
+  ): Promise<SourceConnectorConfig> {
+    return request(`/api/v1/sources/${encodeURIComponent(sourceName)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    });
+  },
+
+  async getSourceSubscriptions(sourceName: string): Promise<SourceSubscription[]> {
+    return request(`/api/v1/sources/${encodeURIComponent(sourceName)}/subscriptions`);
+  },
+
+  async createSourceSubscription(sourceName: string, employerHandle: string, displayName?: string): Promise<SourceSubscription> {
+    return request(`/api/v1/sources/${encodeURIComponent(sourceName)}/subscriptions`, {
+      method: 'POST',
+      body: JSON.stringify({ employer_handle: employerHandle, display_name: displayName }),
+    });
+  },
+
+  async updateSourceSubscription(sourceName: string, id: string, isEnabled: boolean): Promise<SourceSubscription> {
+    return request(`/api/v1/sources/${encodeURIComponent(sourceName)}/subscriptions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ is_enabled: isEnabled }),
     });
   },
 };

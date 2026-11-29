@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
-import os
 import uuid
 import pytest
 from alembic import command
@@ -22,6 +21,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend.app.adapters.storage import EvidenceStorage
 from backend.app.db.models import (
     AnswerBankItem,
     ApplicationStatusHistory,
@@ -43,11 +43,13 @@ from backend.app.db.models import (
     TrackedApplication,
     UserSettingsModel,
 )
+from backend.app.domain.candidate_evidence import canonical_json_and_hash
 from backend.app.domain.data_portability import (
     EXPORT_FORMAT_VERSION,
     DataPortabilityError,
     compute_bundle_checksum,
 )
+from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
 from backend.app.services import candidate_profile as profile_service
 from backend.app.services import user_settings as settings_service
@@ -63,7 +65,10 @@ def local_headers() -> dict[str, str]:
 
 
 @pytest.fixture
-def populated_engine():
+def populated_engine(tmp_path, monkeypatch):
+    source_storage_root = tmp_path / "origin_evidence"
+    monkeypatch.setenv("EVIDENCE_STORAGE_ROOT", str(source_storage_root))
+    storage = EvidenceStorage(EvidenceSettings(storage_root=source_storage_root))
     engine = create_engine(
         "sqlite+pysqlite://",
         connect_args={"check_same_thread": False},
@@ -198,12 +203,14 @@ def populated_engine():
         doc = CandidateDocument(id=doc_id, display_name="Elena Resume 2026.pdf", state="ACTIVE")
         session.add(doc)
 
-        blob_hash = "b" * 64
+        staged = storage.stage_binary(storage.temp_key(), b"Synthetic resume evidence for the portability test.")
+        assert storage.place(staged)
+        blob_hash = staged.content_hash
         blob = CandidateDocumentBlob(
             content_hash=blob_hash,
-            storage_key=f"blobs/{blob_hash[:2]}/{blob_hash[2:4]}/{blob_hash}.txt",
+            storage_key=staged.final_key,
             media_type="text/plain",
-            byte_size=1024,
+            byte_size=staged.byte_size,
         )
         session.add(blob)
 
@@ -219,11 +226,12 @@ def populated_engine():
 
         # 14. Candidate Facts
         fact_id = str(uuid.uuid4())
+        fact_value = {"name": "Rust", "experience_years": 8}
         fact = CandidateFact(
             id=fact_id,
             fact_type="SKILL",
-            value_json={"name": "Rust", "experience_years": 8},
-            value_hash="c" * 64,
+            value_json=fact_value,
+            value_hash=canonical_json_and_hash(fact_value)[1],
             verification_state="USER_VERIFIED",
         )
         session.add(fact)
@@ -348,6 +356,8 @@ def test_preview_binds_preview_token(populated_engine):
     assert preview["preview_token"] is not None
     assert len(preview["preview_token"]) == 64
     assert preview["collision_counts"]["candidate_profile"] == 1
+    assert preview["collision_counts"]["compensation_preference_audits"] >= 1
+    assert preview["collision_counts"]["application_status_history"] >= 1
     assert preview["collision_counts"]["submission_plans"] >= 1
 
 
@@ -374,7 +384,8 @@ def test_commit_overwrite_existing_false_preserves_destination_data(populated_en
 
     with factory() as session:
         # Commit with overwrite_existing=False (default)
-        result = commit_import_dataset(session, bundle_copy, overwrite_existing=False)
+        token = preview_import_dataset(session, bundle_copy)["preview_token"]
+        result = commit_import_dataset(session, bundle_copy, preview_token=token, overwrite_existing=False)
         assert result["status"] == "COMPLETED"
 
         # Verify destination headline was NOT overwritten
@@ -382,7 +393,7 @@ def test_commit_overwrite_existing_false_preserves_destination_data(populated_en
         assert p.headline == "Principal Distributed Systems Architect"
 
 
-def test_fresh_instance_full_round_trip_restore(populated_engine):
+def test_fresh_instance_full_round_trip_restore(populated_engine, tmp_path):
     factory = sessionmaker(bind=populated_engine, expire_on_commit=False)
     with factory() as session:
         bundle = export_dataset(session)
@@ -399,6 +410,7 @@ def test_fresh_instance_full_round_trip_restore(populated_engine):
         command.upgrade(config, "head")
 
     clean_factory = sessionmaker(bind=clean_engine, expire_on_commit=False)
+    restored_storage_root = tmp_path / "restored_evidence"
     with clean_factory() as clean_session:
         # Preview into clean instance
         preview = preview_import_dataset(clean_session, bundle)
@@ -412,6 +424,7 @@ def test_fresh_instance_full_round_trip_restore(populated_engine):
             bundle,
             preview_token=token,
             overwrite_existing=True,
+            storage_root=restored_storage_root,
         )
         assert commit_result["status"] == "COMPLETED"
 
@@ -445,7 +458,7 @@ def test_fresh_instance_full_round_trip_restore(populated_engine):
         assert ans.reuse_consent is False  # Explicit consent default preserved
 
         # Verify subsequent export on the restored instance produces matching record counts
-        restored_bundle = export_dataset(clean_session)
+        restored_bundle = export_dataset(clean_session, storage_root=restored_storage_root)
         orig_counts = bundle["manifest"]["record_counts"]
         restored_counts = restored_bundle["manifest"]["record_counts"]
         assert orig_counts == restored_counts

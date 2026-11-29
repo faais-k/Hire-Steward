@@ -25,14 +25,24 @@ Covers all application entities:
 from __future__ import annotations
 
 import base64
+import binascii
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
-import os
+import hashlib
+import hmac
+import json
+import sqlite3
 from pathlib import Path
-from typing import Any
-from sqlalchemy import inspect, select, text
+from secrets import token_bytes
+from typing import Annotated, Any, Literal, cast
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from sqlalchemy import func, inspect, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from backend.app.adapters.storage import EvidenceStorage, StagedContent
+from backend.app.db.base import Base
 from backend.app.db.models import (
     AnswerBankItem,
     ApplicationAttempt,
@@ -50,6 +60,7 @@ from backend.app.db.models import (
     CompensationPreferenceAudit,
     DiscoveryRun,
     EmployerSubscription,
+    InterviewAttempt,
     JobPosting,
     JobPostingSnapshot,
     JobSource,
@@ -57,7 +68,21 @@ from backend.app.db.models import (
     TrackedApplication,
     UserSettingsModel,
 )
-from backend.app.domain.candidate_evidence import canonical_json_and_hash
+from backend.app.domain.application_tracking import ApplicationStatus
+from backend.app.domain.candidate_profile import ProfileUpdateRequest
+from backend.app.domain.candidate_evidence import (
+    CandidateEvidenceError,
+    FactVerificationState,
+    canonical_json_and_hash,
+    storage_key_for_hash,
+)
+from backend.app.domain.compensation import (
+    CompensationEvidence,
+    EvidenceVerificationState,
+    ReportedCompensationStatus,
+    assess_compensation,
+)
+from backend.app.domain.job_posting import InvalidJobIntakeError, validate_reference_url
 from backend.app.domain.data_portability import (
     EXPORT_FORMAT_VERSION,
     DataPortabilityError,
@@ -70,6 +95,21 @@ from backend.app.evidence_config import evidence_settings_from_environment
 from backend.app.services import answer_bank as answer_service
 from backend.app.services import candidate_profile as profile_service
 from backend.app.services import user_settings as settings_service
+from backend.app.services.application_tracking import update_current_application
+from backend.app.services.interview_simulator import InterviewEvaluation
+
+
+class PortableInterviewAttempt(BaseModel):
+    id: Annotated[str, StringConstraints(min_length=1, max_length=36)]
+    question_id: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+    question_text: Annotated[str, StringConstraints(min_length=1, max_length=12000)]
+    category: Literal["technical", "behavioral", "situational"]
+    role: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+    job_posting_id: Annotated[str, StringConstraints(min_length=1, max_length=36)] | None
+    candidate_answer: Annotated[str, StringConstraints(min_length=1, max_length=12000)]
+    evaluation: InterviewEvaluation
+    duration_seconds: int = Field(ge=0, le=86400, strict=True)
+    created_at: datetime
 
 
 def _get_existing_tables(session: Session) -> set[str]:
@@ -121,15 +161,81 @@ def _parse_dec(val: Any) -> Decimal | None:
         return None
 
 
-def export_dataset(session: Session, storage_root: Path | None = None) -> dict[str, Any]:
-    """Assemble complete application state, strip secrets, and package with signed manifest."""
-    # Resolve evidence storage root if available
-    resolved_storage_root: Path | None = storage_root
-    if resolved_storage_root is None:
-        env_settings = evidence_settings_from_environment()
-        if env_settings is not None:
-            resolved_storage_root = env_settings.storage_root
+def _evidence_storage(storage_root: Path | None) -> EvidenceStorage:
+    settings = evidence_settings_from_environment()
+    if storage_root is not None and storage_root != settings.storage_root:
+        settings = replace(settings, storage_root=storage_root)
+    return EvidenceStorage(settings)
 
+
+def _blob_storage_key(content_hash: str, supplied_key: object = None) -> str:
+    try:
+        canonical_key = storage_key_for_hash(content_hash)
+    except (TypeError, ValueError) as exc:
+        raise DataPortabilityError("Evidence blob has an invalid content digest.", "INVALID_BLOB") from exc
+    legacy_key = f"blobs/{content_hash[:2]}/{content_hash[2:4]}/{content_hash}.txt"
+    if supplied_key is not None and supplied_key not in (canonical_key, legacy_key):
+        raise DataPortabilityError("Evidence blob has an invalid storage key.", "INVALID_BLOB")
+    return canonical_key
+
+
+def _check_blob_bytes(data: bytes, content_hash: str, byte_size: int) -> None:
+    if len(data) != byte_size or hashlib.sha256(data).hexdigest() != content_hash:
+        raise DataPortabilityError("Evidence blob bytes do not match its digest and size.", "INVALID_BLOB")
+
+
+def _portable_fact_value(record: dict[str, Any]) -> tuple[dict[str, object], str]:
+    value = record.get("value_json")
+    if value is None:
+        value = record.get("value", {})
+    if not isinstance(value, dict):
+        raise DataPortabilityError("Fact value must be a JSON object.", "INVALID_FACT_VALUE")
+    try:
+        _, digest = canonical_json_and_hash(value)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise DataPortabilityError("Fact value is not valid canonical JSON.", "INVALID_FACT_VALUE") from exc
+    supplied_digest = record.get("value_hash")
+    if supplied_digest not in (None, "") and supplied_digest != digest:
+        raise DataPortabilityError("Fact value does not match its digest.", "INVALID_FACT_DIGEST")
+    return value, digest
+
+
+def _validated_blobs(bundle: dict[str, Any]) -> dict[str, tuple[dict[str, Any], bytes | None]]:
+    validated_blobs: dict[str, tuple[dict[str, Any], bytes | None]] = {}
+    for blob in bundle.get("candidate_document_blobs") or []:
+        if not isinstance(blob, dict) or not isinstance(blob.get("content_hash"), str):
+            raise DataPortabilityError("Evidence blob is missing a content digest.", "INVALID_BLOB")
+        content_hash = blob["content_hash"]
+        _blob_storage_key(content_hash, blob.get("storage_key"))
+        byte_size = blob.get("byte_size")
+        media_type = blob.get("media_type", "text/plain")
+        if type(byte_size) is not int or byte_size <= 0:
+            raise DataPortabilityError("Evidence blob has an invalid size.", "INVALID_BLOB")
+        if not isinstance(media_type, str) or not 0 < len(media_type) <= 128:
+            raise DataPortabilityError("Evidence blob has an invalid media type.", "INVALID_BLOB")
+        if content_hash in validated_blobs:
+            raise DataPortabilityError("The bundle lists an evidence blob more than once.", "INVALID_BLOB")
+
+        # Newer exports include base64 for byte-for-byte fidelity. Legacy
+        # text-only exports use UTF-8; redundant text never overrides base64.
+        data = None
+        try:
+            if "content_base64" in blob:
+                data = base64.b64decode(blob["content_base64"], validate=True)
+            elif "content_text" in blob:
+                if not isinstance(blob["content_text"], str):
+                    raise TypeError("Expected text")
+                data = blob["content_text"].encode("utf-8")
+        except (binascii.Error, TypeError, ValueError) as exc:
+            raise DataPortabilityError("Evidence blob has invalid encoded content.", "INVALID_BLOB") from exc
+        if data is not None:
+            _check_blob_bytes(data, content_hash, byte_size)
+        validated_blobs[content_hash] = (blob, data)
+    return validated_blobs
+
+
+def export_dataset(session: Session, storage_root: Path | None = None) -> dict[str, Any]:
+    """Assemble application state, strip secrets, and package with a checksum manifest."""
     existing_tables = _get_existing_tables(session)
 
     # 1. Candidate Profile
@@ -338,26 +444,26 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
     # 12. Candidate Document Blobs
     blobs_rows = _safe_query_all(session, CandidateDocumentBlob, existing_tables)
     candidate_document_blobs = []
+    storage = _evidence_storage(storage_root)
     for b in blobs_rows:
+        canonical_key = _blob_storage_key(b.content_hash, b.storage_key)
+        try:
+            raw_blob_bytes = storage.read_bytes(b.storage_key)
+        except CandidateEvidenceError as exc:
+            raise DataPortabilityError("An evidence blob is unavailable for export.", "BLOB_UNAVAILABLE") from exc
+        _check_blob_bytes(raw_blob_bytes, b.content_hash, b.byte_size)
         blob_entry: dict[str, Any] = {
             "content_hash": b.content_hash,
-            "storage_key": b.storage_key,
+            "storage_key": canonical_key,
             "media_type": b.media_type,
             "byte_size": b.byte_size,
             "created_at": b.created_at.isoformat() if b.created_at else None,
+            "content_base64": base64.b64encode(raw_blob_bytes).decode("ascii"),
         }
-        if resolved_storage_root:
-            blob_path = resolved_storage_root / b.storage_key
-            if blob_path.exists():
-                try:
-                    raw_blob_bytes = blob_path.read_bytes()
-                    blob_entry["content_base64"] = base64.b64encode(raw_blob_bytes).decode("ascii")
-                    try:
-                        blob_entry["content_text"] = raw_blob_bytes.decode("utf-8")
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
+        try:
+            blob_entry["content_text"] = raw_blob_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
         candidate_document_blobs.append(blob_entry)
 
     # 13. Candidate Document Versions
@@ -515,6 +621,22 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
         for att in attempts_rows
     ]
 
+    interview_attempts = [
+        {
+            "id": attempt.id,
+            "question_id": attempt.question_id,
+            "question_text": attempt.question_text,
+            "category": attempt.category,
+            "role": attempt.role,
+            "job_posting_id": attempt.job_posting_id,
+            "candidate_answer": attempt.candidate_answer,
+            "evaluation": attempt.evaluation,
+            "duration_seconds": attempt.duration_seconds,
+            "created_at": attempt.created_at.isoformat(),
+        }
+        for attempt in session.scalars(select(InterviewAttempt).order_by(InterviewAttempt.id))
+    ] if "interview_attempts" in existing_tables else []
+
     # 21. Audit Events
     audit_rows = _safe_query_all(session, AuditEvent, existing_tables)
     audit_events = [
@@ -552,6 +674,7 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
         "application_status_history": app_history,
         "submission_plans": submission_plans,
         "application_attempts": application_attempts,
+        "interview_attempts": interview_attempts,
         "audit_events": audit_events,
     }
 
@@ -584,6 +707,7 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
         "application_status_history": len(app_history),
         "submission_plans": len(submission_plans),
         "application_attempts": len(application_attempts),
+        "interview_attempts": len(interview_attempts),
         "audit_events": len(audit_events),
     }
 
@@ -599,9 +723,91 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
     return cleaned_body
 
 
-def preview_import_dataset(session: Session, bundle: dict[str, Any]) -> dict[str, Any]:
-    """Validate manifest and evaluate collision counts against current database."""
+_PREVIEW_KEY = token_bytes(32)
+type DestinationRows = dict[tuple[type[Base], str | int], Base]
+
+
+def _destination_row_digest(row: Base) -> str:
+    fields = {attribute.key: getattr(row, attribute.key) for attribute in inspect(type(row)).column_attrs}
+    entry = json.dumps(fields, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(entry.encode("utf-8")).hexdigest()
+
+
+def _preserve_application_overlap(row: Base) -> bool:
+    if isinstance(row, TrackedApplication):
+        return (
+            row.status in {
+                ApplicationStatus.APPLIED.value,
+                ApplicationStatus.INTERVIEWING.value,
+                ApplicationStatus.OFFER_RECEIVED.value,
+                ApplicationStatus.REJECTED.value,
+                ApplicationStatus.WITHDRAWN.value,
+                ApplicationStatus.ARCHIVED.value,
+            }
+            or row.applied_at is not None
+            or row.submitted_resume_snapshot is not None
+            or row.submitted_cover_letter_snapshot is not None
+            or row.submitted_resume_sha256 is not None
+            or row.submitted_cover_letter_sha256 is not None
+            or row.approved_submission_plan_id is not None
+        )
+    if isinstance(row, ApplicationAttempt):
+        return (
+            row.completed_at is not None
+            or row.simulated_receipt is not None
+            or row.status in {"COMPLETED", "SIMULATED_SUCCESS", "SIMULATED_FAILURE"}
+        )
+    # Submission plans freeze their packet when created. Both their packet and
+    # append-only history events must retain their local identity and contents.
+    return isinstance(row, (ApplicationStatusHistory, SubmissionPlanModel))
+
+
+def _archive_differs_from_application_record(row: Base, record: dict[str, Any]) -> bool:
+    for attribute in inspect(type(row)).column_attrs:
+        name = attribute.key
+        if name not in record or name in {"version", "updated_at"}:
+            continue
+        current = getattr(row, name)
+        archived = record[name]
+        if isinstance(current, datetime):
+            parsed = _parse_dt(archived)
+            if parsed is not None:
+                archived = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+            if current.tzinfo is None:
+                current = current.replace(tzinfo=timezone.utc)
+        if current != archived:
+            return True
+    return False
+
+
+def _preview_import_dataset(
+    session: Session, bundle: dict[str, Any], *, lock_rows: bool = False,
+) -> tuple[dict[str, Any], DestinationRows]:
     preview = validate_import_bundle_manifest(bundle)
+    manifest_checksum = bundle["manifest"].get("checksum_sha256") or ""
+    integrity_warnings = []
+    if preview.is_valid:
+        try:
+            _validated_blobs(bundle)
+        except DataPortabilityError as exc:
+            integrity_warnings.append(exc.message)
+        for index, record in enumerate(bundle.get("candidate_facts") or []):
+            if not isinstance(record, dict):
+                continue
+            try:
+                _portable_fact_value(record)
+            except DataPortabilityError as exc:
+                integrity_warnings.append(f"candidate_facts[{index}]: {exc.message}")
+    if not preview.is_valid or integrity_warnings:
+        return {
+            "is_valid": False,
+            "format_version": preview.format_version,
+            "checksum_verified": preview.checksum_verified,
+            "new_counts": preview.new_counts,
+            "collision_counts": {},
+            "warnings": [*preview.warnings, *integrity_warnings],
+            "preview_token": compute_preview_token(manifest_checksum, {}, preview.new_counts, {}, key=_PREVIEW_KEY),
+        }, {}
     existing_tables = _get_existing_tables(session)
 
     collisions: dict[str, int] = {
@@ -625,23 +831,86 @@ def preview_import_dataset(session: Session, bundle: dict[str, Any]) -> dict[str
         "application_status_history": 0,
         "submission_plans": 0,
         "application_attempts": 0,
+        "interview_attempts": 0,
         "audit_events": 0,
     }
 
-    if "candidate_profiles" in existing_tables:
-        existing_profile = session.get(CandidateProfile, "default")
-        if existing_profile and bundle.get("candidate_profile"):
-            collisions["candidate_profile"] = 1
+    destination_rows: DestinationRows = {}
+    fingerprints: dict[str, dict[str, str]] = {}
+    if (
+        lock_rows
+        and bundle.get("candidate_document_blobs")
+        and "candidate_document_blobs" in existing_tables
+        and "candidate_evidence_storage_usage" in existing_tables
+    ):
+        # Match the upload lock order before taking any document or blob locks.
+        usage = session.get(CandidateEvidenceStorageUsage, 1, populate_existing=True, with_for_update=True)
+        if usage is not None:
+            destination_rows[CandidateEvidenceStorageUsage, 1] = usage
 
-    if "user_settings" in existing_tables:
-        existing_settings = session.get(UserSettingsModel, "default")
-        if existing_settings and bundle.get("user_settings"):
-            collisions["user_settings"] = 1
+    def capture(collection: str, model: type[Base], primary_key: str | int) -> None:
+        # PostgreSQL FOR NO KEY UPDATE allows ordinary foreign-key checks while
+        # protecting the captured row against concurrent writes.
+        lock = {"key_share": True} if lock_rows else None
+        row = session.get(model, primary_key, populate_existing=True, with_for_update=lock)
+        if row is not None:
+            destination_rows[model, primary_key] = row
+            fingerprints.setdefault(collection, {})[str(primary_key)] = _destination_row_digest(row)
+            collisions[collection] += 1
 
-    if "compensation_preferences" in existing_tables:
-        existing_comp_pref = session.get(CompensationPreference, 1)
-        if existing_comp_pref and bundle.get("compensation_preferences"):
-            collisions["compensation_preferences"] = 1
+    for collection, model, primary_key in (
+        ("candidate_profile", CandidateProfile, "default"),
+        ("user_settings", UserSettingsModel, "default"),
+        ("compensation_preferences", CompensationPreference, 1),
+    ):
+        if model.__tablename__ in existing_tables and bundle.get(collection):
+            capture(collection, model, primary_key)
+
+    validation_warnings: list[str] = []
+    if isinstance(bundle.get("candidate_profile"), dict):
+        try:
+            ProfileUpdateRequest.model_validate(bundle["candidate_profile"])
+        except ValidationError:
+            validation_warnings.append("Candidate profile contains an invalid field.")
+    snapshots = bundle.get("job_posting_snapshots")
+    if isinstance(snapshots, list):
+        for index, snapshot in enumerate(snapshots):
+            if not isinstance(snapshot, dict):
+                continue
+            for field_name in ("canonical_url", "apply_url"):
+                try:
+                    validate_reference_url(snapshot.get(field_name), field_name)
+                except InvalidJobIntakeError:
+                    validation_warnings.append(f"job_posting_snapshots[{index}] contains an invalid {field_name}.")
+
+    interview_attempts = bundle.get("interview_attempts")
+    if isinstance(interview_attempts, list) and interview_attempts:
+        if "interview_attempts" not in existing_tables:
+            validation_warnings.append("Interview history requires a migrated destination workspace.")
+        else:
+            job_postings = bundle.get("job_postings")
+            bundled_job_ids = {
+                record["id"] for record in job_postings
+                if isinstance(record, dict) and isinstance(record.get("id"), str)
+            } if isinstance(job_postings, list) else set()
+            seen_attempt_ids: set[str] = set()
+            for index, record in enumerate(interview_attempts):
+                try:
+                    attempt = PortableInterviewAttempt.model_validate(record)
+                except ValidationError:
+                    validation_warnings.append(f"interview_attempts[{index}] contains invalid interview history.")
+                    continue
+                job_id = attempt.job_posting_id
+                if (
+                    attempt.id in seen_attempt_ids
+                    or attempt.evaluation.question_id != attempt.question_id
+                    or (job_id is not None and job_id not in bundled_job_ids and session.get(JobPosting, job_id) is None)
+                ):
+                    validation_warnings.append(f"interview_attempts[{index}] has a duplicate ID or mismatched reference.")
+                    continue
+                seen_attempt_ids.add(attempt.id)
+            for attempt_id in sorted(seen_attempt_ids):
+                capture("interview_attempts", InterviewAttempt, attempt_id)
 
     # Check list collections
     collection_model_map = [
@@ -665,36 +934,92 @@ def preview_import_dataset(session: Session, bundle: dict[str, Any]) -> dict[str
         ("audit_events", AuditEvent, "id"),
     ]
 
+    protected_conflicts: list[str] = []
     for key, model_cls, id_field in collection_model_map:
         if model_cls.__tablename__ not in existing_tables:
             continue
-        items = bundle.get(key) or []
-        for item in items:
-            if isinstance(item, dict):
-                pk = item.get(id_field)
-                if pk is not None and session.get(model_cls, pk):
-                    collisions[key] += 1
+        id_type = inspect(model_cls).primary_key[0].type.python_type
+        records = {
+            item[id_field]: item for item in bundle.get(key) or []
+            if isinstance(item, dict) and type(item.get(id_field)) is id_type and item[id_field]
+        }
+        protected_count = 0
+        for primary_key, record in sorted(records.items()):
+            capture(key, model_cls, primary_key)
+            row = destination_rows.get((model_cls, primary_key))
+            if row is not None and _preserve_application_overlap(row) and _archive_differs_from_application_record(row, record):
+                protected_count += 1
+        if protected_count:
+            label = key.replace("_", " ")
+            noun = "record" if protected_count == 1 else "records"
+            protected_conflicts.append(f"The destination will preserve {protected_count} conflicting {noun} in {label}.")
 
-    # Compute deterministic preview token
-    manifest = bundle.get("manifest") or {}
-    actual_checksum = manifest.get("checksum_sha256") or ""
-    preview_token = compute_preview_token(actual_checksum, collisions, preview.new_counts)
+    preview_token = compute_preview_token(
+        manifest_checksum, collisions, preview.new_counts, fingerprints, key=_PREVIEW_KEY,
+    )
 
     return {
-        "is_valid": preview.is_valid,
+        "is_valid": preview.is_valid and not validation_warnings,
         "format_version": preview.format_version,
         "checksum_verified": preview.checksum_verified,
         "new_counts": preview.new_counts,
         "collision_counts": collisions,
-        "warnings": preview.warnings,
+        "warnings": preview.warnings + validation_warnings + protected_conflicts,
         "preview_token": preview_token,
-    }
+    }, destination_rows
+
+
+def preview_import_dataset(session: Session, bundle: dict[str, Any]) -> dict[str, Any]:
+    """Validate and report collisions without changing the workspace."""
+    preview, _ = _preview_import_dataset(session, bundle)
+    return preview
+
+
+def _import_database_error(exc: DBAPIError) -> DataPortabilityError:
+    if (
+        getattr(exc.orig, "sqlstate", None) in {"23505", "40001", "40P01", "55P03"}
+        or getattr(exc.orig, "sqlite_errorcode", None) in {
+            sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY, sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+        }
+    ):
+        return DataPortabilityError(
+            "IMPORT_CONFLICT: The workspace changed during the import or has conflicting IDs. Review a new preview.",
+            "IMPORT_CONFLICT",
+        )
+    return DataPortabilityError("IMPORT_FAILED: Database transaction rolled back.", "IMPORT_FAILED")
+
+
+def _advance_imported_serial_ids(
+    session: Session,
+    model: type[CompensationPreferenceAudit] | type[ApplicationStatusHistory],
+    inserted_ids: list[int],
+) -> None:
+    if not inserted_ids or session.get_bind().dialect.name != "postgresql":
+        return
+    table = model.__tablename__
+    # INSERT takes a conflicting table lock before calling nextval. Serialize
+    # that call against the high-water update and the imported rows' insertion.
+    session.execute(text(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"))
+    session.execute(
+        text(
+            """
+            WITH target AS (
+                SELECT CAST(pg_catalog.pg_get_serial_sequence(:table, 'id') AS regclass) AS id_sequence
+            )
+            SELECT pg_catalog.setval(id_sequence, :maximum)
+            FROM target
+            WHERE COALESCE(pg_catalog.pg_sequence_last_value(id_sequence), 0) < :maximum
+            """
+        ),
+        {"table": table, "maximum": max(inserted_ids)},
+    )
 
 
 def commit_import_dataset(
     session: Session,
     bundle: dict[str, Any],
-    preview_token: str | None = None,
+    *,
+    preview_token: str,
     overwrite_existing: bool = False,
     storage_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -704,7 +1029,11 @@ def commit_import_dataset(
     Binds preview_token to guarantee no unexpected state changes.
     Restores entities in strict topological dependency order.
     """
-    preview = preview_import_dataset(session, bundle)
+    try:
+        preview, destination_rows = _preview_import_dataset(session, bundle, lock_rows=True)
+    except DBAPIError as exc:
+        session.rollback()
+        raise _import_database_error(exc) from exc
     if not preview["is_valid"]:
         msg = "; ".join(preview["warnings"]) if preview["warnings"] else "Invalid import bundle"
         raise DataPortabilityError(f"IMPORT_VALIDATION_FAILED: {msg}", "INVALID_BUNDLE")
@@ -712,17 +1041,18 @@ def commit_import_dataset(
         raise DataPortabilityError("CHECKSUM_MISMATCH: Bundle checksum verification failed", "CHECKSUM_MISMATCH")
 
     # Preview token verification
-    if preview_token is not None and preview_token != preview["preview_token"]:
+    if not hmac.compare_digest(
+        preview_token.encode("utf-8"), preview["preview_token"].encode("utf-8"),
+    ):
         raise DataPortabilityError(
             "PREVIEW_TOKEN_MISMATCH: The import payload or database state has changed since preview.",
             "PREVIEW_TOKEN_MISMATCH",
         )
 
-    resolved_storage_root: Path | None = storage_root
-    if resolved_storage_root is None:
-        env_settings = evidence_settings_from_environment()
-        if env_settings is not None:
-            resolved_storage_root = env_settings.storage_root
+    storage = _evidence_storage(storage_root)
+    incoming_blobs = _validated_blobs(bundle)
+    pending_blob_bytes: list[bytes] = []
+    staged_blobs: list[StagedContent] = []
 
     # Discover tables prior to entering nested savepoint/transaction
     existing_tables = _get_existing_tables(session)
@@ -748,18 +1078,30 @@ def commit_import_dataset(
         "application_status_history": 0,
         "submission_plans": 0,
         "application_attempts": 0,
+        "interview_attempts": 0,
         "audit_events": 0,
     }
 
+    def existing_row[Model: Base](model: type[Model], primary_key: str | int) -> Model | None:
+        # A row that was absent at the locked check stays an insert. A
+        # competing insert will fail the constraint before any blob publishes.
+        return cast(Model | None, destination_rows.get((model, primary_key)))
+
+    incoming_apps = bundle.get("tracked_applications") or []
     try:
         with session.begin_nested() if session.in_transaction() else session.begin():
+            if overwrite_existing:
+                for (model, _), existing in destination_rows.items():
+                    if model is TrackedApplication and not _preserve_application_overlap(existing):
+                        update_current_application(session, cast(TrackedApplication, existing))
+
             # 1. Job Sources
             if "job_sources" in existing_tables:
                 incoming_sources = bundle.get("job_sources") or []
                 for s in incoming_sources:
                     if not isinstance(s, dict) or not s.get("source_name"):
                         continue
-                    existing_src = session.get(JobSource, s["source_name"])
+                    existing_src = existing_row(JobSource, s["source_name"])
                     if existing_src is not None:
                         if overwrite_existing:
                             existing_src.display_name = s.get("display_name", existing_src.display_name)
@@ -790,7 +1132,7 @@ def commit_import_dataset(
                 for sub in incoming_subs:
                     if not isinstance(sub, dict) or not sub.get("id"):
                         continue
-                    existing_sub = session.get(EmployerSubscription, sub["id"])
+                    existing_sub = existing_row(EmployerSubscription, sub["id"])
                     if existing_sub is not None:
                         if overwrite_existing:
                             existing_sub.source_name = sub.get("source_name", existing_sub.source_name)
@@ -815,7 +1157,7 @@ def commit_import_dataset(
                 for r in incoming_runs:
                     if not isinstance(r, dict) or not r.get("id"):
                         continue
-                    existing_run = session.get(DiscoveryRun, r["id"])
+                    existing_run = existing_row(DiscoveryRun, r["id"])
                     if existing_run is not None:
                         if overwrite_existing:
                             existing_run.status = r.get("status", existing_run.status)
@@ -857,7 +1199,7 @@ def commit_import_dataset(
                 for p in incoming_postings:
                     if not isinstance(p, dict) or not p.get("id"):
                         continue
-                    existing_posting = session.get(JobPosting, p["id"])
+                    existing_posting = existing_row(JobPosting, p["id"])
                     if existing_posting is not None:
                         if overwrite_existing:
                             existing_posting.subscription_id = p.get("subscription_id", existing_posting.subscription_id)
@@ -891,7 +1233,7 @@ def commit_import_dataset(
                 for sn in incoming_snapshots:
                     if not isinstance(sn, dict) or not sn.get("id"):
                         continue
-                    existing_sn = session.get(JobPostingSnapshot, sn["id"])
+                    existing_sn = existing_row(JobPostingSnapshot, sn["id"])
                     if existing_sn is not None:
                         if overwrite_existing:
                             existing_sn.title = sn.get("title", existing_sn.title)
@@ -944,7 +1286,7 @@ def commit_import_dataset(
                 incoming_comp = bundle.get("compensation_preferences") or []
                 if incoming_comp and isinstance(incoming_comp, list):
                     pref_data = incoming_comp[0]
-                    existing_cp = session.get(CompensationPreference, 1)
+                    existing_cp = existing_row(CompensationPreference, 1)
                     if existing_cp is not None:
                         if overwrite_existing:
                             existing_cp.amount = _parse_dec(pref_data.get("amount")) or existing_cp.amount
@@ -966,10 +1308,11 @@ def commit_import_dataset(
             # 7. Compensation Preference Audits
             if "compensation_preference_audits" in existing_tables:
                 incoming_audits = bundle.get("compensation_preference_audits") or []
+                new_audit_ids = []
                 for a in incoming_audits:
                     if not isinstance(a, dict) or not a.get("id"):
                         continue
-                    existing_audit = session.get(CompensationPreferenceAudit, a["id"])
+                    existing_audit = existing_row(CompensationPreferenceAudit, a["id"])
                     if existing_audit is not None:
                         if overwrite_existing:
                             existing_audit.previous_amount = _parse_dec(a.get("previous_amount")) or existing_audit.previous_amount
@@ -994,7 +1337,9 @@ def commit_import_dataset(
                             changed_at=_parse_dt(a.get("changed_at")) or datetime.now(timezone.utc),
                         )
                         session.add(new_audit)
+                        new_audit_ids.append(new_audit.id)
                         restored_counts["compensation_preference_audits"] += 1
+                _advance_imported_serial_ids(session, CompensationPreferenceAudit, new_audit_ids)
 
             # 8. Compensation Assessments
             if "compensation_assessments" in existing_tables:
@@ -1002,36 +1347,53 @@ def commit_import_dataset(
                 for ca in incoming_assessments:
                     if not isinstance(ca, dict) or not ca.get("id"):
                         continue
-                    existing_ca = session.get(CompensationAssessment, ca["id"])
+                    existing_ca = existing_row(CompensationAssessment, ca["id"])
+                    if existing_ca is not None and (
+                        not overwrite_existing
+                        or existing_ca.evidence_verification_state == EvidenceVerificationState.VERIFIED.value
+                    ):
+                        continue
+                    current_status = existing_ca.reported_status if existing_ca is not None else "UNKNOWN"
+                    reported_status = ReportedCompensationStatus(ca.get("source_status", current_status))
+                    threshold = _parse_dec(ca.get("threshold_amount"))
+                    if threshold is None:
+                        threshold = existing_ca.threshold_amount if existing_ca is not None else Decimal("0.00")
+                    # A JSON checksum verifies integrity only. Verification belongs
+                    # to the workspace that evaluated the underlying evidence.
+                    decision = assess_compensation(
+                        CompensationEvidence(
+                            reported_status=reported_status,
+                            verification_state=EvidenceVerificationState.UNVERIFIED,
+                        ),
+                        threshold,
+                    )
                     if existing_ca is not None:
-                        if overwrite_existing:
-                            existing_ca.job_reference = ca.get("job_reference", existing_ca.job_reference)
-                            existing_ca.reported_status = ca.get("source_status", existing_ca.reported_status)
-                            existing_ca.evidence_verification_state = ca.get("evidence_verification_state", existing_ca.evidence_verification_state)
-                            existing_ca.source_amount = _parse_dec(ca.get("source_amount"))
-                            existing_ca.source_minimum = _parse_dec(ca.get("source_minimum"))
-                            existing_ca.source_maximum = _parse_dec(ca.get("source_maximum"))
-                            existing_ca.source_currency = ca.get("source_currency")
-                            existing_ca.source_period = ca.get("source_period", existing_ca.source_period)
-                            existing_ca.source_recurring = ca.get("source_recurring")
-                            existing_ca.evidence_reference = ca.get("evidence_reference")
-                            existing_ca.threshold_amount = _parse_dec(ca.get("threshold_amount")) or existing_ca.threshold_amount
-                            existing_ca.threshold_currency = ca.get("threshold_currency", existing_ca.threshold_currency)
-                            existing_ca.threshold_period = ca.get("threshold_period", existing_ca.threshold_period)
-                            existing_ca.threshold_version = ca.get("threshold_version", existing_ca.threshold_version)
-                            existing_ca.normalized_minimum_annual = _parse_dec(ca.get("normalized_minimum_annual"))
-                            existing_ca.normalized_maximum_annual = _parse_dec(ca.get("normalized_maximum_annual"))
-                            existing_ca.conversion_basis = ca.get("conversion_basis")
-                            existing_ca.outcome = ca.get("outcome", existing_ca.outcome)
-                            existing_ca.reason_code = ca.get("reason_code", existing_ca.reason_code)
-                            existing_ca.explanation = ca.get("explanation", existing_ca.explanation)
-                            restored_counts["compensation_assessments"] += 1
+                        existing_ca.job_reference = ca.get("job_reference", existing_ca.job_reference)
+                        existing_ca.reported_status = reported_status.value
+                        existing_ca.evidence_verification_state = decision.verification_state.value
+                        existing_ca.source_amount = _parse_dec(ca.get("source_amount"))
+                        existing_ca.source_minimum = _parse_dec(ca.get("source_minimum"))
+                        existing_ca.source_maximum = _parse_dec(ca.get("source_maximum"))
+                        existing_ca.source_currency = ca.get("source_currency")
+                        existing_ca.source_period = ca.get("source_period", existing_ca.source_period)
+                        existing_ca.source_recurring = ca.get("source_recurring")
+                        existing_ca.evidence_reference = ca.get("evidence_reference")
+                        existing_ca.threshold_amount = decision.threshold_amount
+                        existing_ca.threshold_currency = ca.get("threshold_currency", existing_ca.threshold_currency)
+                        existing_ca.threshold_period = ca.get("threshold_period", existing_ca.threshold_period)
+                        existing_ca.threshold_version = ca.get("threshold_version", existing_ca.threshold_version)
+                        existing_ca.normalized_minimum_annual = decision.normalized_minimum_annual
+                        existing_ca.normalized_maximum_annual = decision.normalized_maximum_annual
+                        existing_ca.conversion_basis = decision.conversion_basis
+                        existing_ca.outcome = decision.outcome
+                        existing_ca.reason_code = decision.reason_code
+                        existing_ca.explanation = decision.explanation
                     else:
                         new_ca = CompensationAssessment(
                             id=ca["id"],
                             job_reference=ca["job_reference"],
-                            reported_status=ca.get("source_status", "UNKNOWN"),
-                            evidence_verification_state=ca.get("evidence_verification_state", "UNVERIFIED"),
+                            reported_status=reported_status.value,
+                            evidence_verification_state=decision.verification_state.value,
                             source_amount=_parse_dec(ca.get("source_amount")),
                             source_minimum=_parse_dec(ca.get("source_minimum")),
                             source_maximum=_parse_dec(ca.get("source_maximum")),
@@ -1039,20 +1401,20 @@ def commit_import_dataset(
                             source_period=ca.get("source_period", "UNKNOWN"),
                             source_recurring=ca.get("source_recurring"),
                             evidence_reference=ca.get("evidence_reference"),
-                            threshold_amount=_parse_dec(ca.get("threshold_amount")) or Decimal("0.00"),
+                            threshold_amount=decision.threshold_amount,
                             threshold_currency=ca.get("threshold_currency", "INR"),
                             threshold_period=ca.get("threshold_period", "YEAR"),
                             threshold_version=ca.get("threshold_version", 1),
-                            normalized_minimum_annual=_parse_dec(ca.get("normalized_minimum_annual")),
-                            normalized_maximum_annual=_parse_dec(ca.get("normalized_maximum_annual")),
-                            conversion_basis=ca.get("conversion_basis"),
-                            outcome=ca.get("outcome", "REVIEW_REQUIRED"),
-                            reason_code=ca.get("reason_code", "ASSESSMENT_IMPORTED"),
-                            explanation=ca.get("explanation", ""),
+                            normalized_minimum_annual=decision.normalized_minimum_annual,
+                            normalized_maximum_annual=decision.normalized_maximum_annual,
+                            conversion_basis=decision.conversion_basis,
+                            outcome=decision.outcome,
+                            reason_code=decision.reason_code,
+                            explanation=decision.explanation,
                             created_at=_parse_dt(ca.get("created_at")) or datetime.now(timezone.utc),
                         )
                         session.add(new_ca)
-                        restored_counts["compensation_assessments"] += 1
+                    restored_counts["compensation_assessments"] += 1
 
             # 9. Candidate Documents
             if "candidate_documents" in existing_tables:
@@ -1060,7 +1422,7 @@ def commit_import_dataset(
                 for d in incoming_docs:
                     if not isinstance(d, dict) or not d.get("id"):
                         continue
-                    existing_d = session.get(CandidateDocument, d["id"])
+                    existing_d = existing_row(CandidateDocument, d["id"])
                     if existing_d is not None:
                         if overwrite_existing:
                             existing_d.display_name = d.get("display_name", existing_d.display_name)
@@ -1079,62 +1441,57 @@ def commit_import_dataset(
                         restored_counts["candidate_documents"] += 1
 
             # 10. Candidate Document Blobs
-            if "candidate_document_blobs" in existing_tables:
-                incoming_blobs = bundle.get("candidate_document_blobs") or []
-                total_blob_bytes = 0
-                for b in incoming_blobs:
-                    if not isinstance(b, dict) or not b.get("content_hash"):
+            if incoming_blobs and "candidate_document_blobs" in existing_tables:
+                usage = existing_row(CandidateEvidenceStorageUsage, 1)
+                for h, (blob, data) in incoming_blobs.items():
+                    existing_blob = existing_row(CandidateDocumentBlob, h)
+                    byte_size = blob["byte_size"]
+                    canonical_key = storage_key_for_hash(h)
+                    old_key = existing_blob.storage_key if existing_blob else blob.get("storage_key") or canonical_key
+                    _blob_storage_key(h, old_key)
+                    if existing_blob is not None and not overwrite_existing and old_key != canonical_key:
+                        storage.verify(old_key, h, byte_size)
                         continue
-                    h = b["content_hash"]
-                    existing_blob = session.get(CandidateDocumentBlob, h)
-                    byte_sz = b.get("byte_size", 0)
-                    total_blob_bytes += byte_sz
+                    if data is None:
+                        # A metadata-only legacy backup is usable if the verified bytes still exist locally.
+                        if old_key == canonical_key:
+                            storage.verify(old_key, h, byte_size)
+                        else:
+                            data = storage.read_bytes(old_key)
+                            _check_blob_bytes(data, h, byte_size)
+                    if data is not None:
+                        pending_blob_bytes.append(data)
+
                     if existing_blob is not None:
                         if overwrite_existing:
-                            existing_blob.storage_key = b.get("storage_key", existing_blob.storage_key)
-                            existing_blob.media_type = b.get("media_type", existing_blob.media_type)
-                            existing_blob.byte_size = byte_sz
+                            existing_blob.storage_key = canonical_key
+                            existing_blob.media_type = blob.get("media_type", existing_blob.media_type)
+                            existing_blob.byte_size = byte_size
                             restored_counts["candidate_document_blobs"] += 1
                     else:
                         new_blob = CandidateDocumentBlob(
                             content_hash=h,
-                            storage_key=b.get("storage_key", f"blobs/{h[:2]}/{h[2:4]}/{h}.txt"),
-                            media_type=b.get("media_type", "text/plain"),
-                            byte_size=byte_sz,
-                            created_at=_parse_dt(b.get("created_at")) or datetime.now(timezone.utc),
+                            storage_key=canonical_key,
+                            media_type=blob.get("media_type", "text/plain"),
+                            byte_size=byte_size,
+                            created_at=_parse_dt(blob.get("created_at")) or datetime.now(timezone.utc),
                         )
                         session.add(new_blob)
                         restored_counts["candidate_document_blobs"] += 1
 
-                    # If physical content was packaged and storage root exists, restore on disk
-                    if resolved_storage_root:
-                        target_path = resolved_storage_root / b.get("storage_key", f"blobs/{h[:2]}/{h[2:4]}/{h}.txt")
-                        target_path.parent.mkdir(parents=True, exist_ok=True)
-                        if "content_base64" in b:
-                            if not target_path.exists() or overwrite_existing:
-                                raw_bytes = base64.b64decode(b["content_base64"])
-                                target_path.write_bytes(raw_bytes)
-                        elif "content_text" in b:
-                            if not target_path.exists() or overwrite_existing:
-                                target_path.write_text(b["content_text"], encoding="utf-8")
-
-                # Update CandidateEvidenceStorageUsage if usage table exists
                 if "candidate_evidence_storage_usage" in existing_tables:
-                    usage = session.get(CandidateEvidenceStorageUsage, 1)
+                    merged_bytes = session.scalar(select(func.sum(CandidateDocumentBlob.byte_size))) or 0
+                    reserved_bytes = usage.reserved_bytes if usage else 0
+                    if merged_bytes + reserved_bytes > storage.settings.max_total_bytes:
+                        raise DataPortabilityError("The restore would exceed available evidence storage.", "STORAGE_LIMIT")
                     if usage is not None:
-                        usage.committed_bytes = total_blob_bytes
-                    elif total_blob_bytes > 0:
-                        try:
-                            session.add(
-                                CandidateEvidenceStorageUsage(
-                                    id=1,
-                                    committed_bytes=total_blob_bytes,
-                                    reserved_bytes=0,
-                                    version=1,
-                                )
-                            )
-                        except Exception:
-                            pass
+                        if usage.committed_bytes != merged_bytes:
+                            usage.committed_bytes = merged_bytes
+                            usage.version += 1
+                    else:
+                        session.add(CandidateEvidenceStorageUsage(
+                            id=1, committed_bytes=merged_bytes, reserved_bytes=0, version=1,
+                        ))
 
             # 11. Candidate Document Versions
             if "candidate_document_versions" in existing_tables:
@@ -1142,7 +1499,7 @@ def commit_import_dataset(
                 for v in incoming_versions:
                     if not isinstance(v, dict) or not v.get("id"):
                         continue
-                    existing_v = session.get(CandidateDocumentVersion, v["id"])
+                    existing_v = existing_row(CandidateDocumentVersion, v["id"])
                     if existing_v is not None:
                         if overwrite_existing:
                             existing_v.document_id = v.get("document_id", existing_v.document_id)
@@ -1177,19 +1534,19 @@ def commit_import_dataset(
                 for f in incoming_facts:
                     if not isinstance(f, dict) or not f.get("id"):
                         continue
-                    v_hash = f.get("value_hash")
-                    val = f.get("value_json") if f.get("value_json") is not None else f.get("value", {})
-                    if not v_hash:
-                        _, v_hash = canonical_json_and_hash(val or {})
-                    existing_f = session.get(CandidateFact, f["id"])
-                    supersedes_mapping[f["id"]] = f.get("supersedes_fact_id")
+                    val, v_hash = _portable_fact_value(f)
+                    existing_f = existing_row(CandidateFact, f["id"])
                     if existing_f is not None:
-                        if overwrite_existing:
-                            existing_f.fact_type = f.get("fact_type", existing_f.fact_type)
-                            existing_f.value_json = val
-                            existing_f.value_hash = v_hash
-                            existing_f.verification_state = f.get("verification_state", existing_f.verification_state)
-                            restored_counts["candidate_facts"] += 1
+                        if not overwrite_existing or existing_f.verification_state in {
+                            FactVerificationState.CONFLICTED.value,
+                            FactVerificationState.REJECTED.value,
+                            FactVerificationState.SUPERSEDED.value,
+                        }:
+                            continue
+                        existing_f.fact_type = f.get("fact_type", existing_f.fact_type)
+                        existing_f.value_json = val
+                        existing_f.value_hash = v_hash
+                        existing_f.verification_state = f.get("verification_state", existing_f.verification_state)
                     else:
                         new_fact = CandidateFact(
                             id=f["id"],
@@ -1201,7 +1558,8 @@ def commit_import_dataset(
                             created_at=_parse_dt(f.get("created_at")) or datetime.now(timezone.utc),
                         )
                         session.add(new_fact)
-                        restored_counts["candidate_facts"] += 1
+                    supersedes_mapping[f["id"]] = f.get("supersedes_fact_id")
+                    restored_counts["candidate_facts"] += 1
 
                 # Second pass: wire supersedes_fact_id
                 for fid, super_id in supersedes_mapping.items():
@@ -1216,7 +1574,7 @@ def commit_import_dataset(
                 for ev in incoming_evidence:
                     if not isinstance(ev, dict) or not ev.get("id"):
                         continue
-                    existing_ev = session.get(CandidateFactEvidence, ev["id"])
+                    existing_ev = existing_row(CandidateFactEvidence, ev["id"])
                     if existing_ev is not None:
                         if overwrite_existing:
                             existing_ev.fact_id = ev.get("fact_id", existing_ev.fact_id)
@@ -1246,16 +1604,24 @@ def commit_import_dataset(
                 for a in incoming_answers:
                     if not isinstance(a, dict) or not a.get("id"):
                         continue
-                    existing_a = session.get(AnswerBankItem, a["id"])
+                    existing_a = existing_row(AnswerBankItem, a["id"])
+                    archived = a.get("is_revoked") is True
+                    consent = a.get("reuse_consent") is True and not archived
                     if existing_a is not None:
-                        if overwrite_existing:
-                            existing_a.question = a.get("question", existing_a.question)
-                            existing_a.answer = a.get("answer", existing_a.answer)
+                        if overwrite_existing and not existing_a.is_revoked:
+                            fact_ids = a.get("fact_ids", existing_a.fact_ids)
+                            same_content = (
+                                existing_a.question == a["question"]
+                                and existing_a.answer == a["answer"]
+                                and existing_a.fact_ids == fact_ids
+                            )
+                            existing_a.question = a["question"]
+                            existing_a.answer = a["answer"]
                             existing_a.category = a.get("category", existing_a.category)
-                            existing_a.fact_ids = a.get("fact_ids", existing_a.fact_ids)
-                            existing_a.reuse_consent = a.get("reuse_consent", False)
-                            existing_a.is_revoked = a.get("is_revoked", existing_a.is_revoked)
-                            existing_a.version = a.get("version", existing_a.version)
+                            existing_a.fact_ids = fact_ids
+                            existing_a.reuse_consent = existing_a.reuse_consent and consent and same_content
+                            existing_a.is_revoked = archived
+                            existing_a.version += 1
                             restored_counts["answer_bank_items"] += 1
                     else:
                         new_item = AnswerBankItem(
@@ -1264,9 +1630,9 @@ def commit_import_dataset(
                             answer=a["answer"],
                             category=a.get("category", "general"),
                             fact_ids=a.get("fact_ids", []),
-                            reuse_consent=a.get("reuse_consent", False),
+                            reuse_consent=consent,
                             version=a.get("version", 1),
-                            is_revoked=a.get("is_revoked", False),
+                            is_revoked=archived,
                             created_at=_parse_dt(a.get("created_at")) or datetime.now(timezone.utc),
                         )
                         session.add(new_item)
@@ -1276,9 +1642,12 @@ def commit_import_dataset(
             if "candidate_profiles" in existing_tables:
                 prof_data = bundle.get("candidate_profile")
                 if prof_data and isinstance(prof_data, dict):
-                    existing_p = session.get(CandidateProfile, "default")
+                    existing_p = existing_row(CandidateProfile, "default")
                     if existing_p is None:
-                        # Clean instance with no default profile
+                        # Reserve the singleton as an insert; never overwrite a
+                        # concurrent profile creation that was absent at preview.
+                        session.add(CandidateProfile(id="default"))
+                        session.flush()
                         profile_service.update_profile(session, prof_data)
                         restored_counts["candidate_profile"] = 1
                     elif overwrite_existing:
@@ -1292,7 +1661,7 @@ def commit_import_dataset(
             if "user_settings" in existing_tables:
                 settings_data = bundle.get("user_settings")
                 if settings_data and isinstance(settings_data, dict):
-                    existing_s = session.get(UserSettingsModel, "default")
+                    existing_s = existing_row(UserSettingsModel, "default")
                     if existing_s is None:
                         # Clean instance with no settings row
                         existing_s = UserSettingsModel(id="default")
@@ -1307,6 +1676,7 @@ def commit_import_dataset(
                         existing_s.dry_run_simulation_mode = settings_data.get("dry_run_simulation_mode", True)
                         existing_s.ai_provider_mode = settings_data.get("ai_provider_mode", "disabled")
                         existing_s.ai_budget_limit_usd = settings_data.get("ai_budget_limit_usd", 5.0)
+                        existing_s.allow_broadened_roles = bool(settings_data.get("allow_broadened_roles", False))
                         restored_counts["user_settings"] = 1
                     elif overwrite_existing:
                         existing_s.target_roles = settings_data.get("target_roles", existing_s.target_roles)
@@ -1319,6 +1689,7 @@ def commit_import_dataset(
                         existing_s.dry_run_simulation_mode = settings_data.get("dry_run_simulation_mode", existing_s.dry_run_simulation_mode)
                         existing_s.ai_provider_mode = settings_data.get("ai_provider_mode", existing_s.ai_provider_mode)
                         existing_s.ai_budget_limit_usd = settings_data.get("ai_budget_limit_usd", existing_s.ai_budget_limit_usd)
+                        existing_s.allow_broadened_roles = bool(settings_data.get("allow_broadened_roles", getattr(existing_s, "allow_broadened_roles", False)))
                         restored_counts["user_settings"] = 1
                     else:
                         # Destination has settings and overwrite_existing is False: do not mutate!
@@ -1326,13 +1697,12 @@ def commit_import_dataset(
 
             # 17. Tracked Applications
             if "tracked_applications" in existing_tables:
-                incoming_apps = bundle.get("tracked_applications") or []
                 for app_data in incoming_apps:
                     if not isinstance(app_data, dict) or not app_data.get("id"):
                         continue
-                    existing_app = session.get(TrackedApplication, app_data["id"])
+                    existing_app = existing_row(TrackedApplication, app_data["id"])
                     if existing_app is not None:
-                        if overwrite_existing:
+                        if overwrite_existing and not _preserve_application_overlap(existing_app):
                             existing_app.status = app_data.get("status", existing_app.status)
                             existing_app.notes = app_data.get("notes", existing_app.notes)
                             existing_app.follow_up_deadline = _parse_dt(app_data.get("follow_up_deadline"))
@@ -1346,7 +1716,6 @@ def commit_import_dataset(
                             existing_app.reviewed_resume_markdown = app_data.get("reviewed_resume_markdown", existing_app.reviewed_resume_markdown)
                             existing_app.reviewed_cover_letter_markdown = app_data.get("reviewed_cover_letter_markdown", existing_app.reviewed_cover_letter_markdown)
                             existing_app.reviewed_at = _parse_dt(app_data.get("reviewed_at"))
-                            existing_app.version = app_data.get("version", existing_app.version)
                             restored_counts["tracked_applications"] += 1
                     else:
                         new_app = TrackedApplication(
@@ -1374,27 +1743,25 @@ def commit_import_dataset(
             # 18. Application Status History
             if "application_status_history" in existing_tables:
                 incoming_history = bundle.get("application_status_history") or []
+                new_history_ids = []
                 for h in incoming_history:
                     if not isinstance(h, dict) or not h.get("id"):
                         continue
-                    existing_h = session.get(ApplicationStatusHistory, h["id"])
+                    existing_h = existing_row(ApplicationStatusHistory, h["id"])
                     if existing_h is not None:
-                        if overwrite_existing:
-                            existing_h.from_status = h.get("from_status", existing_h.from_status)
-                            existing_h.to_status = h.get("to_status", existing_h.to_status)
-                            existing_h.transition_reason = h.get("transition_reason", existing_h.transition_reason)
-                            restored_counts["application_status_history"] += 1
-                    else:
-                        new_h = ApplicationStatusHistory(
-                            id=h["id"],
-                            application_id=h["application_id"],
-                            from_status=h.get("from_status"),
-                            to_status=h.get("to_status", "SAVED"),
-                            transition_reason=h.get("transition_reason"),
-                            created_at=_parse_dt(h.get("created_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_h)
-                        restored_counts["application_status_history"] += 1
+                        continue
+                    new_h = ApplicationStatusHistory(
+                        id=h["id"],
+                        application_id=h["application_id"],
+                        from_status=h.get("from_status"),
+                        to_status=h.get("to_status", "SAVED"),
+                        transition_reason=h.get("transition_reason"),
+                        created_at=_parse_dt(h.get("created_at")) or datetime.now(timezone.utc),
+                    )
+                    session.add(new_h)
+                    new_history_ids.append(new_h.id)
+                    restored_counts["application_status_history"] += 1
+                _advance_imported_serial_ids(session, ApplicationStatusHistory, new_history_ids)
 
             # 19. Submission Plans
             if "submission_plans" in existing_tables:
@@ -1402,39 +1769,27 @@ def commit_import_dataset(
                 for pl in incoming_plans:
                     if not isinstance(pl, dict) or not pl.get("id"):
                         continue
-                    existing_pl = session.get(SubmissionPlanModel, pl["id"])
+                    existing_pl = existing_row(SubmissionPlanModel, pl["id"])
                     if existing_pl is not None:
-                        if overwrite_existing:
-                            existing_pl.employer_handle = pl.get("employer_handle", existing_pl.employer_handle)
-                            existing_pl.target_role = pl.get("target_role", existing_pl.target_role)
-                            existing_pl.resume_sha256 = pl.get("resume_sha256", existing_pl.resume_sha256)
-                            existing_pl.cover_letter_sha256 = pl.get("cover_letter_sha256", existing_pl.cover_letter_sha256)
-                            existing_pl.packet_sha256 = pl.get("packet_sha256", existing_pl.packet_sha256)
-                            existing_pl.answers_json = pl.get("answers_json", existing_pl.answers_json)
-                            existing_pl.is_compensation_eligible = pl.get("is_compensation_eligible", False)
-                            existing_pl.is_cooldown_clear = pl.get("is_cooldown_clear", False)
-                            existing_pl.compensation_threshold_version = pl.get("compensation_threshold_version", 1)
-                            existing_pl.status = pl.get("status", existing_pl.status)
-                            restored_counts["submission_plans"] += 1
-                    else:
-                        new_pl = SubmissionPlanModel(
-                            id=pl["id"],
-                            application_id=pl["application_id"],
-                            job_posting_id=pl["job_posting_id"],
-                            employer_handle=pl.get("employer_handle", "default"),
-                            target_role=pl.get("target_role", "Role"),
-                            resume_sha256=pl.get("resume_sha256", ""),
-                            cover_letter_sha256=pl.get("cover_letter_sha256", ""),
-                            packet_sha256=pl.get("packet_sha256", ""),
-                            answers_json=pl.get("answers_json", []),
-                            is_compensation_eligible=pl.get("is_compensation_eligible", False),
-                            is_cooldown_clear=pl.get("is_cooldown_clear", False),
-                            compensation_threshold_version=pl.get("compensation_threshold_version", 1),
-                            status=pl.get("status", "PREPARED"),
-                            created_at=_parse_dt(pl.get("created_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_pl)
-                        restored_counts["submission_plans"] += 1
+                        continue
+                    new_pl = SubmissionPlanModel(
+                        id=pl["id"],
+                        application_id=pl["application_id"],
+                        job_posting_id=pl["job_posting_id"],
+                        employer_handle=pl.get("employer_handle", "default"),
+                        target_role=pl.get("target_role", "Role"),
+                        resume_sha256=pl.get("resume_sha256", ""),
+                        cover_letter_sha256=pl.get("cover_letter_sha256", ""),
+                        packet_sha256=pl.get("packet_sha256", ""),
+                        answers_json=pl.get("answers_json", []),
+                        is_compensation_eligible=pl.get("is_compensation_eligible", False),
+                        is_cooldown_clear=pl.get("is_cooldown_clear", False),
+                        compensation_threshold_version=pl.get("compensation_threshold_version", 1),
+                        status=pl.get("status", "PREPARED"),
+                        created_at=_parse_dt(pl.get("created_at")) or datetime.now(timezone.utc),
+                    )
+                    session.add(new_pl)
+                    restored_counts["submission_plans"] += 1
 
             # 20. Application Attempts
             if "application_attempts" in existing_tables:
@@ -1442,9 +1797,9 @@ def commit_import_dataset(
                 for att in incoming_attempts:
                     if not isinstance(att, dict) or not att.get("id"):
                         continue
-                    existing_att = session.get(ApplicationAttempt, att["id"])
+                    existing_att = existing_row(ApplicationAttempt, att["id"])
                     if existing_att is not None:
-                        if overwrite_existing:
+                        if overwrite_existing and not _preserve_application_overlap(existing_att):
                             existing_att.attempt_number = att.get("attempt_number", existing_att.attempt_number)
                             existing_att.status = att.get("status", existing_att.status)
                             existing_att.outcome = att.get("outcome", existing_att.outcome)
@@ -1476,13 +1831,25 @@ def commit_import_dataset(
                         session.add(new_att)
                         restored_counts["application_attempts"] += 1
 
+            for record in bundle.get("interview_attempts") or []:
+                fields = PortableInterviewAttempt.model_validate(record).model_dump()
+                existing_attempt = existing_row(InterviewAttempt, fields["id"])
+                if existing_attempt is None:
+                    session.add(InterviewAttempt(**fields))
+                elif overwrite_existing:
+                    for key, value in fields.items():
+                        setattr(existing_attempt, key, value)
+                else:
+                    continue
+                restored_counts["interview_attempts"] += 1
+
             # 21. Audit Events
             if "audit_events" in existing_tables:
                 incoming_events = bundle.get("audit_events") or []
                 for ev_data in incoming_events:
                     if not isinstance(ev_data, dict) or not ev_data.get("id"):
                         continue
-                    existing_ev = session.get(AuditEvent, ev_data["id"])
+                    existing_ev = existing_row(AuditEvent, ev_data["id"])
                     if existing_ev is not None:
                         if overwrite_existing:
                             existing_ev.event_type = ev_data.get("event_type", existing_ev.event_type)
@@ -1506,10 +1873,25 @@ def commit_import_dataset(
                         session.add(new_ev)
                         restored_counts["audit_events"] += 1
 
+            # Detect database constraint failures before publishing any evidence files.
+            session.flush()
+            for data in pending_blob_bytes:
+                staged_blobs.append(storage.stage_binary(storage.temp_key(), data))
+            for staged in staged_blobs:
+                storage.place(staged)
         session.commit()
+    except DataPortabilityError:
+        session.rollback()
+        raise
+    except DBAPIError as exc:
+        session.rollback()
+        raise _import_database_error(exc) from exc
     except Exception as exc:
         session.rollback()
-        raise DataPortabilityError(f"IMPORT_FAILED: Database transaction rolled back: {exc}", "IMPORT_FAILED") from exc
+        raise DataPortabilityError("IMPORT_FAILED: Database transaction rolled back.", "IMPORT_FAILED") from exc
+    finally:
+        for staged in staged_blobs:
+            storage.remove(staged.temp_key)
 
     return {
         "status": "COMPLETED",

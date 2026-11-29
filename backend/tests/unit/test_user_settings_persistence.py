@@ -7,6 +7,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend.app.db.models import (
     CandidateProfile,
+    CandidateProfileRevision,
     CompensationPreference,
     UserSettingsModel,
 )
@@ -28,6 +29,7 @@ def test_db():
         poolclass=StaticPool,
     )
     CandidateProfile.__table__.create(engine)
+    CandidateProfileRevision.__table__.create(engine)
     CompensationPreference.__table__.create(engine)
     UserSettingsModel.__table__.create(engine)
     session_factory = sessionmaker(bind=engine)

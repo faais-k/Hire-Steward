@@ -22,11 +22,8 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
-from alembic import command
-from alembic.config import Config
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 from backend.app.db.models import (
     CandidateProfile,
@@ -55,15 +52,7 @@ from backend.app.services.preferences import set_minimum_compensation
 
 @pytest.fixture
 def session():
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    cfg = Config("backend/alembic.ini")
-    with engine.connect() as conn:
-        cfg.attributes["connection"] = conn
-        command.upgrade(cfg, "head")
+    engine = create_migrated_sqlite_engine()
 
     session_maker = sessionmaker(bind=engine)
     with session_maker() as sess:
@@ -203,6 +192,32 @@ def test_compensation_meeting_persisted_floor_is_eligible(session: Session):
     assert res.outcome == EligibilityDecision.ELIGIBLE
     assert res.is_eligible is True
     assert res.requires_review is False
+
+
+@pytest.mark.parametrize("normalized_minimum", [None, Decimal("250000.00")])
+def test_legacy_foreign_salary_without_exchange_provenance_cannot_authorize(session, normalized_minimum):
+    session.add(EmployerSubscription(
+        id="sub-fx", source_name="lever", employer_handle="techcorp", is_enabled=True,
+    ))
+    posting = JobPosting(
+        id="job-fx", subscription_id="sub-fx", posting_id="p-fx", current_raw_hash="a" * 64, last_seen_run_id="r1",
+    )
+    session.add(posting)
+    session.add(CompensationAssessment(
+        id="assessment-fx", job_reference=posting.id, reported_status="PAID",
+        evidence_verification_state="VERIFIED", source_amount=Decimal("500000.00"),
+        source_currency="USD", source_period="YEAR", normalized_minimum_annual=normalized_minimum,
+        threshold_amount=Decimal("100000.00"), threshold_currency="INR", threshold_period="YEAR",
+        threshold_version=1, outcome="MEETS_THRESHOLD", reason_code="MEETS_THRESHOLD",
+        explanation="Stored past classification.",
+    ))
+    session.commit()
+
+    response = evaluate_compensation_eligibility(session, posting)
+
+    assert response.outcome == EligibilityDecision.REVIEW_REQUIRED
+    assert response.reason_code == "UNSUPPORTED_CURRENCY"
+    assert response.is_eligible is False
 
 
 def test_cooldown_same_company_applied_5_days_ago_is_blocked(session: Session):

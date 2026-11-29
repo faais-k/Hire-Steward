@@ -1,31 +1,28 @@
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend.app.db.models import CompensationPreference, CompensationPreferenceAudit
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine, create_migrated_sqlite_file_engine
+
+from backend.app.db.models import BackgroundWorker as WorkerRow, CompensationPreference, CompensationPreferenceAudit
 from backend.app.main import create_app
 from backend.app.services.preferences import set_minimum_compensation
+
+MIGRATION_HEAD = ScriptDirectory.from_config(Config("backend/alembic.ini")).get_current_head()
 
 
 @pytest.fixture
 def migrated_engine():
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    config.set_main_option("sqlalchemy.url", "sqlite+pysqlite://")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
     yield engine
     engine.dispose()
 
@@ -52,6 +49,85 @@ def test_ready_reports_database_and_required_compensation_state(migrated_factory
 
     assert response.status_code == 200
     assert response.json() == {"status": "ready"}
+
+
+def test_readiness_tracks_required_local_worker_and_actual_heartbeat(tmp_path, monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    engine = create_migrated_sqlite_file_engine(tmp_path / "worker-readiness.sqlite")
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    app = create_app(session_factory=factory, enable_background_services=True)
+    try:
+        with TestClient(app) as client:
+            worker = app.state.background_worker
+            worker.pause()
+            assert client.get("/ready").status_code == 200
+            stale = datetime.now(timezone.utc) - timedelta(hours=1)
+            with factory.begin() as session:
+                session.get(WorkerRow, worker.worker_id).last_heartbeat_at = stale
+            response = client.get("/ready")
+            assert response.status_code == 503
+            assert response.json() == {"detail": "BACKGROUND_WORKER_NOT_READY"}
+            reported = client.get("/api/v1/system/status").json()["worker"]
+            assert reported["status"] == "UNAVAILABLE"
+            assert datetime.fromisoformat(reported["last_heartbeat"]) == stale
+            worker.resume()
+            assert client.get("/ready").status_code == 200
+            worker.stop()
+            assert client.get("/ready").status_code == 503
+            assert client.get("/health").status_code == 200
+    finally:
+        engine.dispose()
+
+
+def test_readiness_rejects_failed_background_startup(migrated_factory, monkeypatch):
+    from backend.app.services.background_worker import BackgroundWorker
+
+    def fail_start(_worker):
+        raise RuntimeError("synthetic startup failure")
+
+    monkeypatch.setattr(BackgroundWorker, "start", fail_start)
+    app = create_app(session_factory=migrated_factory, enable_background_services=True)
+    with TestClient(app) as client:
+        assert client.get("/ready").status_code == 503
+        assert client.get("/health").status_code == 200
+
+
+def test_worker_heartbeat_recovers_from_initial_registration_outage(tmp_path, monkeypatch):
+    from threading import Event
+
+    from sqlalchemy.exc import OperationalError
+
+    from backend.app.services.background_worker import BackgroundWorker
+
+    engine = create_migrated_sqlite_file_engine(tmp_path / "worker-recovery.sqlite")
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    worker = BackgroundWorker(factory, heartbeat_interval_seconds=0.1)
+    first_attempt = True
+    recovered = Event()
+    original = worker._record_heartbeat
+
+    def recover_after_outage(session, current_task_id):
+        nonlocal first_attempt
+        if first_attempt:
+            first_attempt = False
+            raise OperationalError(None, None, RuntimeError("synthetic database interruption"))
+        original(session, current_task_id)
+        session.info["recovered_worker"] = True
+
+    def on_commit(session):
+        if session.info.get("recovered_worker"):
+            recovered.set()
+
+    monkeypatch.setattr(worker, "_record_heartbeat", recover_after_outage)
+    event.listen(factory, "after_commit", on_commit)
+    try:
+        worker.start()
+        assert recovered.wait(timeout=5)
+        assert worker.get_status()["status"] == "ACTIVE"
+    finally:
+        worker.stop()
+        event.remove(factory, "after_commit", on_commit)
+        engine.dispose()
 
 
 def test_openapi_uses_hire_steward_product_metadata():
@@ -109,11 +185,7 @@ def test_readiness_fails_when_required_table_is_missing_after_migration(
 ):
     with migrated_engine.begin() as connection:
         connection.exec_driver_sql("DROP TABLE compensation_assessments")
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) in (
-            "0009_binary_docs_attempts",
-            "0010_background_tasks",
-            "0011_plan_frozen_material",
-        )
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == MIGRATION_HEAD
         assert connection.scalar(
             text("SELECT amount FROM compensation_preferences WHERE id = 1")
         ) == Decimal("100000.00")
@@ -133,11 +205,7 @@ def test_readiness_fails_when_required_column_is_missing_after_migration(
         connection.exec_driver_sql(
             "ALTER TABLE compensation_assessments DROP COLUMN evidence_reference"
         )
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) in (
-            "0009_binary_docs_attempts",
-            "0010_background_tasks",
-            "0011_plan_frozen_material",
-        )
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == MIGRATION_HEAD
 
     with TestClient(create_app(session_factory=migrated_factory)) as client:
         response = client.get("/ready", headers={"host": "localhost"})

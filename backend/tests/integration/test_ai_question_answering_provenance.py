@@ -6,12 +6,10 @@ import tempfile
 from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
@@ -28,6 +26,7 @@ from backend.app.services.candidate_evidence import (
 )
 from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.db.models import CandidateFact
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 def local_headers() -> dict[str, str]:
@@ -36,15 +35,7 @@ def local_headers() -> dict[str, str]:
 
 @pytest.fixture
 def app_env():
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False, "autocommit": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = Path(tempfile.gettempdir()) / "hire-steward-ai-tests" / uuid4().hex
     settings = EvidenceSettings(storage_root=storage_root)
@@ -123,6 +114,30 @@ def test_unreviewed_candidate_fact_returns_unreviewed_evidence(app_env):
     assert data["is_pre_approved"] is False
     assert "unreviewed candidate facts" in data["verification_warning"]
     assert len(data["evidence_gaps"]) > 0
+
+
+def test_unreviewed_evidence_reports_provenance_read_failure(app_env):
+    client, factory, _, _ = app_env
+    with factory() as session:
+        create_fact(session, fact_type="SKILL", value={"name": "Kafka"})
+
+    engine = factory.kw["bind"]
+
+    def fail_provenance_query(connection, cursor, statement, parameters, context, executemany):
+        if "FROM candidate_fact_evidence" in statement:
+            raise OperationalError("private fixture error", {}, RuntimeError("unavailable"))
+
+    event.listen(engine, "before_cursor_execute", fail_provenance_query)
+    try:
+        response = client.post(
+            "/api/v1/ai/answer-question",
+            headers=local_headers(),
+            json={"question": "What work have you done with Kafka?"},
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_provenance_query)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "CANDIDATE_EVIDENCE_UNAVAILABLE"}
 
 
 def test_verified_fact_with_provenance_returns_verified_evidence(app_env):
@@ -210,6 +225,35 @@ def test_rejected_and_superseded_facts_are_excluded(app_env):
     assert data["fact_ids"] == []
 
 
+def test_confidential_names_are_absent_from_answer_and_metadata(app_env):
+    client, factory, _, _ = app_env
+    private_names = ("Project Acorn Codes", "Confidential Widgets")
+    with factory() as session:
+        project = create_fact(
+            session, fact_type="PROJECT",
+            value={"name": private_names[0], "is_confidential": True, "description": "Designed Kafka pipelines."},
+        )
+        employer = create_fact(
+            session, fact_type="EMPLOYMENT",
+            value={"employer": private_names[1], "is_confidential": True, "title": "Kafka engineer"},
+        )
+        verify_fact(session, project.id)
+        verify_fact(session, employer.id)
+        session.commit()
+
+    response = client.post(
+        "/api/v1/ai/answer-question",
+        headers=local_headers(),
+        json={"question": "How have you used Kafka?"},
+    )
+    assert response.status_code == 200
+    assert set(response.json()["fact_ids"]) == {project.id, employer.id}
+    assert all(name not in response.text for name in private_names)
+    assert set(response.json()["masked_entities"]) == {
+        "PROJECT:[CONFIDENTIAL_PROJECT_1]", "EMPLOYER:[REDACTED_EMPLOYER]",
+    }
+
+
 def test_answer_bank_requires_explicit_consent_and_non_revoked(app_env):
     client, factory, _, _ = app_env
     # Create Answer Bank item with reuse_consent=False
@@ -261,3 +305,31 @@ def test_answer_bank_requires_explicit_consent_and_non_revoked(app_env):
     )
     assert resp3.status_code == 200
     assert resp3.json()["source"] != "ANSWER_BANK"
+
+
+def test_answer_bank_consent_matches_the_full_question(app_env):
+    client, factory, _, _ = app_env
+    with factory() as session:
+        create_answer_item(
+            session,
+            question="What was your annual compensation?",
+            answer="Example compensation disclosed for this question only.",
+            category="general",
+            reuse_consent=True,
+        )
+        session.commit()
+
+    def ask(question: str):
+        return client.post(
+            "/api/v1/ai/answer-question",
+            headers=local_headers(),
+            json={"question": question},
+        )
+
+    assert ask("   ").status_code == 422
+    partial = ask("annual compensation")
+    assert partial.status_code == 200
+    assert partial.json()["is_pre_approved"] is False
+    full = ask("  What was your ANNUAL compensation?  ")
+    assert full.status_code == 200
+    assert full.json()["source"] == "ANSWER_BANK"

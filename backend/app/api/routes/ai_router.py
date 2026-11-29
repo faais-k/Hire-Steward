@@ -3,153 +3,201 @@
 Enforces:
 1. Strict disabled-by-default behavior for live paid AI API requests.
 2. Hard budget ceiling reservation and verification before any inference.
-3. Offline mock evaluation and local template generation.
-4. Answer Bank search and grounded claim synthesis with provenance back-links.
-5. Zero secrets or API credentials in status outputs or responses.
+3. User spend approval endpoint (POST /approve-spend) issuing pre-dispatch reservation tokens.
+4. Per-provider circuit breaker statuses and real-time operational readiness.
+5. Evidence-grounded Candidate Truth RAG retrieval with provenance and zero hallucination.
+6. Zero secrets or API credentials in status outputs or responses.
 """
 
 from __future__ import annotations
 
-from typing import Any
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from typing import Annotated, Any, Literal
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
+from backend.app.api.schemas import error_response
 from backend.app.domain.application_preparation import (
     ApplicationDraft,
     ApplicationPreparationError,
 )
-from backend.app.domain.candidate_evidence import FactVerificationState
-from backend.app.evaluation.budget import BudgetTracker
-from backend.app.evaluation.credentials import load_provider_credentials
+from backend.app.evaluation.budget import BudgetExceededError
 from backend.app.services import answer_bank as answer_service
-from backend.app.services import candidate_evidence as evidence_service
 from backend.app.services import candidate_profile as profile_service
-from backend.app.services.application_preparation import prepare_application_draft
+from backend.app.services.ai_service import ai_service
+from backend.app.services.application_preparation import local_tailoring_error_status, prepare_application_draft
+from backend.app.services.job_search import job_vector_store, rebuild_job_vectors
+from backend.app.services.rag_retrieval import RAGProvenanceItem, rag_service
 from backend.app.services.user_settings import get_user_settings
+from backend.app.services.vector_store import VectorIndexUnavailable, vector_store, vector_sync_service
 
 router = APIRouter(prefix="/api/v1/ai", tags=["AI Assistant & Usage"])
 
-# Default singleton budget tracker
-_budget_tracker = BudgetTracker(budget_cap_usd=5.0)
-
-
 class GenerateDraftRequest(BaseModel):
-    job_posting_id: str = Field(..., description="ID of persisted job posting to tailor for")
+    job_posting_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
     fact_ids: list[str] | None = Field(default=None, description="Optional subset of facts to include")
 
 
 class AnswerQuestionRequest(BaseModel):
-    question: str = Field(min_length=3, description="Interview or application question to answer")
-    category: str | None = Field(default=None, description="Optional category hint")
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=4_000)] = Field(
+        description="Interview or application question to answer"
+    )
+    category: str | None = Field(default=None, max_length=128, description="Optional category hint")
 
 
-@router.get("/status")
+class ApproveSpendRequest(BaseModel):
+    task: str = Field(..., description="Name of the task requiring spend")
+    provider: str = Field(..., description="Provider identifier (e.g. groq, openai, anthropic)")
+    estimated_cost_usd: float = Field(..., ge=0.0, allow_inf_nan=False, description="Estimated dollar amount to approve")
+
+
+class ProviderCircuitStatus(BaseModel):
+    provider_id: str
+    state: Literal["CLOSED", "OPEN", "HALF_OPEN"]
+    consecutive_failures: int
+    total_failures: int
+    total_successes: int
+    last_failure_time: float | None
+    last_trip_time: float | None
+    trip_reason: str | None
+    is_available: bool
+
+
+class GatewayStatus(BaseModel):
+    active_mode: str
+    paid_ai_enabled: bool
+    live_inference_authorized: bool
+    has_anthropic_key: bool
+    has_openai_key: bool
+    has_groq_key: bool
+    has_gemini_key: bool
+    has_ollama: bool
+    budget_cap_usd: float
+    committed_spend_usd: float
+    active_reservations_usd: float
+    remaining_budget_usd: float
+    circuit_breakers: dict[str, ProviderCircuitStatus]
+    supported_providers: list[str]
+    supported_models: list[str]
+    provider_configuration_guidance: dict[str, str]
+
+
+class ProviderStatus(BaseModel):
+    provider_id: str
+    name: str
+    status: str
+    circuit_state: Literal["CLOSED", "OPEN", "HALF_OPEN"]
+    is_available: bool
+    requires_key: bool
+    has_key: bool
+    description: str
+    cost_per_evaluation_usd: float | None = None
+    base_url: str | None = None
+    models: list[str] | None = None
+
+
+class SpendApprovalResponse(BaseModel):
+    approved: bool
+    reservation_token: str
+    provider: str
+    estimated_cost_usd: float
+    expires_at: str
+
+
+class AiDraftResponse(ApplicationDraft):
+    generation_mode: Literal["OFFLINE_MOCK", "OLLAMA"]
+    cost_usd: float
+
+
+class AiAnswerResponse(BaseModel):
+    source: Literal["ANSWER_BANK", "VERIFIED_EVIDENCE", "UNREVIEWED_EVIDENCE", "USER_ENTERED_PROFILE", "NONE"]
+    answer_id: str | None
+    question: str
+    answer: str
+    category: str | None
+    is_pre_approved: bool
+    fact_ids: list[str]
+    confidence: float
+    provenance: list[RAGProvenanceItem]
+    evidence_gaps: list[str]
+    verification_warning: str | None
+    masked_entities: list[str] | None = None
+
+
+class VectorStatus(BaseModel):
+    status: Literal["HEALTHY"]
+    storage_engine: str
+    vector_count: int
+    job_vector_count: int
+    model_id: str
+    dimension: int
+    storage_dir: str
+
+
+class VectorRebuildResponse(BaseModel):
+    status: Literal["REBUILT"]
+    indexed_facts: int
+    indexed_jobs: int
+
+
+@router.get("/status", response_model=GatewayStatus, responses={503: {"description": "AI budget unavailable"}})
 def get_ai_status(session: Session = Depends(get_session)) -> dict[str, Any]:
     """Return AI system status, budget metrics, and provider availability without exposing keys."""
-    settings = get_user_settings(session)
-    creds = load_provider_credentials()
-    summary = _budget_tracker.get_summary()
+    try:
+        gateway_status = ai_service.get_status(session)
+    except (BudgetExceededError, SQLAlchemyError):
+        raise HTTPException(status_code=503, detail="AI_BUDGET_UNAVAILABLE") from None
 
     return {
-        "active_mode": settings.get("ai_provider_mode", "OFFLINE_MOCK"),
-        "paid_ai_enabled": False,  # Strict offline default
-        "live_inference_authorized": False,
-        "has_anthropic_key": creds.has_anthropic,
-        "has_openai_key": creds.has_openai,
-        "has_groq_key": creds.has_groq,
-        "has_gemini_key": creds.has_gemini,
-        "has_ollama": creds.has_ollama,
-        "budget_cap_usd": summary.budget_cap_usd,
-        "committed_spend_usd": summary.committed_spend_usd,
-        "active_reservations_usd": summary.active_reservations_usd,
-        "remaining_budget_usd": summary.remaining_budget_usd,
-        "supported_providers": ["offline_mock", "groq", "gemini", "anthropic", "openai", "ollama"],
-        "supported_models": [
-            "offline-mock-evaluator",
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "mixtral-8x7b-32768",
-            "gemini-2.0-flash",
-            "gemini-1.5-pro",
-            "claude-sonnet-5-5",
-            "gpt-6.1-sol",
-        ],
+        **gateway_status,
         "provider_configuration_guidance": {
-            "groq": "Set HIRE_STEWARD_GROQ_API_KEY in your environment to enable Groq models.",
-            "gemini": "Set HIRE_STEWARD_GEMINI_API_KEY in your environment to enable Google Gemini models.",
-            "anthropic": "Set HIRE_STEWARD_ANTHROPIC_API_KEY in your environment to enable Anthropic Claude models.",
-            "openai": "Set HIRE_STEWARD_OPENAI_API_KEY in your environment to enable OpenAI models.",
-            "ollama": "Run Ollama locally at http://127.0.0.1:11434 with your selected model.",
+            "groq": "HIRE_STEWARD_GROQ_API_KEY configures credentials. Hosted inference is disabled.",
+            "gemini": "HIRE_STEWARD_GEMINI_API_KEY configures credentials. Hosted inference is disabled.",
+            "anthropic": "HIRE_STEWARD_ANTHROPIC_API_KEY configures credentials. Hosted inference is disabled.",
+            "openai": "HIRE_STEWARD_OPENAI_API_KEY configures credentials. Hosted inference is disabled.",
+            "ollama": "Configure a local Ollama endpoint with HIRE_STEWARD_OLLAMA_BASE_URL. Connectivity is unverified.",
         },
     }
 
 
-@router.get("/providers")
+@router.get("/providers", response_model=list[ProviderStatus], response_model_exclude_unset=True)
 def list_ai_providers(session: Session = Depends(get_session)) -> list[dict[str, Any]]:
     """List configured and available AI providers and their operational readiness."""
-    creds = load_provider_credentials()
-    return [
-        {
-            "provider_id": "offline_mock",
-            "name": "Deterministic Offline Evaluator",
-            "status": "ACTIVE_DEFAULT",
-            "requires_key": False,
-            "has_key": True,
-            "cost_per_evaluation_usd": 0.00,
-            "description": "Zero external network calls, zero data egress, deterministic matching.",
-        },
-        {
-            "provider_id": "groq",
-            "name": "Groq LPU Inference",
-            "status": "READY" if creds.has_groq else "NEEDS_KEY",
-            "requires_key": True,
-            "has_key": creds.has_groq,
-            "models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"],
-            "description": "Ultra-fast open weights inference via Groq Cloud API.",
-        },
-        {
-            "provider_id": "gemini",
-            "name": "Google Gemini",
-            "status": "READY" if creds.has_gemini else "NEEDS_KEY",
-            "requires_key": True,
-            "has_key": creds.has_gemini,
-            "models": ["gemini-2.0-flash", "gemini-1.5-pro"],
-            "description": "Google Gemini multimodal and reasoning models via Generative Language API.",
-        },
-        {
-            "provider_id": "anthropic",
-            "name": "Anthropic Claude",
-            "status": "READY" if creds.has_anthropic else "NEEDS_KEY",
-            "requires_key": True,
-            "has_key": creds.has_anthropic,
-            "models": ["claude-sonnet-5-5"],
-            "description": "Frontier reasoning and alignment evaluation with strict JSON schema.",
-        },
-        {
-            "provider_id": "openai",
-            "name": "OpenAI GPT",
-            "status": "READY" if creds.has_openai else "NEEDS_KEY",
-            "requires_key": True,
-            "has_key": creds.has_openai,
-            "models": ["gpt-6.1-sol"],
-            "description": "Frontier models with strict structured JSON output and store=false.",
-        },
-        {
-            "provider_id": "ollama",
-            "name": "Local Ollama",
-            "status": "CONFIGURED",
-            "requires_key": False,
-            "has_key": True,
-            "base_url": creds.ollama_base_url,
-            "cost_per_evaluation_usd": 0.00,
-            "description": "Local self-hosted LLM execution over private loopback socket.",
-        },
-    ]
+    return ai_service.list_providers(session)
 
 
-@router.post("/generate-draft")
+@router.post("/approve-spend", response_model=SpendApprovalResponse, responses={400: {"description": "Spend not permitted"}})
+def approve_ai_spend(
+    payload: ApproveSpendRequest,
+    response: Response,
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> dict[str, Any]:
+    """Approve spend for a specific AI task and issue a pre-dispatch reservation token."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return ai_service.approve_spend(
+            session=session,
+            task=payload.task,
+            provider=payload.provider,
+            estimated_cost_usd=payload.estimated_cost_usd,
+        )
+    except BudgetExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"BUDGET_EXCEEDED: {exc}",
+        )
+
+
+@router.post("/generate-draft", response_model=AiDraftResponse, responses={
+    400: {"description": "AI is disabled"},
+    404: {"description": "Posting or snapshot unavailable"},
+    409: {"description": "Provider unavailable for drafting or evidence changed"},
+    502: {"description": "Invalid Ollama selection"},
+    503: {"description": "Local provider unavailable"},
+})
 def generate_application_draft(
     payload: GenerateDraftRequest,
     session: Session = Depends(get_session),
@@ -164,17 +212,21 @@ def generate_application_draft(
             status_code=400,
             detail="AI_FEATURES_DISABLED: Enable AI Assistant in Settings to generate drafts.",
         )
+    if mode not in {"OFFLINE_MOCK", "OLLAMA"}:
+        raise HTTPException(status_code=409, detail="AI_PROVIDER_DRAFT_UNAVAILABLE")
 
-    # In local-first offline architecture, drafts are synthesized through the deterministic engine
     try:
         draft = prepare_application_draft(
             session,
             posting_id=payload.job_posting_id,
             fact_ids=payload.fact_ids,
+            use_local_model=mode == "OLLAMA",
         )
     except ApplicationPreparationError as exc:
         if exc.code in {"POSTING_NOT_FOUND", "SNAPSHOT_NOT_FOUND"}:
             raise HTTPException(status_code=404, detail=exc.code)
+        if error_status := local_tailoring_error_status(exc.code):
+            raise HTTPException(status_code=error_status, detail=exc.code) from None
         raise HTTPException(status_code=422, detail=exc.message)
 
     draft_dict = draft.model_dump()
@@ -183,33 +235,21 @@ def generate_application_draft(
     return draft_dict
 
 
-def _fact_text(fact: Any) -> str:
-    val = fact.value_json
-    if isinstance(val, dict):
-        if "text" in val and val["text"]:
-            return str(val["text"]).strip()
-        if "skill" in val and val["skill"]:
-            return f"Skill: {val['skill']}"
-        if "title" in val and val["title"]:
-            org = f" at {val['organization']}" if val.get("organization") else ""
-            return f"{val['title']}{org}"
-        if "degree" in val and val["degree"]:
-            school = f" from {val['institution']}" if val.get("institution") else ""
-            return f"{val['degree']}{school}"
-        return " ".join(f"{k}: {v}" for k, v in val.items() if isinstance(v, (str, int, float)))
-    return str(val)
-
-
-@router.post("/answer-question")
+@router.post(
+    "/answer-question",
+    response_model=AiAnswerResponse,
+    response_model_exclude_unset=True,
+    responses={503: error_response("Candidate evidence unavailable")},
+)
 def answer_application_question(
     payload: AnswerQuestionRequest,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
 ) -> dict[str, Any]:
     """Answer an application question using Answer Bank entries or candidate profile facts."""
-    norm_q = payload.question.strip().lower()
+    norm_q = payload.question.casefold()
 
-    # 1. Search Answer Bank for exact or fuzzy match with explicit consent
+    # Consent to reuse an answer applies only to its saved question.
     answers = answer_service.list_answer_items(
         session,
         category=payload.category,
@@ -217,103 +257,45 @@ def answer_application_question(
         consent_only=True,
     )
     for ans in answers:
-        if ans.reuse_consent and not ans.is_revoked:
-            if ans.question.strip().lower() == norm_q or norm_q in ans.question.lower():
-                return {
-                    "source": "ANSWER_BANK",
-                    "answer_id": ans.id,
-                    "question": ans.question,
-                    "answer": ans.answer,
-                    "category": ans.category,
-                    "is_pre_approved": True,
-                    "fact_ids": ans.fact_ids or [],
-                    "confidence": 1.0,
-                    "provenance": [],
-                    "evidence_gaps": [],
-                    "verification_warning": None,
-                }
+        if ans.question.strip().casefold() == norm_q:
+            return {
+                "source": "ANSWER_BANK",
+                "answer_id": ans.id,
+                "question": ans.question,
+                "answer": ans.answer,
+                "category": ans.category,
+                "is_pre_approved": True,
+                "fact_ids": ans.fact_ids or [],
+                "confidence": 1.0,
+                "provenance": [],
+                "evidence_gaps": [],
+                "verification_warning": None,
+            }
 
-    # 2. Check CandidateFact records and their verification states
+    # 2. Delegate to Candidate Truth RAG Retrieval Service
     try:
-        facts = evidence_service.list_facts(session)
-    except Exception:
-        facts = []
-    valid_facts = [
-        f for f in facts
-        if f.verification_state in {
-            FactVerificationState.USER_VERIFIED.value,
-            FactVerificationState.DOCUMENT_SUPPORTED.value,
-            FactVerificationState.UNREVIEWED.value,
-        }
-    ]
-    verified_facts = [
-        f for f in valid_facts
-        if f.verification_state in {
-            FactVerificationState.USER_VERIFIED.value,
-            FactVerificationState.DOCUMENT_SUPPORTED.value,
-        }
-    ]
-    unreviewed_facts = [
-        f for f in valid_facts
-        if f.verification_state == FactVerificationState.UNREVIEWED.value
-    ]
+        rag_res = rag_service.query_and_synthesize(
+            session=session,
+            question=payload.question,
+            category=payload.category,
+        )
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="CANDIDATE_EVIDENCE_UNAVAILABLE") from None
 
-    if verified_facts:
-        fact_texts = [_fact_text(f) for f in verified_facts]
-        answer_text = ". ".join(t.rstrip(".") for t in fact_texts if t) + "."
-        fact_ids = [f.id for f in verified_facts]
-        provenance = []
-        for f in verified_facts:
-            ev_list = evidence_service.list_fact_evidence(session, f.id)
-            for ev in ev_list:
-                provenance.append({
-                    "fact_id": f.id,
-                    "document_version_id": ev.document_version_id,
-                    "byte_start": ev.byte_start,
-                    "byte_end": ev.byte_end,
-                    "evidence_hash": ev.evidence_hash,
-                })
+    if rag_res.status in {"GROUNDED", "NEEDS_USER_VERIFICATION"}:
         return {
-            "source": "VERIFIED_EVIDENCE",
+            "source": rag_res.source,
             "answer_id": None,
             "question": payload.question,
-            "answer": answer_text,
+            "answer": rag_res.answer,
             "category": payload.category or "general",
             "is_pre_approved": False,
-            "fact_ids": fact_ids,
-            "confidence": 1.0,
-            "provenance": provenance,
-            "evidence_gaps": [],
-            "verification_warning": "Synthesized from verified candidate evidence. Review required before submission.",
-        }
-
-    if unreviewed_facts:
-        fact_texts = [_fact_text(f) for f in unreviewed_facts]
-        answer_text = ". ".join(t.rstrip(".") for t in fact_texts if t) + "."
-        fact_ids = [f.id for f in unreviewed_facts]
-        provenance = []
-        for f in unreviewed_facts:
-            ev_list = evidence_service.list_fact_evidence(session, f.id)
-            for ev in ev_list:
-                provenance.append({
-                    "fact_id": f.id,
-                    "document_version_id": ev.document_version_id,
-                    "byte_start": ev.byte_start,
-                    "byte_end": ev.byte_end,
-                    "evidence_hash": ev.evidence_hash,
-                })
-        return {
-            "source": "UNREVIEWED_EVIDENCE",
-            "answer_id": None,
-            "question": payload.question,
-            "answer": answer_text,
-            "category": payload.category or "general",
-            "is_pre_approved": False,
-            "fact_ids": fact_ids,
-            "confidence": 0.5,
-            "provenance": provenance,
-            "evidence_gaps": ["Candidate facts found but they remain unreviewed. Verification required before submission."],
-            "verification_warning": "Generated from unreviewed candidate facts. Candidate review and verification required.",
+            "fact_ids": rag_res.fact_ids,
+            "confidence": rag_res.confidence,
+            "provenance": rag_res.provenance,
+            "evidence_gaps": rag_res.evidence_gaps,
+            "verification_warning": rag_res.verification_warning,
+            "masked_entities": rag_res.masked_entities,
         }
 
     # 3. Fallback to candidate profile user-entered text (if populated)
@@ -333,7 +315,7 @@ def answer_application_question(
             "fact_ids": [],
             "confidence": 0.0,
             "provenance": [],
-            "evidence_gaps": ["No approved answer found in Answer Bank and insufficient verified candidate profile records."],
+            "evidence_gaps": [f"No verified CandidateFact records exist supporting '{payload.question}'."],
             "verification_warning": "No grounded evidence available to synthesize an answer.",
         }
 
@@ -359,4 +341,43 @@ def answer_application_question(
         "provenance": [],
         "evidence_gaps": ["No verified CandidateFact records exist. Answer synthesized from unverified user profile text."],
         "verification_warning": "Generated from unverified user profile text. Review required before submission.",
+    }
+
+
+@router.get("/vector/status", response_model=VectorStatus, responses={503: error_response("Vector index unavailable")})
+def get_vector_store_status(session: Session = Depends(get_session)) -> dict[str, Any]:
+    """Return persistent vector store status, collection count, model, and dimension."""
+    if not vector_sync_service.check_and_recover_index(session):
+        raise HTTPException(status_code=503, detail="VECTOR_INDEX_UNAVAILABLE")
+    try:
+        count = vector_store.count()
+        job_count = job_vector_store.count()
+    except VectorIndexUnavailable:
+        raise HTTPException(status_code=503, detail="VECTOR_INDEX_UNAVAILABLE") from None
+    return {
+        "status": "HEALTHY",
+        "storage_engine": vector_store.storage_engine,
+        "vector_count": count,
+        "job_vector_count": job_count,
+        "model_id": vector_store.model_id,
+        "dimension": vector_store.dimension,
+        "storage_dir": str(vector_store.storage_dir),
+    }
+
+
+@router.post("/vector/rebuild", response_model=VectorRebuildResponse, responses={503: error_response("Vector index unavailable")})
+def rebuild_vector_index(
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> dict[str, Any]:
+    """Trigger full rebuild of vector store from PostgreSQL canonical facts."""
+    try:
+        count = vector_sync_service.rebuild_from_postgres(session)
+        job_count = rebuild_job_vectors(session)
+    except (VectorIndexUnavailable, SQLAlchemyError):
+        raise HTTPException(status_code=503, detail="VECTOR_INDEX_UNAVAILABLE") from None
+    return {
+        "status": "REBUILT",
+        "indexed_facts": count,
+        "indexed_jobs": job_count,
     }

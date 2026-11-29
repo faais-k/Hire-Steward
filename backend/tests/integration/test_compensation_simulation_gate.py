@@ -29,6 +29,7 @@ from backend.tests.integration.test_data_preservation_operational_acceptance imp
     IsolatedInstance,
     local_headers,
 )
+from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
 
 
 def test_compensation_verification_gates_simulation_positive_and_negative() -> None:
@@ -106,6 +107,14 @@ def test_compensation_verification_gates_simulation_positive_and_negative() -> N
         assert res_plan_unverified.status_code == 200
         plan_unverified = res_plan_unverified.json()
         assert plan_unverified["is_compensation_eligible"] is False
+        rejected_review = review_frozen_test_packet(client, plan_unverified, headers=local_headers())
+        assert rejected_review.status_code == 200, rejected_review.text
+        rejected_approval = client.post(
+            f"/api/v1/applications/{app_unverified_id}/plans/{plan_unverified['plan_id']}/approve",
+            headers=local_headers(),
+        )
+        assert rejected_approval.status_code == 409, rejected_approval.text
+        assert rejected_approval.json()["detail"] == "COMPENSATION_PROVENANCE_REQUIRED"
 
         # Step 1.4: Simulate submission - MUST fail closed
         idemp_key_unverified = f"idemp-unverified-{uuid.uuid4().hex}"
@@ -146,8 +155,9 @@ def test_compensation_verification_gates_simulation_positive_and_negative() -> N
         # -----------------------------------------------------------------
         # TEST CASE 2: VERIFIED ASSESSMENT (Success)
         # -----------------------------------------------------------------
-        # Step 2.1: `posting_id` already has a verified assessment from `seed_synthetic_fixtures`
-        # Track application on posting_id
+        # Step 2.1: A trusted provider observation, then track the posting.
+        with instance.factory.begin() as session:
+            seed_trusted_compensation(session, posting_id)
         res_app_verified = client.post(
             "/api/v1/applications/track",
             json={"job_posting_id": posting_id, "notes": "Testing verified compensation gate"},
@@ -175,11 +185,13 @@ def test_compensation_verification_gates_simulation_positive_and_negative() -> N
         assert plan_verified["is_compensation_eligible"] is True
 
         # Explicit candidate approval of the frozen plan is required before simulation
+        packet_review = review_frozen_test_packet(client, plan_verified, headers=local_headers())
+        assert packet_review.status_code == 200, packet_review.text
         approve_res = client.post(
             f"/api/v1/applications/{app_verified_id}/plans/{plan_verified['plan_id']}/approve",
             headers=local_headers(),
         )
-        assert approve_res.status_code == 200
+        assert approve_res.status_code == 200, approve_res.text
 
         # Step 2.3: Simulate submission in SUCCESS mode - MUST succeed
         idemp_key_verified = f"idemp-verified-{uuid.uuid4().hex}"

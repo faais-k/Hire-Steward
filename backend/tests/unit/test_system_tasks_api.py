@@ -11,24 +11,24 @@ Covers:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
 import tempfile
 from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.db.models import BackgroundTask, BackgroundTaskRun
+from backend.app.db.models import BackgroundWorker as WorkerRow
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
-from backend.app.services.background_worker import enqueue_task
+from backend.app.services import ai_spend
+from backend.app.services.background_worker import BackgroundWorker, enqueue_task
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine, create_migrated_sqlite_file_engine
 
 
 def local_headers() -> dict[str, str]:
@@ -36,16 +36,11 @@ def local_headers() -> dict[str, str]:
 
 
 @pytest.fixture
-def client_and_factory():
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+def client_and_factory(request: pytest.FixtureRequest, tmp_path: Path):
+    if getattr(request, "param", None) == "independent_connections":
+        engine = create_migrated_sqlite_file_engine(tmp_path / "worker.sqlite")
+    else:
+        engine = create_migrated_sqlite_engine()
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = Path(tempfile.gettempdir()) / "system-api-tests" / uuid4().hex
@@ -99,22 +94,35 @@ def test_system_status_telemetry(client_and_factory):
     assert data2["queue"]["pending"] == 1
 
 
-def test_worker_pause_and_resume_endpoints(client_and_factory):
+def test_worker_lifecycle_reports_unavailable_without_a_running_worker(client_and_factory):
     client, _ = client_and_factory
 
-    # 1. Pause
     pause_resp = client.post("/api/v1/system/worker/pause", headers=local_headers())
-    assert pause_resp.status_code == 200
-    p_data = pause_resp.json()
-    assert p_data["status"] == "PAUSED"
-    assert "message" in p_data
+    assert pause_resp.status_code == 503
+    assert pause_resp.json()["detail"] == "WORKER_UNAVAILABLE"
 
-    # 2. Resume
     resume_resp = client.post("/api/v1/system/worker/resume", headers=local_headers())
-    assert resume_resp.status_code == 200
-    r_data = resume_resp.json()
-    assert r_data["status"] == "ACTIVE"
-    assert "message" in r_data
+    assert resume_resp.status_code == 503
+    assert resume_resp.json()["detail"] == "WORKER_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("client_and_factory", ["independent_connections"], indirect=True)
+def test_worker_lifecycle_updates_real_worker_and_persisted_status(client_and_factory):
+    client, factory = client_and_factory
+    worker = BackgroundWorker(factory, worker_id="system-api-lifecycle")
+    worker.start()
+    client.app.state.background_worker = worker
+    try:
+        for operation, expected_status in [("pause", "PAUSED"), ("resume", "ACTIVE")]:
+            response = client.post(f"/api/v1/system/worker/{operation}", headers=local_headers())
+            assert response.status_code == 200
+            assert response.json()["worker_id"] == worker.worker_id
+            assert response.json()["status"] == expected_status
+            assert worker.get_status()["status"] == expected_status
+            with factory() as session:
+                assert session.get(WorkerRow, worker.worker_id).status == expected_status
+    finally:
+        worker.stop()
 
 
 def test_list_tasks_and_pagination(client_and_factory):
@@ -189,6 +197,40 @@ def test_get_task_detail_with_runs(client_and_factory):
     assert not_found.status_code == 404
 
 
+@pytest.mark.parametrize('task_type, result, expected', [
+    ('DISCOVERY_POLL', {'status': 'FAILED', 'boards_failed': 4, 'message': 'internal result detail'},
+     {'status': 'FAILED', 'boards_failed': 4}),
+    ('DISCOVERY_POLL', {'status': 'DEFERRED', 'boards_deferred': 2, 'run_cursor': 'internal result detail'},
+     {'status': 'DEFERRED', 'boards_deferred': 2}),
+    ('DISCOVERY_POLL', {'status': 'PARTIAL', 'boards_completed': 1, 'boards_failed': 3,
+                        'boards_skipped': 0, 'jobs_ingested': 12, 'jobs_updated': 2, 'payload': 'internal result detail'},
+     {'status': 'PARTIAL', 'boards_completed': 1, 'boards_failed': 3,
+      'boards_skipped': 0, 'jobs_ingested': 12, 'jobs_updated': 2}),
+    ('DISCOVERY_POLL', {'status': 'SKIPPED', 'boards_failed': True, 'boards_skipped': -1,
+                        'jobs_ingested': 'internal result detail', 'jobs_updated': 10**20}, {'status': 'SKIPPED'}),
+    ('DISCOVERY_POLL', {'status': ['internal result detail']}, None),
+    ('DISCOVERY_POLL', {'status': 'internal result detail'}, None),
+    ('DOC_PARSE', {'status': 'FAILED', 'boards_failed': 4, 'message': 'internal result detail'}, None),
+])
+def test_discovery_outcome_separate_from_queue_settlement(client_and_factory, task_type, result, expected):
+    client, factory = client_and_factory
+    with factory() as session:
+        task, _ = enqueue_task(session, task_type=task_type)
+        task.status = 'COMPLETED'
+        task.result_json = result
+        session.commit()
+        task_id = task.id
+
+    listing = client.get('/api/v1/system/tasks?status=COMPLETED')
+    detail = client.get(f'/api/v1/system/tasks/{task_id}')
+    assert listing.status_code == detail.status_code == 200
+    for item in (listing.json()['tasks'][0], detail.json()):
+        assert item['status'] == 'COMPLETED'
+        assert item['discovery_outcome'] == expected
+        assert 'result_json' not in item
+        assert 'internal result detail' not in str(item)
+
+
 def test_task_retry_endpoint(client_and_factory):
     client, factory = client_and_factory
 
@@ -251,3 +293,65 @@ def test_task_cancel_endpoint(client_and_factory):
 
     conflict_resp = client.post(f"/api/v1/system/tasks/{running_id}/cancel", headers=local_headers())
     assert conflict_resp.status_code == 409
+
+@pytest.mark.parametrize("blocked_subdirectory", [".", "staging", "sha256"])
+def test_system_status_reports_unavailable_storage_and_recovers(
+    client_and_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_subdirectory: str
+) -> None:
+    mounted_client, _ = client_and_factory
+    app = mounted_client.app
+    storage_root = tmp_path / "evidence"
+    settings = EvidenceSettings(storage_root=storage_root)
+    monkeypatch.setattr(app.state.evidence_storage, "settings", settings)
+    blocked_path = storage_root / blocked_subdirectory
+    blocked_path.parent.mkdir(parents=True, exist_ok=True)
+    blocked_path.write_bytes(b"synthetic storage obstruction")
+
+    client = TestClient(app, base_url="http://localhost", raise_server_exceptions=False)
+    unavailable = client.get("/api/v1/system/status")
+    assert unavailable.status_code == 200
+    state = unavailable.json()
+    assert state["status"] == "degraded"
+    assert state["storage"] == {"path": str(settings.storage_root), "writable": False}
+    assert state["database"] == {"connected": True, "error": None}
+    assert "worker" in state
+
+    blocked_path.unlink()
+    recovered = client.get("/api/v1/system/status")
+    assert recovered.status_code == 200
+    assert recovered.json()["status"] == "healthy"
+    assert recovered.json()["storage"]["writable"] is True
+    assert not any(path.is_file() for path in storage_root.rglob("*"))
+
+
+def test_system_status_reports_persisted_ai_budget_and_spend(client_and_factory) -> None:
+    client, factory = client_and_factory
+    settings = client.put("/api/v1/settings", json={"ai_budget_limit_usd": 12.5}, headers=local_headers())
+    assert settings.status_code == 200
+
+    token = uuid4().hex
+    now = datetime.now(timezone.utc)
+    with factory() as session:
+        ai_spend.record_approval(session, token, "groq", "job_normalize", 1.0, now, now + timedelta(minutes=5))
+        assert ai_spend.reserve(session, token, "groq", "job_normalize", 1.0)
+        ai_spend.reconcile(session, token, 0.75)
+
+    response = client.get("/api/v1/system/status")
+    assert response.status_code == 200
+    status = response.json()["ai_provider"]
+    assert status["paid_ai_enabled"] is False
+    assert status["budget_cap_usd"] == 12.5
+    assert status["committed_spend_usd"] == 0.75
+
+
+def test_system_status_preserves_diagnostics_when_spend_ledger_is_unavailable(client_and_factory) -> None:
+    client, factory = client_and_factory
+    with factory.begin() as session:
+        session.execute(text("ALTER TABLE ai_spend_approvals RENAME TO unavailable_ai_spend_approvals"))
+
+    response = client.get("/api/v1/system/status")
+    assert response.status_code == 200
+    status = response.json()
+    assert status["database"]["connected"] is True
+    assert status["ai_provider"]["budget_cap_usd"] is None
+    assert status["ai_provider"]["committed_spend_usd"] is None

@@ -17,6 +17,7 @@ Covers the complete 10-stage lifecycle:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import tempfile
@@ -32,6 +33,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
+from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
 
 
 def local_headers() -> dict[str, str]:
@@ -161,6 +163,9 @@ Senior Engineer at CloudCorp leading database migrations.
         headers=local_headers(),
     )
     assert f_emp_res.status_code == 201
+    for fact in (f_skill_res.json(), f_emp_res.json()):
+        verified = api_client.post(f"/api/v1/facts/{fact['fact_id']}/verify", headers=local_headers())
+        assert verified.status_code == 200, verified.text
 
     # ---------------------------------------------------------
     # 4. Job Discovery & Deterministic Match Scoring
@@ -246,6 +251,8 @@ Senior Engineer at CloudCorp leading database migrations.
     # ---------------------------------------------------------
     # 8. Submission Plan & ATS Dry-Run Simulation
     # ---------------------------------------------------------
+    with api_client.app.state.session_factory.begin() as session:
+        seed_trusted_compensation(session, job_id)
     plan_res = api_client.post(
         f"/api/v1/applications/{app_id}/submission-plan",
         json={
@@ -261,11 +268,13 @@ Senior Engineer at CloudCorp leading database migrations.
     assert len(plan_data["packet_sha256"]) == 64
 
     # Explicit candidate approval of the frozen plan
+    packet_review = review_frozen_test_packet(api_client, plan_data, headers=local_headers())
+    assert packet_review.status_code == 200, packet_review.text
     approve_res = api_client.post(
         f"/api/v1/applications/{app_id}/plans/{plan_data['plan_id']}/approve",
         headers=local_headers(),
     )
-    assert approve_res.status_code == 200
+    assert approve_res.status_code == 200, approve_res.text
 
     # Run dry-run simulation (offline safe mock adapter)
     sim_res = api_client.post(
@@ -313,8 +322,13 @@ Senior Engineer at CloudCorp leading database migrations.
 
     # Source registry toggle
     patch_src_res = api_client.patch(
-        "/api/v1/sources/synthetic_fixtures",
-        json={"is_enabled": True},
+        "/api/v1/sources/greenhouse",
+        json={
+            "is_enabled": True,
+            "capability_status": "VERIFIED_READ_ONLY",
+            "terms_reviewed_at": datetime.now(timezone.utc).isoformat(),
+            "terms_review_reference": "Offline contract fixture review",
+        },
         headers=local_headers(),
     )
     assert patch_src_res.status_code == 200
@@ -345,7 +359,7 @@ Senior Engineer at CloudCorp leading database migrations.
     # Commit restore
     commit_res = api_client.post(
         "/api/v1/data/import/commit",
-        json={"bundle": bundle, "overwrite_existing": True},
+        json={"bundle": bundle, "preview_token": prev_data["preview_token"], "overwrite_existing": True},
         headers=local_headers(),
     )
     assert commit_res.status_code == 200, commit_res.text

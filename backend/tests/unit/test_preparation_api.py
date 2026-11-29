@@ -11,11 +11,13 @@ Verifies:
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import tempfile
 from uuid import uuid4
 import pytest
+import httpx
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
@@ -35,7 +37,11 @@ from backend.app.db.models import (
     UserSettingsModel,
 )
 from backend.app.evidence_config import EvidenceSettings
+from backend.app.evaluation.ollama_adapter import OllamaProviderAdapter
 from backend.app.main import create_app
+from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
+from backend.app.services import application_preparation
+from backend.app.services.ai_service import AIGatewayService
 
 
 def local_headers() -> dict[str, str]:
@@ -108,7 +114,7 @@ def prep_client():
         reported_status="PAID",
         evidence_verification_state="VERIFIED",
         source_period="YEAR",
-        source_amount=Decimal("200000.00"),
+        source_amount=Decimal("2000000.00"),
         threshold_amount=Decimal("100000.00"),
         threshold_currency="INR",
         threshold_period="YEAR",
@@ -118,6 +124,8 @@ def prep_client():
         explanation="Verified compensation satisfies floor.",
     )
     session.add(comp_assess)
+    session.flush()
+    seed_trusted_compensation(session, posting.id, amount=2_000_000)
 
     # Seed Candidate Profile
     profile = CandidateProfile(
@@ -185,6 +193,100 @@ def test_preparation_tailor_flow(prep_client: TestClient) -> None:
     assert len(data["addressed_requirements"]) > 0
 
 
+def test_preparation_openapi_describes_results_and_missing_resources(prep_client: TestClient) -> None:
+    spec = prep_client.app.openapi()
+    for method, suffix in [
+        ("post", "tailor"), ("post", "plan"), ("post", "plan/{plan_id}/approve"),
+        ("post", "simulate"), ("post", "recruiter-message"), ("get", "readiness/{posting_id}"),
+    ]:
+        responses = spec["paths"][f"/api/v1/preparation/{suffix}"][method]["responses"]
+        assert "404" in responses
+        ref = responses["200"]["content"]["application/json"]["schema"]["$ref"]
+        assert spec["components"]["schemas"][ref.rsplit("/", 1)[1]]["properties"]
+
+
+@pytest.mark.parametrize(("selected", "revoke_during_selection", "expected_status"), [
+    (["fact_py_01"], False, 200),
+    (["invented-fact"], False, 502),
+    (["fact_py_01", "fact_py_01"], False, 502),
+    ([], False, 502),
+    (["fact_py_01"], True, 409),
+])
+def test_ollama_preparation_selects_only_verified_facts(
+    prep_client, monkeypatch, selected, revoke_during_selection, expected_status,
+):
+    calls = []
+    with prep_client.app.state.session_factory() as session:
+        session.add(CandidateFact(
+            id="legacy-education",
+            fact_type="EDUCATION",
+            value_json={"institution": "Fixture University", "credential": 123},
+            value_hash="a" * 64,
+            verification_state="USER_VERIFIED",
+        ))
+        session.commit()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "127.0.0.1"
+        calls.append(json.loads(request.content))
+        if revoke_during_selection:
+            with prep_client.app.state.session_factory() as session:
+                session.get(CandidateFact, "fact_py_01").verification_state = "REJECTED"
+                session.commit()
+        return httpx.Response(200, json={
+            "done": True,
+            "done_reason": "stop",
+            "message": {"content": json.dumps({"fact_ids": selected})},
+        })
+
+    monkeypatch.setenv("HIRE_STEWARD_OLLAMA_BASE_URL", "http://127.0.0.1:1")
+    gateway = AIGatewayService()
+    gateway.set_adapter("ollama", OllamaProviderAdapter(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(application_preparation, "ai_service", gateway, raising=False)
+
+    response = prep_client.patch("/api/v1/settings", json={"ai_provider_mode": "OLLAMA"}, headers=local_headers())
+    assert response.status_code == 200, response.text
+    assert response.json()["ai_provider_mode"] == "OLLAMA"
+    response = prep_client.post(
+        "/api/v1/preparation/tailor", json={"job_posting_id": "post_test_01"}, headers=local_headers(),
+    )
+    assert len(calls) == 1
+    assert "alex@example.com" not in str(calls[0])
+    evidence = json.loads(calls[0]["messages"][-1]["content"])["evidence"]
+    assert evidence["legacy-education"] == "Fixture University"
+    assert all(not fact_id.startswith("profile_") for fact_id in evidence)
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        draft = response.json()
+        assert draft["generation_mode"] == "OLLAMA"
+        assert "Python" in draft["tailored_resume"]
+        assert "CloudTech" not in draft["tailored_resume"]
+        assert {claim["fact_id"] for claim in draft["grounded_claims"]} == {"fact_py_01"}
+    elif expected_status == 502:
+        assert response.json()["detail"] == "AI_INVALID_EVIDENCE_SELECTION"
+    else:
+        assert response.json()["detail"] == "AI_EVIDENCE_CHANGED"
+
+
+def test_ollama_requires_persisted_facts_before_dispatch(prep_client, monkeypatch):
+    with prep_client.app.state.session_factory() as session:
+        for fact in session.query(CandidateFact).all():
+            fact.verification_state = "REJECTED"
+        session.commit()
+    def reject_dispatch(*args, **kwargs):
+        pytest.fail("Profile-only evidence must not be sent")
+
+    monkeypatch.setattr(application_preparation.ai_service, "execute_task", reject_dispatch)
+    assert prep_client.patch(
+        "/api/v1/settings", json={"ai_provider_mode": "OLLAMA"}, headers=local_headers(),
+    ).status_code == 200
+    response = prep_client.post(
+        "/api/v1/preparation/tailor", json={"job_posting_id": "post_test_01"}, headers=local_headers(),
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "AI_VERIFIED_EVIDENCE_REQUIRED"
+
+
 def test_preparation_plan_flow(prep_client: TestClient) -> None:
     resp = prep_client.post(
         "/api/v1/preparation/plan",
@@ -217,6 +319,9 @@ def test_preparation_simulate_flow(prep_client: TestClient) -> None:
     )
     assert plan_resp.status_code == 200
     plan_id = plan_resp.json()["plan_id"]
+
+    review = review_frozen_test_packet(prep_client, plan_resp.json(), headers=local_headers())
+    assert review.status_code == 200, review.text
 
     # Explicit candidate approval of the frozen plan
     approve_resp = prep_client.post(
@@ -259,9 +364,33 @@ def test_preparation_readiness_flow(prep_client: TestClient) -> None:
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["ready_for_submission"] is True
-    assert len(data["blocking_issues"]) == 0
+    assert data["ready_for_submission"] is False
+    assert [check["passed"] for check in data["checks"] if check["name"] == "Compensation Policy Gate"] == [True]
     check_names = [c["name"] for c in data["checks"]]
     assert "Compensation Policy Gate" in check_names
     assert "Employer Cooldown Gate" in check_names
     assert "Evidence Truthfulness Check" in check_names
+
+
+def test_disabling_auto_tailoring_preserves_explicit_draft_generation(prep_client: TestClient) -> None:
+    headers = local_headers()
+    setting = prep_client.patch("/api/v1/settings", json={"auto_tailor_resume": False}, headers=headers)
+    assert setting.status_code == 200
+    tracked = prep_client.post("/api/v1/applications/track", json={"job_posting_id": "post_test_01"}, headers=headers)
+    assert tracked.status_code == 201
+    application_url = f"/api/v1/applications/{tracked.json()['id']}"
+
+    readiness = prep_client.get("/api/v1/preparation/readiness/post_test_01", headers=headers)
+    assert readiness.status_code == 200
+    assert readiness.json()["ready_for_submission"] is False
+    assert any("resume" in issue.lower() for issue in readiness.json()["blocking_issues"])
+    for response in (
+        prep_client.post(f"{application_url}/submission-plan", headers=headers),
+        prep_client.get(f"{application_url}/handoff", headers=headers),
+    ):
+        assert response.status_code == 422
+        assert response.json()["detail"].startswith("APPLICATION_MATERIALS_INCOMPLETE:")
+
+    draft = prep_client.post("/api/v1/preparation/tailor", json={"job_posting_id": "post_test_01"}, headers=headers)
+    assert draft.status_code == 200
+    assert draft.json()["tailored_resume"]

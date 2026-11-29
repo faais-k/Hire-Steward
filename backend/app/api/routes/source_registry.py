@@ -5,16 +5,41 @@ Manages read-only job discovery sources, terms review status, rate limits, and o
 
 from __future__ import annotations
 
-from typing import Any
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from datetime import datetime, timezone
+from math import ceil
+from typing import Annotated, Literal, TypedDict
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from backend.app.adapters.source_registry import (
+    SourceDisabledError,
+    is_live_discovery_enabled,
+    list_registered_sources,
+    open_public_source,
+)
 from backend.app.api.dependencies import get_session, require_local_same_origin
-from backend.app.db.models import JobSource
+from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
+from backend.app.db.models import DiscoveryCheckpoint, EmployerSubscription, JobSource
+from backend.app.domain.job_posting import DiscoveryRunStatus, JobDiscoveryError, SourceCapabilityStatus, SourceTermsReviewStaleError
+from backend.app.services.job_discovery import (
+    create_employer_subscription,
+    orchestrate_discovery_run,
+    set_employer_subscription_enabled,
+    TERMS_REVIEW_MAX_AGE_SECONDS,
+    verify_source_authorization_gate,
+)
+from backend.app.services.source_request_budget import SourceRequestBudget
 
-router = APIRouter(prefix="/api/v1/sources", tags=["Source Registry"])
+router = APIRouter(
+    prefix="/api/v1/sources", tags=["Source Registry"], responses={503: DATABASE_UNAVAILABLE_RESPONSE}
+)
+SOURCE_NOT_FOUND = error_response("SOURCE_NOT_FOUND: The source is not registered.")
+SOURCE_SUPPORTS_NO_BOARDS = error_response("SOURCE_HAS_NO_PUBLIC_BOARDS: The source has no employer board subscriptions.")
+PUBLIC_SOURCES = frozenset(list_registered_sources())
 
 STATIC_SOURCE_CATALOG = {
     "lever": {
@@ -57,101 +82,354 @@ STATIC_SOURCE_CATALOG = {
 
 class SourcePatchRequest(BaseModel):
     is_enabled: bool | None = None
-    capability_status: str | None = None
-    rate_limit_requests_per_minute: int | None = None
+    capability_status: SourceCapabilityStatus | None = None
+    rate_limit_requests_per_minute: Annotated[int, Field(ge=1, le=120)] | None = None
+    terms_reviewed_at: datetime | None = None
+    terms_review_reference: Annotated[str, StringConstraints(max_length=256)] | None = None
+
+
+class SubscriptionCreateRequest(BaseModel):
+    employer_handle: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")]
+    display_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = None
+
+
+class SubscriptionPatchRequest(BaseModel):
+    is_enabled: bool
+
+
+class SubscriptionResponse(BaseModel):
+    id: str
+    source_name: str
+    employer_handle: str
+    display_name: str | None
+    is_enabled: bool
+    last_successful_run_at: datetime | None
+    circuit_breaker_reason: str | None
+
+
+class SourceResponse(TypedDict):
+    source_name: str
+    display_name: str
+    capability_status: str
+    is_enabled: bool
+    is_read_only: bool
+    rate_limit_requests_per_minute: int
+    min_poll_interval_seconds: int
+    terms_reviewed_at: str | None
+    terms_review_reference: str | None
+    live_fetching_enabled: bool
+    notes: str
+
+
+class SourceSyncResponse(TypedDict):
+    status: Literal["COMPLETED"]
+    source_name: str
+    display_name: str
+    message: str
+    subscription_id: str
+    run_id: str
+    jobs_ingested: int
+    jobs_updated: int
+    jobs_seen: int
+    pages_processed: int
+    timestamp: str
+
+
+class SyncRequest(BaseModel):
+    subscription_id: Annotated[str, StringConstraints(min_length=1, max_length=36)] | None = None
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def _fresh_review(source: JobSource) -> bool:
+    if source.terms_reviewed_at is None or not (source.terms_review_reference or "").strip():
+        return False
+    age = datetime.now(timezone.utc) - _as_utc(source.terms_reviewed_at)
+    return 0 <= age.total_seconds() <= TERMS_REVIEW_MAX_AGE_SECONDS
+
+
+def _serialize_source(source_name: str, source: JobSource | None) -> SourceResponse:
+    meta = STATIC_SOURCE_CATALOG[source_name]
+    return {
+        "source_name": source_name,
+        "display_name": source.display_name if source else meta["display_name"],
+        "capability_status": source.capability_status if source else meta["default_status"],
+        "is_enabled": source.is_enabled if source else source_name in ("manual", "fixtures"),
+        "is_read_only": True,
+        "rate_limit_requests_per_minute": source.rate_limit_requests_per_minute if source else meta["rate_limit"],
+        "min_poll_interval_seconds": source.min_poll_interval_seconds if source else meta["poll_interval"],
+        "terms_reviewed_at": source.terms_reviewed_at.isoformat() if source and source.terms_reviewed_at else None,
+        "terms_review_reference": source.terms_review_reference if source else None,
+        "live_fetching_enabled": bool(
+            source_name in PUBLIC_SOURCES and source and source.is_enabled
+            and source.capability_status == SourceCapabilityStatus.VERIFIED_READ_ONLY
+            and _fresh_review(source) and is_live_discovery_enabled()
+        ),
+        "notes": meta["notes"],
+    }
+
+
+def _get_or_create_source(session: Session, source_name: str) -> JobSource:
+    if source_name not in STATIC_SOURCE_CATALOG:
+        raise HTTPException(status_code=404, detail="SOURCE_NOT_FOUND")
+    source = session.get(JobSource, source_name)
+    if source is not None:
+        return source
+    meta = STATIC_SOURCE_CATALOG[source_name]
+    source = JobSource(
+        source_name=source_name,
+        display_name=meta["display_name"],
+        capability_status=meta["default_status"],
+        is_enabled=False,
+        rate_limit_requests_per_minute=meta["rate_limit"],
+        min_poll_interval_seconds=meta["poll_interval"],
+    )
+    try:
+        with session.begin_nested():
+            session.add(source)
+            session.flush()
+    except IntegrityError:
+        existing = session.get(JobSource, source_name)
+        if existing is not None:
+            return existing
+        raise
+    return source
+
+
+def _public_source_required(source_name: str) -> None:
+    if source_name not in STATIC_SOURCE_CATALOG:
+        raise HTTPException(status_code=404, detail="SOURCE_NOT_FOUND")
+    if source_name not in PUBLIC_SOURCES:
+        raise HTTPException(status_code=409, detail="SOURCE_HAS_NO_PUBLIC_BOARDS")
+
+
+def _serialize_subscription(
+    subscription: EmployerSubscription,
+    checkpoint: DiscoveryCheckpoint | None,
+) -> SubscriptionResponse:
+    return SubscriptionResponse(
+        id=subscription.id,
+        source_name=subscription.source_name,
+        employer_handle=subscription.employer_handle,
+        display_name=subscription.display_name,
+        is_enabled=subscription.is_enabled,
+        last_successful_run_at=checkpoint.last_successful_run_at if checkpoint else None,
+        circuit_breaker_reason=checkpoint.circuit_breaker_reason if checkpoint else None,
+    )
 
 
 @router.get("")
-def list_sources(session: Session = Depends(get_session)) -> list[dict[str, Any]]:
+def list_sources(session: Session = Depends(get_session)) -> list[SourceResponse]:
     """List all available job sources with real database status and local safety flags."""
     db_sources = {s.source_name: s for s in session.scalars(select(JobSource)).all()}
-
-    results = []
-    for s_name, meta in STATIC_SOURCE_CATALOG.items():
-        db_s = db_sources.get(s_name)
-        if db_s is not None:
-            results.append({
-                "source_name": db_s.source_name,
-                "display_name": db_s.display_name,
-                "capability_status": db_s.capability_status,
-                "is_enabled": db_s.is_enabled,
-                "is_read_only": True,
-                "rate_limit_requests_per_minute": db_s.rate_limit_requests_per_minute,
-                "min_poll_interval_seconds": db_s.min_poll_interval_seconds,
-                "terms_reviewed_at": db_s.terms_reviewed_at.isoformat() if db_s.terms_reviewed_at else None,
-                "terms_review_reference": db_s.terms_review_reference,
-                "live_fetching_enabled": False,  # Strict offline local-first default
-                "notes": meta["notes"],
-            })
-        else:
-            results.append({
-                "source_name": s_name,
-                "display_name": meta["display_name"],
-                "capability_status": meta["default_status"],
-                "is_enabled": s_name in ("manual", "fixtures"),
-                "is_read_only": True,
-                "rate_limit_requests_per_minute": meta["rate_limit"],
-                "min_poll_interval_seconds": meta["poll_interval"],
-                "terms_reviewed_at": None,
-                "terms_review_reference": None,
-                "live_fetching_enabled": False,
-                "notes": meta["notes"],
-            })
-
-    return results
+    return [_serialize_source(name, db_sources.get(name)) for name in STATIC_SOURCE_CATALOG]
 
 
-@router.patch("/{source_name}")
+@router.patch("/{source_name}", responses={
+    400: error_response("TERMS_REVIEW_REQUIRED or TERMS_REVIEW_STALE when enabling the source."),
+    404: SOURCE_NOT_FOUND,
+})
 def update_source(
     source_name: str,
     payload: SourcePatchRequest,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
-) -> dict[str, Any]:
+) -> SourceResponse:
     """Update source capability status and rate limit in database."""
-    source = session.get(JobSource, source_name)
-    if source is None:
-        if source_name not in STATIC_SOURCE_CATALOG:
-            raise HTTPException(status_code=404, detail="SOURCE_NOT_FOUND")
-        # Initialize record in DB
-        meta = STATIC_SOURCE_CATALOG[source_name]
-        source = JobSource(
-            source_name=source_name,
-            display_name=meta["display_name"],
-            capability_status=meta["default_status"],
-            is_enabled=False,
-            rate_limit_requests_per_minute=meta["rate_limit"],
-            min_poll_interval_seconds=meta["poll_interval"],
-        )
-        session.add(source)
+    source = _get_or_create_source(session, source_name)
+
+    if payload.terms_reviewed_at is not None:
+        source.terms_reviewed_at = payload.terms_reviewed_at
+    if payload.terms_review_reference is not None:
+        source.terms_review_reference = payload.terms_review_reference.strip()
 
     if payload.capability_status is not None:
         source.capability_status = payload.capability_status
+        if payload.capability_status != SourceCapabilityStatus.VERIFIED_READ_ONLY:
+            source.is_enabled = False
+
     if payload.rate_limit_requests_per_minute is not None:
-        if payload.rate_limit_requests_per_minute <= 0:
-            raise HTTPException(status_code=422, detail="Rate limit must be positive")
         source.rate_limit_requests_per_minute = payload.rate_limit_requests_per_minute
+
     if payload.is_enabled is not None:
         if payload.is_enabled:
-            # Enforce gate: cannot enable unless terms review has verified it
-            if source.capability_status != "VERIFIED_READ_ONLY":
+            if source.capability_status != SourceCapabilityStatus.VERIFIED_READ_ONLY:
                 raise HTTPException(
                     status_code=400,
                     detail="TERMS_REVIEW_REQUIRED: Cannot enable source without prior VERIFIED_READ_ONLY terms review.",
+                )
+            if not _fresh_review(source):
+                raise HTTPException(
+                    status_code=400,
+                    detail="TERMS_REVIEW_STALE: Source terms review is missing, in the future, or older than 365 days.",
                 )
             source.is_enabled = True
         else:
             source.is_enabled = False
 
     session.commit()
+    return _serialize_source(source_name, source)
+
+
+@router.get("/{source_name}/subscriptions", responses={404: SOURCE_NOT_FOUND, 409: SOURCE_SUPPORTS_NO_BOARDS})
+def list_source_subscriptions(
+    source_name: str,
+    session: Session = Depends(get_session),
+) -> list[SubscriptionResponse]:
+    _public_source_required(source_name)
+    rows = session.execute(
+        select(EmployerSubscription, DiscoveryCheckpoint)
+        .outerjoin(DiscoveryCheckpoint, DiscoveryCheckpoint.subscription_id == EmployerSubscription.id)
+        .where(EmployerSubscription.source_name == source_name)
+        .order_by(EmployerSubscription.employer_handle)
+    )
+    return [_serialize_subscription(subscription, checkpoint) for subscription, checkpoint in rows]
+
+
+@router.post("/{source_name}/subscriptions", status_code=201, responses={
+    404: SOURCE_NOT_FOUND,
+    409: error_response("SOURCE_HAS_NO_PUBLIC_BOARDS or SUBSCRIPTION_ALREADY_EXISTS."),
+})
+def add_source_subscription(
+    source_name: str,
+    payload: SubscriptionCreateRequest,
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> SubscriptionResponse:
+    _public_source_required(source_name)
+    _get_or_create_source(session, source_name)
+    handle = payload.employer_handle if source_name == "ashby" else payload.employer_handle.lower()
+    try:
+        subscription = create_employer_subscription(
+            session, source_name, handle, payload.display_name or None
+        )
+    except IntegrityError:
+        existing = session.scalar(
+            select(EmployerSubscription.id).where(
+                EmployerSubscription.source_name == source_name,
+                EmployerSubscription.employer_handle == handle,
+            )
+        )
+        if existing is not None:
+            raise HTTPException(status_code=409, detail="SUBSCRIPTION_ALREADY_EXISTS") from None
+        raise
+    session.commit()
+    return _serialize_subscription(subscription, session.get(DiscoveryCheckpoint, subscription.id))
+
+
+@router.patch("/{source_name}/subscriptions/{subscription_id}", responses={
+    404: error_response("SOURCE_NOT_FOUND or SUBSCRIPTION_NOT_FOUND for this source."),
+    409: SOURCE_SUPPORTS_NO_BOARDS,
+})
+def update_source_subscription(
+    source_name: str,
+    subscription_id: str,
+    payload: SubscriptionPatchRequest,
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> SubscriptionResponse:
+    _public_source_required(source_name)
+    subscription = session.get(EmployerSubscription, subscription_id)
+    if subscription is None or subscription.source_name != source_name:
+        raise HTTPException(status_code=404, detail="SUBSCRIPTION_NOT_FOUND")
+    subscription = set_employer_subscription_enabled(session, subscription_id, payload.is_enabled)
+    session.commit()
+    return _serialize_subscription(subscription, session.get(DiscoveryCheckpoint, subscription_id))
+
+@router.post("/{source_name}/sync", responses={
+    404: error_response("SOURCE_NOT_FOUND or SUBSCRIPTION_NOT_FOUND for this source."),
+    409: error_response("Live discovery is disabled, a board must be selected, or the source cannot sync now."),
+    429: {
+        **error_response("SOURCE_POLL_INTERVAL_ACTIVE or the source request limit was reached."),
+        "headers": {"Retry-After": {"description": "Seconds before retry, when known.", "schema": {"type": "integer"}}},
+    },
+    502: error_response("The source returned an unusable response or the discovery run failed."),
+    503: error_response("The local database or source rate state is unavailable."),
+})
+def sync_source(
+    source_name: str,
+    request: Request,
+    payload: SyncRequest | None = None,
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> SourceSyncResponse:
+    """Synchronize one enabled public employer board with the canonical discovery pipeline."""
+    _public_source_required(source_name)
+    if not is_live_discovery_enabled():
+        raise HTTPException(status_code=409, detail="LIVE_DISCOVERY_DISABLED")
+    subscription_id = payload.subscription_id if payload is not None else None
+    if subscription_id is None:
+        subscriptions = list(session.scalars(
+            select(EmployerSubscription.id)
+            .where(EmployerSubscription.source_name == source_name, EmployerSubscription.is_enabled.is_(True))
+            .limit(2)
+        ))
+        if len(subscriptions) != 1:
+            raise HTTPException(status_code=409, detail="SELECT_EMPLOYER_SUBSCRIPTION")
+        subscription_id = subscriptions[0]
+    else:
+        subscription = session.get(EmployerSubscription, subscription_id)
+        if subscription is None or subscription.source_name != source_name:
+            raise HTTPException(status_code=404, detail="SUBSCRIPTION_NOT_FOUND")
+
+    try:
+        source, _ = verify_source_authorization_gate(session, source_name, subscription_id)
+    except SourceTermsReviewStaleError as exc:
+        source = session.get(JobSource, source_name)
+        if source is not None:
+            source.capability_status = SourceCapabilityStatus.NEEDS_REVIEW
+            source.is_enabled = False
+            session.commit()
+        raise HTTPException(status_code=409, detail=exc.code) from None
+    except JobDiscoveryError as exc:
+        raise HTTPException(status_code=409, detail=exc.code) from None
+
+    display_name = source.display_name
+    min_poll_interval = source.min_poll_interval_seconds
+    session.rollback()
+    try:
+        with open_public_source(
+            source_name,
+            SourceRequestBudget(session.get_bind(), source_name, subscription_id),
+            transport=getattr(request.app.state, "discovery_transport", None),
+        ) as adapter:
+            checkpoint = session.get(DiscoveryCheckpoint, subscription_id)
+            if checkpoint is not None and checkpoint.last_successful_run_at is not None:
+                elapsed = datetime.now(timezone.utc) - _as_utc(checkpoint.last_successful_run_at)
+                wait = ceil(min_poll_interval - elapsed.total_seconds())
+                if wait > 0:
+                    raise HTTPException(
+                        status_code=429, detail="SOURCE_POLL_INTERVAL_ACTIVE", headers={"Retry-After": str(wait)}
+                    )
+            session.rollback()
+            result = orchestrate_discovery_run(session, subscription_id, adapter)
+    except (JobDiscoveryError, SourceDisabledError) as exc:
+        http_status = 503 if exc.code == "SOURCE_RATE_STATE_UNAVAILABLE" else 409
+        raise HTTPException(status_code=http_status, detail=exc.code) from None
+    if result.status != DiscoveryRunStatus.SUCCEEDED:
+        http_status = {
+            "RATE_LIMIT_EXCEEDED": 429,
+            "LEASE_ACTIVE": 409,
+            "SOURCE_RATE_STATE_UNAVAILABLE": 503,
+        }.get(result.error_code, 502)
+        headers = (
+            {"Retry-After": str(result.retry_after_seconds)}
+            if http_status == 429 and result.retry_after_seconds is not None else None
+        )
+        raise HTTPException(status_code=http_status, detail=result.error_code or "DISCOVERY_SYNC_FAILED", headers=headers)
 
     return {
-        "source_name": source.source_name,
-        "display_name": source.display_name,
-        "capability_status": source.capability_status,
-        "is_enabled": source.is_enabled,
-        "is_read_only": True,
-        "rate_limit_requests_per_minute": source.rate_limit_requests_per_minute,
-        "min_poll_interval_seconds": source.min_poll_interval_seconds,
-        "live_fetching_enabled": False,
+        "status": "COMPLETED",
+        "source_name": source_name,
+        "display_name": display_name,
+        "message": "Board synchronized." if result.items_seen else "The board returned no postings.",
+        "subscription_id": subscription_id,
+        "run_id": result.run_id,
+        "jobs_ingested": result.items_new,
+        "jobs_updated": result.items_updated,
+        "jobs_seen": result.items_seen,
+        "pages_processed": result.pages_processed,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }

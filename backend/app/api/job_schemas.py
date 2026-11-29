@@ -1,0 +1,129 @@
+"""Wire models for discovered and manually entered job postings."""
+
+from typing import Any
+
+from pydantic import BaseModel
+
+from backend.app.domain.job_matching import MatchScoreBreakdown
+
+
+class JobMatchSummary(BaseModel):
+    fit_tier: str
+    overall_score: float | None
+    confidence_level: str
+    required_coverage: float | None
+    preferred_coverage: float | None
+    gaps_count: int
+    uncertainties_count: int
+
+
+class PostingIdentity(BaseModel):
+    id: str
+    posting_id: str
+    employer_handle: str
+    source_name: str
+    source_type: str
+    source_verification_status: str
+    lifecycle_status: str
+    is_synthetic_fixture: bool
+    is_user_entered: bool
+
+
+class JobIntakeResponse(PostingIdentity):
+    status: str
+    title: str
+    location: str | None
+    workplace_type: str | None
+    canonical_url: str | None
+    created_at: str
+    assessment: JobMatchSummary
+
+
+class ObservedPosting(PostingIdentity):
+    first_observed_at: str
+    last_observed_at: str
+    targeting_status: str | None = None
+    targeting_reason: str | None = None
+
+
+class SearchScores(BaseModel):
+    rrf_score: float
+    bm25_score: float
+    dense_score: float | None
+    skill_overlap_ratio: float | None
+
+
+class Opportunity(ObservedPosting):
+    title: str
+    location: str | None
+    workplace_type: str | None
+    published_at: str | None
+    publication_date_status: str
+    is_reference_url_only: bool
+    assessment: JobMatchSummary
+    search_scores: SearchScores | None = None
+
+
+class OpportunityList(BaseModel):
+    items: list[Opportunity]
+    total: int
+    limit: int
+    offset: int
+    candidate_evidence_count: int
+    is_synthetic_fixture: bool
+    demo_fixtures_available: bool
+
+
+class PostingDetail(ObservedPosting):
+    version: int
+
+
+class SnapshotDetail(BaseModel):
+    id: str
+    title: str
+    location: str | None
+    commitment: str | None
+    team: str | None
+    department: str | None
+    level: str | None
+    workplace_type: str | None
+    published_at: str | None
+    publication_date_status: str
+    canonical_url: str | None
+    apply_url: str | None
+    is_reference_url_only: bool
+    description_plain: str
+    lists_json: list[dict[str, Any]]
+    additional_plain: str | None
+    captured_at: str
+
+
+class MatchDetail(BaseModel):
+    id: str
+    scoring_version: str
+    fit_tier: str
+    overall_score: float | None
+    scores: MatchScoreBreakdown
+    confidence_level: str
+    confidence_reasons: list[str]
+    required_evaluations: list[dict[str, Any]]
+    preferred_evaluations: list[dict[str, Any]]
+    structural_evaluations: list[dict[str, Any]]
+    qualification_gaps: list[str]
+    uncertainties: list[str]
+    overall_explanation: str
+    heuristic_notice: str
+    assessed_at: str
+
+
+class OpportunityDetail(BaseModel):
+    posting: PostingDetail
+    snapshot: SnapshotDetail
+    assessment: MatchDetail
+
+
+class FixtureSeedResult(BaseModel):
+    status: str
+    postings_seeded: int
+    source: str
+    message: str

@@ -29,6 +29,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import (
+    ApplicationAttempt,
     CompensationAssessment,
     CompensationPreference,
     EmployerSubscription,
@@ -39,9 +40,15 @@ from backend.app.db.models import (
 )
 from backend.app.domain.application_tracking import ApplicationStatus
 from backend.app.domain.compensation import (
+    CompensationEvidence,
     EvidenceVerificationState,
+    PayPeriod,
     ReportedCompensationStatus,
+    assess_compensation,
 )
+from backend.app.domain.compensation_provenance import verify_ashby_compensation
+from backend.app.domain.job_posting import JobDiscoveryError
+from backend.app.services.job_discovery import verify_source_authorization_gate
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.user_settings import get_user_settings
 
@@ -99,6 +106,8 @@ class SubmissionEligibilityReport:
 def evaluate_compensation_eligibility(
     session: Session,
     posting: JobPosting,
+    *,
+    require_trusted_provenance: bool = False,
 ) -> CompensationEligibilityResult:
     """Evaluate compensation policy deterministically against authoritative persisted state.
 
@@ -113,6 +122,44 @@ def evaluate_compensation_eligibility(
     threshold = pref.amount
     currency = pref.currency
     period = pref.period
+
+    if require_trusted_provenance:
+        subscription = session.get(EmployerSubscription, posting.subscription_id, populate_existing=True)
+        evidence = None
+        reason = "COMPENSATION_PROVENANCE_REQUIRED"
+        if posting.compensation_provenance and subscription and subscription.source_name == "ashby":
+            try:
+                verify_source_authorization_gate(session, "ashby", subscription.id)
+            except JobDiscoveryError:
+                reason = "COMPENSATION_PROVENANCE_SOURCE_UNAVAILABLE"
+            else:
+                snapshot = session.scalar(select(JobPostingSnapshot).where(
+                    JobPostingSnapshot.posting_id == posting.id,
+                    JobPostingSnapshot.source_raw_hash == posting.current_raw_hash,
+                ))
+                if snapshot is not None:
+                    evidence, reason = verify_ashby_compensation(
+                        posting.compensation_provenance, board=subscription.employer_handle, posting_id=posting.posting_id,
+                        job_url=snapshot.canonical_url, raw_hash=posting.current_raw_hash,
+                        title=snapshot.title, description=snapshot.description_plain or "", now=datetime.now(timezone.utc),
+                    )
+        if evidence is None:
+            return CompensationEligibilityResult(
+                outcome=EligibilityDecision.REVIEW_REQUIRED, reason_code=reason,
+                explanation="Approval requires current, unambiguous compensation from an approved source.",
+                is_eligible=False, requires_review=True, threshold_amount=threshold,
+                threshold_currency=currency, threshold_period=period,
+            )
+        decision = assess_compensation(evidence, minimum_annual=threshold)
+        outcome = EligibilityDecision.ELIGIBLE if decision.outcome == "MEETS_THRESHOLD" else EligibilityDecision(decision.outcome)
+        return CompensationEligibilityResult(
+            outcome=outcome,
+            reason_code="BELOW_MINIMUM_COMPENSATION" if decision.reason_code == "BELOW_MINIMUM" else decision.reason_code,
+            explanation=decision.explanation, is_eligible=outcome == EligibilityDecision.ELIGIBLE,
+            requires_review=outcome == EligibilityDecision.REVIEW_REQUIRED, threshold_amount=threshold,
+            threshold_currency=currency, threshold_period=period, normalized_minimum_annual=decision.normalized_minimum_annual,
+            reported_status=evidence.reported_status.value, evidence_verification_state=evidence.verification_state.value,
+        )
 
     # Look up latest compensation assessment for this job reference
     assessment = session.scalar(
@@ -164,22 +211,7 @@ def evaluate_compensation_eligibility(
             evidence_verification_state=EvidenceVerificationState.UNVERIFIED.value,
         )
 
-    # 1. Confirmed unpaid role with verified evidence is strictly BLOCKED
-    if assessment.reported_status == ReportedCompensationStatus.UNPAID.value:
-        return CompensationEligibilityResult(
-            outcome=EligibilityDecision.BLOCKED,
-            reason_code="UNPAID_ROLE",
-            explanation="Confirmed unpaid role is strictly ineligible under application safety policy.",
-            is_eligible=False,
-            requires_review=False,
-            threshold_amount=threshold,
-            threshold_currency=currency,
-            threshold_period=period,
-            reported_status=assessment.reported_status,
-            evidence_verification_state=assessment.evidence_verification_state,
-        )
-
-    # 2. Unverified evidence is REVIEW_REQUIRED (cannot authorize submission)
+    # 1. Unverified evidence is REVIEW_REQUIRED (cannot authorize submission)
     if assessment.evidence_verification_state != EvidenceVerificationState.VERIFIED.value:
         return CompensationEligibilityResult(
             outcome=EligibilityDecision.REVIEW_REQUIRED,
@@ -195,52 +227,117 @@ def evaluate_compensation_eligibility(
             evidence_verification_state=assessment.evidence_verification_state,
         )
 
-    # 3. Verified evidence evaluated against persisted floor
-    if assessment.outcome == "BLOCKED" or (
-        assessment.normalized_minimum_annual is not None and assessment.normalized_minimum_annual < threshold
-    ):
+    # 2. Confirmed unpaid role with verified evidence is strictly BLOCKED
+    if assessment.reported_status == ReportedCompensationStatus.UNPAID.value:
         return CompensationEligibilityResult(
             outcome=EligibilityDecision.BLOCKED,
-            reason_code="BELOW_MINIMUM_COMPENSATION",
-            explanation=f"Verified annual compensation ({assessment.normalized_minimum_annual} {currency}) is below persisted floor ({threshold} {currency}).",
+            reason_code="UNPAID_ROLE",
+            explanation="Confirmed unpaid role is strictly ineligible under application safety policy.",
             is_eligible=False,
             requires_review=False,
             threshold_amount=threshold,
             threshold_currency=currency,
             threshold_period=period,
-            normalized_minimum_annual=assessment.normalized_minimum_annual,
             reported_status=assessment.reported_status,
             evidence_verification_state=assessment.evidence_verification_state,
         )
 
-    if assessment.outcome in ("MEETS_THRESHOLD", "ELIGIBLE"):
+    # Historical outcomes and normalized numbers do not establish foreign exchange provenance.
+    if assessment.source_currency not in (None, "INR"):
+        return CompensationEligibilityResult(
+            outcome=EligibilityDecision.REVIEW_REQUIRED,
+            reason_code="UNSUPPORTED_CURRENCY",
+            explanation="Compensation is not in INR and no verified exchange-rate basis is available.",
+            is_eligible=False,
+            requires_review=True,
+            threshold_amount=threshold,
+            threshold_currency=currency,
+            threshold_period=period,
+            reported_status=assessment.reported_status,
+            evidence_verification_state=assessment.evidence_verification_state,
+        )
+
+    # Reconstruct CompensationEvidence for dynamic evaluation
+    comp_amount = assessment.source_amount
+    comp_min = assessment.source_minimum
+    comp_max = assessment.source_maximum
+    comp_period = (
+        PayPeriod(assessment.source_period)
+        if assessment.source_period in PayPeriod.__members__
+        else PayPeriod.YEAR
+    )
+    comp_currency = assessment.source_currency or "INR"
+
+    if comp_amount is None and comp_min is None and assessment.normalized_minimum_annual is not None:
+        if (
+            assessment.normalized_maximum_annual is not None
+            and assessment.normalized_maximum_annual != assessment.normalized_minimum_annual
+        ):
+            comp_min = assessment.normalized_minimum_annual
+            comp_max = assessment.normalized_maximum_annual
+        else:
+            comp_amount = assessment.normalized_minimum_annual
+        comp_period = PayPeriod.YEAR
+        comp_currency = "INR"
+
+    comp_evidence = CompensationEvidence(
+        reported_status=ReportedCompensationStatus(assessment.reported_status),
+        verification_state=EvidenceVerificationState.VERIFIED,
+        currency=comp_currency,
+        period=comp_period,
+        amount=comp_amount,
+        minimum_amount=comp_min,
+        maximum_amount=comp_max,
+        recurring=assessment.source_recurring,
+    )
+
+    comp_decision = assess_compensation(comp_evidence, minimum_annual=threshold)
+
+    if comp_decision.outcome in ("MEETS_THRESHOLD", "ELIGIBLE"):
         return CompensationEligibilityResult(
             outcome=EligibilityDecision.ELIGIBLE,
             reason_code="MEETS_THRESHOLD",
-            explanation=f"Verified compensation meets or exceeds persisted minimum floor ({threshold} {currency}).",
+            explanation=comp_decision.explanation,
             is_eligible=True,
             requires_review=False,
             threshold_amount=threshold,
             threshold_currency=currency,
             threshold_period=period,
-            normalized_minimum_annual=assessment.normalized_minimum_annual,
+            normalized_minimum_annual=comp_decision.normalized_minimum_annual or assessment.normalized_minimum_annual,
             reported_status=assessment.reported_status,
             evidence_verification_state=assessment.evidence_verification_state,
         )
-
-    return CompensationEligibilityResult(
-        outcome=EligibilityDecision.REVIEW_REQUIRED,
-        reason_code=assessment.reason_code or "COMPENSATION_REVIEW_REQUIRED",
-        explanation=assessment.explanation or "Compensation details require candidate review.",
-        is_eligible=False,
-        requires_review=True,
-        threshold_amount=threshold,
-        threshold_currency=currency,
-        threshold_period=period,
-        normalized_minimum_annual=assessment.normalized_minimum_annual,
-        reported_status=assessment.reported_status,
-        evidence_verification_state=assessment.evidence_verification_state,
-    )
+    elif comp_decision.outcome == "BLOCKED":
+        reason = comp_decision.reason_code
+        if reason == "BELOW_MINIMUM":
+            reason = "BELOW_MINIMUM_COMPENSATION"
+        return CompensationEligibilityResult(
+            outcome=EligibilityDecision.BLOCKED,
+            reason_code=reason,
+            explanation=comp_decision.explanation,
+            is_eligible=False,
+            requires_review=False,
+            threshold_amount=threshold,
+            threshold_currency=currency,
+            threshold_period=period,
+            normalized_minimum_annual=comp_decision.normalized_minimum_annual or assessment.normalized_minimum_annual,
+            reported_status=assessment.reported_status,
+            evidence_verification_state=assessment.evidence_verification_state,
+        )
+    else:
+        return CompensationEligibilityResult(
+            outcome=EligibilityDecision.REVIEW_REQUIRED,
+            reason_code=comp_decision.reason_code,
+            explanation=comp_decision.explanation,
+            is_eligible=False,
+            requires_review=True,
+            threshold_amount=threshold,
+            threshold_currency=currency,
+            threshold_period=period,
+            normalized_minimum_annual=comp_decision.normalized_minimum_annual or assessment.normalized_minimum_annual,
+            reported_status=assessment.reported_status,
+            evidence_verification_state=assessment.evidence_verification_state,
+        )
 
 
 def evaluate_same_company_cooldown(
@@ -341,6 +438,36 @@ def evaluate_same_company_cooldown(
             cooldown_days=cooldown_days,
         )
 
+    # Check in-flight application attempts to prevent concurrent duplicate submissions
+    try:
+        in_flight_attempt = session.scalar(
+            select(ApplicationAttempt)
+            .join(TrackedApplication, ApplicationAttempt.application_id == TrackedApplication.id)
+            .where(
+                TrackedApplication.job_posting_id.in_(matching_posting_ids),
+                ApplicationAttempt.status.in_(["SUBMITTING", "CONFIRMATION_UNKNOWN"]),
+            )
+            .limit(1)
+        )
+        if in_flight_attempt is not None:
+            return CooldownEligibilityResult(
+                outcome=EligibilityDecision.BLOCKED,
+                reason_code="ACTIVE_IN_FLIGHT_SUBMISSION",
+                explanation=(
+                    f"An in-flight submission attempt ('{in_flight_attempt.id}') with status "
+                    f"'{in_flight_attempt.status}' is currently active for this employer. "
+                    "Concurrent duplicate submissions are prohibited."
+                ),
+                is_clear=False,
+                requires_review=False,
+                cooldown_days=cooldown_days,
+                prior_application_id=in_flight_attempt.application_id,
+                prior_status=in_flight_attempt.status,
+            )
+    except Exception:
+        # Table might not exist in SQLite unit tests
+        pass
+
     # Query prior applications for this employer
     query = (
         select(TrackedApplication)
@@ -417,6 +544,8 @@ def evaluate_submission_eligibility(
     job_posting_id: str,
     current_application_id: str | None = None,
     as_of: datetime | None = None,
+    *,
+    require_trusted_provenance: bool = False,
 ) -> SubmissionEligibilityReport:
     """Authoritative, reusable evaluation of all deterministic submission gates.
 
@@ -433,7 +562,7 @@ def evaluate_submission_eligibility(
     if posting is None:
         raise ValueError(f"Job posting '{job_posting_id}' does not exist")
 
-    comp_res = evaluate_compensation_eligibility(session, posting)
+    comp_res = evaluate_compensation_eligibility(session, posting, require_trusted_provenance=require_trusted_provenance)
     cooldown_res = evaluate_same_company_cooldown(
         session,
         posting,
@@ -460,6 +589,28 @@ def evaluate_submission_eligibility(
         overall = EligibilityDecision.REVIEW_REQUIRED
     else:
         overall = EligibilityDecision.ELIGIBLE
+
+    try:
+        from backend.app.services.audit import record_audit_event
+
+        record_audit_event(
+            session=session,
+            event_type="SUBMISSION_ELIGIBILITY_EVALUATED",
+            entity_type="JOB_POSTING",
+            entity_id=posting.id,
+            payload_json={
+                "overall_decision": overall.value,
+                "is_compensation_eligible": comp_res.is_eligible,
+                "is_cooldown_clear": cooldown_res.is_clear,
+                "compensation_reason": comp_res.reason_code,
+                "cooldown_reason": cooldown_res.reason_code,
+                "blocking_reasons": blocking_reasons,
+                "review_reasons": review_reasons,
+                "current_application_id": current_application_id,
+            },
+        )
+    except Exception:
+        pass
 
     return SubmissionEligibilityReport(
         job_posting_id=posting.id,

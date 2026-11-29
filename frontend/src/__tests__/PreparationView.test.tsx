@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { PreparationView } from '../views/PreparationView';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { parseActionError, PreparationView } from '../views/PreparationView';
 import { api, ApiError } from '../api/client';
 import type { JobPosting } from '../types';
 
@@ -23,9 +23,93 @@ const mockJobs: JobPosting[] = [
   },
 ];
 
+const frozenMaterials = {
+  resume_markdown: '# Frozen Resume',
+  cover_letter_markdown: '# Frozen Cover Letter',
+  answers: [{ question: 'What did you build?', answer: 'A resilient task queue.', category: 'technical' }],
+};
+
+function mockPacketReview() {
+  return vi.spyOn(api, 'reviewSubmissionPlan').mockResolvedValueOnce({
+    review_state: 'USER_REVIEWED', approval_state: 'REVIEW_REQUIRED', packet_hash: 'e'.repeat(64),
+  });
+}
+
+async function recordPacketReview() {
+  fireEvent.click(await screen.findByRole('button', { name: 'Record Packet Review' }));
+  expect(await screen.findByText('REVIEWED')).toBeVisible();
+}
+
 describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.restoreAllMocks();
+  });
+
+  it('reports disabled simulation as a policy block', () => {
+    const error = parseActionError(
+      new ApiError(422, 'SIMULATION_DISABLED: Dry-run simulation is disabled in Settings.'),
+      'simulate',
+      vi.fn(),
+    );
+    expect(error.category).toBe('POLICY_BLOCKED');
+    expect(error.message).toContain('disabled in Settings');
+  });
+
+  it('preserves the edited draft when generation has insufficient evidence', async () => {
+    vi.spyOn(api, 'generateTailoredDraft').mockResolvedValueOnce({
+      tailored_resume: '',
+      tailored_cover_letter: '',
+      grounded_claims: [],
+      has_sufficient_evidence: false,
+    });
+    render(<PreparationView jobs={mockJobs} selectedJobId="job-101" onSelectJob={() => {}} />);
+    const resumeEditor = document.getElementById('prep-resume-editor') as HTMLTextAreaElement;
+    fireEvent.change(resumeEditor, { target: { value: '# My reviewed resume' } });
+    fireEvent.click(document.getElementById('prep-generate-btn')!);
+    expect(await screen.findByText('Insufficient Candidate Evidence')).toBeVisible();
+    expect(resumeEditor.value).toBe('# My reviewed resume');
+    expect(screen.queryByText(/successfully generated/)).not.toBeInTheDocument();
+  });
+
+  it('labels a completed Ollama-assisted draft accurately', async () => {
+    vi.spyOn(api, 'generateTailoredDraft').mockResolvedValueOnce({
+      tailored_resume: '# Verified Python experience',
+      tailored_cover_letter: 'Dear hiring team',
+      grounded_claims: [],
+      generation_mode: 'OLLAMA',
+      has_sufficient_evidence: true,
+    });
+    render(<PreparationView jobs={mockJobs} selectedJobId="job-101" onSelectJob={() => {}} />);
+    fireEvent.click(document.getElementById('prep-generate-btn')!);
+    expect(await screen.findByText(/Ollama selected verified evidence/)).toBeVisible();
+  });
+
+  it('retains generated evidence when the candidate edits and freezes the draft', async () => {
+    vi.spyOn(api, 'generateTailoredDraft').mockResolvedValueOnce({
+      tailored_resume: '# Generated resume',
+      tailored_cover_letter: 'Dear hiring team',
+      draft_evidence_token: 'signed-evidence',
+      grounded_claims: [],
+    });
+    const freeze = vi.spyOn(api, 'createSubmissionPlan').mockResolvedValueOnce({
+      ...frozenMaterials,
+      plan_id: 'generated-plan',
+      plan_hash: 'a'.repeat(64),
+      message: 'Frozen',
+      is_compensation_eligible: false,
+      is_cooldown_clear: true,
+    });
+    render(<PreparationView jobs={mockJobs} selectedJobId="job-101" onSelectJob={() => {}} />);
+    fireEvent.click(document.getElementById('prep-generate-btn')!);
+    const resume = await screen.findByDisplayValue('# Generated resume');
+    fireEvent.change(resume, { target: { value: '# Edited resume' } });
+    fireEvent.click(document.getElementById('prep-create-plan-btn')!);
+    await waitFor(() => expect(freeze).toHaveBeenCalledWith({
+      job_posting_id: 'job-101',
+      resume_text: '# Edited resume',
+      cover_letter_text: 'Dear hiring team',
+      draft_evidence_token: 'signed-evidence',
+    }));
   });
 
   it('preserves user input and displays error banner on HTTP 422 POLICY_BLOCKED when saving plan', async () => {
@@ -72,6 +156,7 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
     const mockPlan = vi.spyOn(api, 'createSubmissionPlan')
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockResolvedValueOnce({
+        ...frozenMaterials,
         plan_id: 'real-plan-xyz',
         plan_hash: 'a'.repeat(64),
         message: 'Signed',
@@ -89,6 +174,7 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
 
     const resumeEditor = document.getElementById('prep-resume-editor') as HTMLTextAreaElement;
     fireEvent.change(resumeEditor, { target: { value: '# Verified Resume' } });
+    fireEvent.change(document.getElementById('prep-cover-editor')!, { target: { value: '# Draft letter' } });
 
     const savePlanBtn = document.getElementById('prep-create-plan-btn')!;
     fireEvent.click(savePlanBtn);
@@ -165,7 +251,9 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
   });
 
   it('displays honest simulation error on HTTP 422 SIMULATION_POLICY_BLOCKED without fabricating success', async () => {
+    mockPacketReview();
     vi.spyOn(api, 'createSubmissionPlan').mockResolvedValueOnce({
+      ...frozenMaterials,
       plan_id: 'plan-abc-123',
       plan_hash: 'b'.repeat(64),
       message: 'Created',
@@ -194,15 +282,16 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
 
     const resumeEditor = document.getElementById('prep-resume-editor') as HTMLTextAreaElement;
     fireEvent.change(resumeEditor, { target: { value: '# Reviewed Resume' } });
+    fireEvent.change(document.getElementById('prep-cover-editor')!, { target: { value: '# Draft letter' } });
 
     // Step 1: Create Plan
     fireEvent.click(document.getElementById('prep-create-plan-btn')!);
     await waitFor(() => {
       expect(screen.getByText('PLAN_CREATED')).toBeInTheDocument();
-      expect(document.getElementById('prep-approve-btn')).not.toBeDisabled();
+      expect(document.getElementById('prep-approve-btn')).toBeDisabled();
     });
 
-    // Step 2: Explicitly Approve Plan
+    await recordPacketReview();
     fireEvent.click(document.getElementById('prep-approve-btn')!);
     await waitFor(() => {
       expect(screen.getByText('APPROVED')).toBeInTheDocument();
@@ -225,7 +314,9 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
   });
 
   it('renders validated simulation receipt only upon true backend success', async () => {
+    mockPacketReview();
     vi.spyOn(api, 'createSubmissionPlan').mockResolvedValueOnce({
+      ...frozenMaterials,
       plan_id: 'real-plan-xyz',
       plan_hash: 'b'.repeat(64),
       message: 'Created',
@@ -257,6 +348,7 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
 
     const resumeEditor = document.getElementById('prep-resume-editor') as HTMLTextAreaElement;
     fireEvent.change(resumeEditor, { target: { value: '# Valid Resume' } });
+    fireEvent.change(document.getElementById('prep-cover-editor')!, { target: { value: '# Draft letter' } });
 
     // Step 1: Create Plan
     fireEvent.click(document.getElementById('prep-create-plan-btn')!);
@@ -264,7 +356,7 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
       expect(screen.getByText('PLAN_CREATED')).toBeInTheDocument();
     });
 
-    // Step 2: Explicitly Approve Plan
+    await recordPacketReview();
     fireEvent.click(document.getElementById('prep-approve-btn')!);
     await waitFor(() => {
       expect(screen.getByText('APPROVED')).toBeInTheDocument();
@@ -285,7 +377,9 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
   });
 
   it('executes full explicit approval workflow and invalidates approval upon material modification', async () => {
+    const reviewSpy = mockPacketReview();
     vi.spyOn(api, 'createSubmissionPlan').mockResolvedValueOnce({
+      ...frozenMaterials,
       plan_id: 'plan-lifecycle-1',
       plan_hash: 'd'.repeat(64),
       message: 'Signed',
@@ -317,17 +411,25 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
     // Enter draft materials
     const resumeEditor = document.getElementById('prep-resume-editor') as HTMLTextAreaElement;
     fireEvent.change(resumeEditor, { target: { value: '# Initial Draft' } });
+    fireEvent.change(document.getElementById('prep-cover-editor')!, { target: { value: '# Draft letter' } });
 
     // Create unapproved plan
     fireEvent.click(document.getElementById('prep-create-plan-btn')!);
     await waitFor(() => {
       expect(screen.getByText('PLAN_CREATED')).toBeInTheDocument();
       expect(screen.getByText('REVIEW_REQUIRED')).toBeInTheDocument();
-      expect(document.getElementById('prep-approve-btn')).not.toBeDisabled();
+      expect(document.getElementById('prep-approve-btn')).toBeDisabled();
       expect(document.getElementById('prep-simulate-btn')).toBeDisabled();
     });
 
-    // Explicit approval action
+    expect(screen.getByText('A resilient task queue.')).toBeVisible();
+    expect(resumeEditor).toHaveValue(frozenMaterials.resume_markdown);
+    await recordPacketReview();
+    expect(reviewSpy).toHaveBeenCalledWith('plan-lifecycle-1', 'd'.repeat(64));
+    expect(approveSpy).not.toHaveBeenCalled();
+    expect(document.getElementById('prep-approve-btn')).toBeEnabled();
+    expect(document.getElementById('prep-simulate-btn')).toBeDisabled();
+
     fireEvent.click(document.getElementById('prep-approve-btn')!);
     await waitFor(() => {
       expect(approveSpy).toHaveBeenCalledWith('plan-lifecycle-1');
@@ -343,7 +445,9 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
   });
 
   it('handles approval failure on HTTP 422 with retry capability without enabling simulation', async () => {
+    mockPacketReview();
     vi.spyOn(api, 'createSubmissionPlan').mockResolvedValueOnce({
+      ...frozenMaterials,
       plan_id: 'plan-err-1',
       plan_hash: 'f'.repeat(64),
       message: 'Created',
@@ -371,19 +475,20 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
 
     const resumeEditor = document.getElementById('prep-resume-editor') as HTMLTextAreaElement;
     fireEvent.change(resumeEditor, { target: { value: '# Material text' } });
+    fireEvent.change(document.getElementById('prep-cover-editor')!, { target: { value: '# Draft letter' } });
 
     fireEvent.click(document.getElementById('prep-create-plan-btn')!);
     await waitFor(() => {
       expect(screen.getByText('PLAN_CREATED')).toBeInTheDocument();
     });
 
-    // Click approve -> fails with 422
+    await recordPacketReview();
     fireEvent.click(document.getElementById('prep-approve-btn')!);
     await waitFor(() => {
       expect(screen.getByText('Validation Failure')).toBeInTheDocument();
       expect(screen.getByText(/Current application resume differs/)).toBeInTheDocument();
       expect(document.getElementById('prep-simulate-btn')).toBeDisabled();
-      expect(screen.getByText('REVIEW_REQUIRED')).toBeInTheDocument();
+      expect(screen.getByText('REVIEWED')).toBeInTheDocument();
     });
 
     // Retry action -> succeeds
@@ -392,6 +497,40 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
       expect(screen.getByText('APPROVED')).toBeInTheDocument();
       expect(document.getElementById('prep-simulate-btn')).not.toBeDisabled();
     });
+  });
+
+  it.each(['picker', 'external selection'])('ignores a completed packet review after a %s opportunity change', async (source) => {
+    let resolveReview!: (value: Awaited<ReturnType<typeof api.reviewSubmissionPlan>>) => void;
+    vi.spyOn(api, 'reviewSubmissionPlan').mockImplementationOnce(() => new Promise((resolve) => {
+      resolveReview = resolve;
+    }));
+    vi.spyOn(api, 'createSubmissionPlan').mockResolvedValueOnce({
+      ...frozenMaterials, plan_id: 'old-job-plan', plan_hash: 'd'.repeat(64), message: 'Created',
+      is_compensation_eligible: true, is_cooldown_clear: true,
+    });
+    const jobs = [...mockJobs, { ...mockJobs[0], id: 'job-202', title: 'Another role' }];
+    const onSelectJob = vi.fn();
+    const { rerender } = render(<PreparationView jobs={jobs} selectedJobId="job-101" onSelectJob={onSelectJob} />);
+    fireEvent.change(document.getElementById('prep-resume-editor')!, { target: { value: '# First role' } });
+    fireEvent.change(document.getElementById('prep-cover-editor')!, { target: { value: '# First letter' } });
+    fireEvent.click(document.getElementById('prep-create-plan-btn')!);
+    expect(await screen.findByText('PLAN_CREATED')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Record Packet Review' }));
+
+    if (source === 'picker') {
+      fireEvent.change(screen.getByLabelText('Opportunity:'), { target: { value: 'job-202' } });
+      expect(onSelectJob).toHaveBeenCalledWith('job-202');
+    } else {
+      rerender(<PreparationView jobs={jobs} selectedJobId="job-202" onSelectJob={onSelectJob} />);
+    }
+    expect(await screen.findByText('DRAFT')).toBeVisible();
+    await act(async () => resolveReview({
+      review_state: 'USER_REVIEWED', approval_state: 'REVIEW_REQUIRED', packet_hash: 'e'.repeat(64),
+    }));
+
+    expect(screen.getByText('DRAFT')).toBeVisible();
+    expect(document.getElementById('prep-approve-btn')).toBeDisabled();
+    expect(document.getElementById('prep-simulate-btn')).toBeDisabled();
   });
 
   it('displays readiness report with blocking issues honestly when returned by backend', async () => {

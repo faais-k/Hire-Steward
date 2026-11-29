@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { ActivityEvent } from '../types';
+import type { ActivityEvent, AiStatus } from '../types';
 
 interface OverviewViewProps {
   onNavigate: (view: string) => void;
@@ -19,22 +19,45 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 }) => {
   const [activities, setActivities] = useState<ActivityEvent[]>([]);
   const [loading, setLoading] = useState(false);
+  const [activityUnavailable, setActivityUnavailable] = useState(false);
+  const [aiStatus, setAiStatus] = useState<AiStatus | null>();
 
   const loadActivities = async () => {
     setLoading(true);
+    setActivityUnavailable(false);
     try {
       const data = await api.getActivity(10);
       setActivities(data);
     } catch {
-      // ignore
+      setActivityUnavailable(true);
     } finally {
       setLoading(false);
     }
   };
 
-  useEffect(() => {
-    loadActivities();
-  }, []);
+  const loadAiStatus = async () => {
+    setAiStatus(undefined);
+    try {
+      setAiStatus(await api.getAiStatus());
+    } catch {
+      setAiStatus(null);
+    }
+  };
+
+  const refresh = () => {
+    void loadActivities();
+    void loadAiStatus();
+  };
+
+  useEffect(refresh, []);
+
+  const remaining = aiStatus?.remaining_budget_usd;
+  const cap = aiStatus?.budget_cap_usd;
+  const mode = aiStatus?.active_mode ?? aiStatus?.provider_mode;
+  const budgetLoading = aiStatus === undefined;
+  const budgetText = typeof remaining === 'number' && Number.isFinite(remaining)
+    ? `$${remaining.toFixed(2)}`
+    : budgetLoading ? 'Loading budget…' : 'Budget unavailable';
 
   return (
     <main className="view-container" id="overview-view">
@@ -45,26 +68,29 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           <span className="kpi-sub">Persisted job postings</span>
         </div>
         <div className="kpi-card">
-          <span className="kpi-label">Active Pipeline</span>
+          <span className="kpi-label">Tracked Applications</span>
           <span className="kpi-val" id="dash-pipeline-count">{pipelineCount}</span>
-          <span className="kpi-sub">Applications tracked</span>
         </div>
         <div className="kpi-card">
           <span className="kpi-label">Candidate Facts</span>
           <span className="kpi-val" id="dash-facts-count">{factsCount}</span>
-          <span className="kpi-sub">Verified credentials</span>
+          <span className="kpi-sub">All review states</span>
         </div>
         <div className="kpi-card">
-          <span className="kpi-label">Profile Health</span>
+          <span className="kpi-label">Profile Completeness</span>
           <span className="kpi-val" id="dash-profile-pct">{profileScore}%</span>
           <span className="kpi-sub" id="dash-profile-health-label">
-            {profileScore >= 80 ? 'Verified & Ready' : profileScore > 0 ? 'In Progress' : 'Incomplete'}
+            {profileScore >= 100 ? 'Fields complete' : 'Fields incomplete'}
           </span>
         </div>
         <div className="kpi-card">
           <span className="kpi-label">AI Budget Left</span>
-          <span className="kpi-val" id="dash-ai-budget">$5.00</span>
-          <span className="kpi-sub">Cap: $5.00 (Offline Mock)</span>
+          <span className="kpi-val" id="dash-ai-budget" aria-live="polite">{budgetText}</span>
+          {typeof cap === 'number' && Number.isFinite(cap) && (
+            <span className="kpi-sub">
+              Cap: ${cap.toFixed(2)}{mode && ` · Configured mode: ${mode}`}
+            </span>
+          )}
         </div>
       </div>
 
@@ -110,8 +136,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             onClick={() => onNavigate('portability')}
           >
             <div className="action-icon">💾</div>
-            <div className="action-title">Export Safe Backup</div>
-            <div className="action-desc">Download complete local JSON bundle with manifest checksum.</div>
+            <div className="action-title">Export Workspace Data</div>
+            <div className="action-desc">Download a local JSON export with a manifest checksum.</div>
           </button>
         </div>
       </div>
@@ -123,14 +149,19 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             type="button"
             className="btn-secondary"
             id="dash-refresh-activity"
-            onClick={loadActivities}
-            disabled={loading}
+            title="Refresh activity and AI budget"
+            onClick={refresh}
+            disabled={loading || budgetLoading}
           >
-            {loading ? 'Refreshing...' : 'Refresh'}
+            {loading || budgetLoading ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
         <div id="overview-activity-feed" className="activity-feed">
-          {activities.length === 0 ? (
+          {activityUnavailable ? (
+            <div className="state-desc" role="status">Recent activity is unavailable.</div>
+          ) : loading ? (
+            <div className="state-desc" role="status">Loading recent activity…</div>
+          ) : activities.length === 0 ? (
             <div className="state-desc">No recent activity events recorded yet.</div>
           ) : (
             activities.map((a, i) => (

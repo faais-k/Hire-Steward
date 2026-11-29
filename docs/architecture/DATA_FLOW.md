@@ -74,7 +74,7 @@ sequenceDiagram
 - **Hard Compensation Floor Gate (R-01):**
   - If a job's salary range is below the candidate's configured floor, or if compensation assessment outcome is `BLOCKED`, submission is barred.
 - **Employer Cooldown Gate (R-06):**
-  - Query existing active applications (`SUBMITTED`, `INTERVIEWING`, `ACCEPTED`) for the same employer subscription.
+  - Query existing active applications in active pursuit (`APPLIED`, `INTERVIEWING`, `OFFER_RECEIVED`) for the same employer subscription. Completed or withdrawn applications (`REJECTED`, `WITHDRAWN`, `ARCHIVED`) do not trigger active cooldown.
   - If an active application exists within the cooldown window, submission is blocked.
 - **Evidence Verification Gate (R-03, R-04):**
   - Application readiness check ensures zero conflicted facts and alerts candidate on unreviewed claims prior to submission.

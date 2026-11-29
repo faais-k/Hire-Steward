@@ -5,11 +5,8 @@ import socket
 from unittest.mock import patch
 import pydantic
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
-from alembic import command
-from alembic.config import Config
 
 from backend.app.db.models import (
     Base,
@@ -33,20 +30,13 @@ from backend.app.services.job_discovery import (
     verify_source_authorization_gate,
 )
 from backend.app.services.job_matching import evaluate_job_posting_match
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 @pytest.fixture
 def sqlite_session() -> Session:
     """Provides an isolated in-memory SQLite database upgraded via Alembic migrations."""
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
 
     session = Session(engine)
     try:

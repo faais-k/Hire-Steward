@@ -8,16 +8,16 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from decimal import Decimal
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.app.adapters.simulated_ats import SimulatedAtsAdapter
-from backend.app.db.models import CompensationAssessment, JobPosting
+from backend.app.db.models import JobPosting
 from backend.app.domain.job_matching import CandidateEvidenceItem, FactType
 from backend.app.domain.submission_plan import SubmissionPlan
 from backend.app.main import create_app
+from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
 
 
 def local_headers() -> dict[str, str]:
@@ -129,22 +129,7 @@ def test_submission_plan_and_simulation_api() -> None:
             posting = session.scalar(
                 select(JobPosting).where(JobPosting.posting_id == "syn_py_backend_01").limit(1)
             )
-            assess = CompensationAssessment(
-                id="assess_test_01",
-                job_reference=posting.id,
-                reported_status="PAID",
-                evidence_verification_state="VERIFIED",
-                source_period="YEAR",
-                source_amount=Decimal("150000.00"),
-                threshold_amount=Decimal("100000.00"),
-                threshold_currency="INR",
-                threshold_period="YEAR",
-                threshold_version=1,
-                outcome="MEETS_THRESHOLD",
-                reason_code="EXACT_AMOUNT_MEETS_THRESHOLD",
-                explanation="Meets annual floor",
-            )
-            session.add(assess)
+            seed_trusted_compensation(session, posting.id)
             session.commit()
 
         # 1. POST /applications/{id}/submission-plan
@@ -158,6 +143,9 @@ def test_submission_plan_and_simulation_api() -> None:
         assert "packet_sha256" in plan_data
         assert "resume_markdown" in plan_data
         plan_id = plan_data["plan_id"]
+
+        review = review_frozen_test_packet(client, plan_resp.json(), headers=local_headers())
+        assert review.status_code == 200, review.text
 
         # Explicit candidate approval of the frozen plan
         approve_resp = client.post(
@@ -264,28 +252,16 @@ def test_simulate_submission_idempotent_replay() -> None:
             posting = session.scalar(
                 select(JobPosting).where(JobPosting.posting_id == "syn_py_backend_01").limit(1)
             )
-            assess = CompensationAssessment(
-                id="assess_test_replay_spec",
-                job_reference=posting.id,
-                reported_status="PAID",
-                evidence_verification_state="VERIFIED",
-                source_period="YEAR",
-                source_amount=Decimal("150000.00"),
-                threshold_amount=Decimal("100000.00"),
-                threshold_currency="INR",
-                threshold_period="YEAR",
-                threshold_version=1,
-                outcome="MEETS_THRESHOLD",
-                reason_code="EXACT_AMOUNT_MEETS_THRESHOLD",
-                explanation="Meets annual floor",
-            )
-            session.add(assess)
+            seed_trusted_compensation(session, posting.id)
             session.commit()
 
         # Create submission plan
         plan_resp = client.post(f"/api/v1/applications/{app_id}/submission-plan", headers=local_headers())
         assert plan_resp.status_code == 200
         plan_id = plan_resp.json()["plan_id"]
+
+        review = review_frozen_test_packet(client, plan_resp.json(), headers=local_headers())
+        assert review.status_code == 200, review.text
 
         # Explicit candidate approval of the frozen plan
         approve_resp = client.post(

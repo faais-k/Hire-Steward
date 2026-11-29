@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../api/client';
-import type { CandidateFact, ParsedDocumentResult } from '../types';
+import type { CandidateFact, FactProvenance, ParsedDocumentResult } from '../types';
+import { DocumentFactForm } from '../components/DocumentFactForm';
 
 interface EvidenceViewProps {
   onFactsUpdated: (count: number) => void;
@@ -11,14 +12,23 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
   const [lastUploadedDoc, setLastUploadedDoc] = useState<ParsedDocumentResult | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [listError, setListError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [actionError, setActionError] = useState('');
+  const [sources, setSources] = useState<Record<string, FactProvenance[]>>({});
+  const [busy, setBusy] = useState<string | null>(null);
 
   const loadFacts = async () => {
+    setLoading(true);
     try {
       const data = await api.getFacts();
       setFacts(data);
       onFactsUpdated(data.length);
+      setListError('');
     } catch {
-      // ignore
+      setListError('Could not load the current facts. Refresh to try again.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -29,6 +39,12 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    e.currentTarget.value = '';
+    setLastUploadedDoc(null);
+    if (file.size > 10 * 1024 * 1024) {
+      setUploadError('Choose a document of 10 MiB or less.');
+      return;
+    }
 
     setIsUploading(true);
     setUploadError(null);
@@ -45,21 +61,22 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
     }
   };
 
-  const handleVerify = async (factId: string) => {
+  const updateFact = async (factId: string, action: 'verify' | 'reject' | 'sources') => {
+    setActionError('');
+    setBusy(factId);
     try {
-      await api.verifyFact(factId);
+      if (action === 'sources') {
+        const items = await api.getFactProvenance(factId);
+        setSources((current) => ({ ...current, [factId]: items }));
+        return;
+      }
+      if (action === 'verify') await api.verifyFact(factId);
+      else await api.rejectFact(factId);
       await loadFacts();
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleReject = async (factId: string) => {
-    try {
-      await api.rejectFact(factId);
-      await loadFacts();
-    } catch {
-      // ignore
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Could not complete the fact action.');
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -74,10 +91,9 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
             </div>
           </div>
           <div>
-            <label className="btn-primary" style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <label className="btn-primary evidence-upload">
               <input
                 type="file"
-                style={{ display: 'none' }}
                 accept=".pdf,.docx,.txt,.md,.csv,.xlsx"
                 onChange={handleFileUpload}
                 disabled={isUploading}
@@ -88,7 +104,7 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
         </div>
 
         {uploadError && (
-          <div className="alert alert-danger" style={{ marginTop: '12px' }}>
+          <div role="alert" className="alert alert-danger" style={{ marginTop: '12px' }}>
             {uploadError}
           </div>
         )}
@@ -96,21 +112,12 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
         {lastUploadedDoc && (
           <div style={{ marginTop: '16px', padding: '12px', background: '#f8fafc', border: '1px solid var(--jp-border)', borderRadius: '6px' }}>
             <div style={{ fontWeight: 600, color: 'var(--jp-success)' }}>
-              ✓ Document Successfully Ingested: {lastUploadedDoc.filename}
+              {lastUploadedDoc.document_version_id ? 'Document saved' : 'Document parsed without persistent storage'}: {lastUploadedDoc.filename}
             </div>
             <div style={{ fontSize: '12px', color: 'var(--jp-text-muted)', marginTop: '4px' }}>
               SHA-256: <code>{lastUploadedDoc.original_sha256}</code> | Version: <code>{lastUploadedDoc.document_version_id}</code>
             </div>
-            {lastUploadedDoc.sections && lastUploadedDoc.sections.length > 0 && (
-              <div style={{ marginTop: '8px' }}>
-                <span style={{ fontSize: '12px', fontWeight: 600 }}>Extracted Sections ({lastUploadedDoc.sections.length}): </span>
-                {lastUploadedDoc.sections.map((s, i) => (
-                  <span key={i} className="badge badge-info" style={{ marginRight: '4px', fontSize: '11px' }}>
-                    {s.heading}
-                  </span>
-                ))}
-              </div>
-            )}
+            <DocumentFactForm key={lastUploadedDoc.document_version_id} document={lastUploadedDoc} onSaved={loadFacts} />
           </div>
         )}
       </div>
@@ -118,15 +125,16 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
       <div className="section-card" style={{ marginTop: '20px' }}>
         <div className="section-header">
           <h3 className="section-title">Verified &amp; Pending Candidate Facts ({facts.length})</h3>
-          <button type="button" className="btn-secondary" onClick={loadFacts}>
+          <button type="button" className="btn-secondary" onClick={loadFacts} disabled={loading}>
             Refresh
           </button>
         </div>
 
-        {facts.length === 0 ? (
+        {actionError && <p role="alert">{actionError}</p>}
+        {listError ? <p role="alert">{listError}</p> : loading ? <p role="status">Loading facts…</p> : facts.length === 0 ? (
           <div className="state-box" style={{ margin: '40px 0' }}>
             <div className="state-title">No Candidate Facts Recorded</div>
-            <div className="state-desc">Upload a resume or transcript to automatically parse and extract verifiable facts.</div>
+            <div className="state-desc">Upload a document, then choose a source passage to add a fact.</div>
           </div>
         ) : (
           <table className="data-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -146,11 +154,17 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
                   </td>
                   <td style={{ padding: '10px 12px', fontSize: '13px' }}>
                     <div>{JSON.stringify(f.value)}</div>
-                    {f.provenance && f.provenance.length > 0 && (
-                      <div style={{ fontSize: '11px', color: 'var(--jp-text-muted)', marginTop: '2px' }}>
-                        Excerpt: "{f.provenance[0].excerpt}" (bytes {f.provenance[0].byte_start}–{f.provenance[0].byte_end})
-                      </div>
-                    )}
+                    <button type="button" className="btn-secondary" disabled={busy !== null} onClick={() => updateFact(f.fact_id, 'sources')}>View sources</button>
+                    {sources[f.fact_id]?.map((source) => <div key={source.provenance_id}>
+                      <p>Document version {source.document_version_id}, bytes {source.byte_start}–{source.byte_end}</p>
+                      {source.cells?.length ? <p>{source.cells.map((cell) =>
+                        cell.sheet_name ? `${cell.sheet_name}!${cell.cell_reference}` : cell.cell_reference
+                      ).join(', ')}</p> : null}
+                      {source.snippet && <blockquote style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                        {source.snippet}
+                      </blockquote>}
+                    </div>)}
+                    {sources[f.fact_id]?.length === 0 && <p>No linked document sources.</p>}
                   </td>
                   <td style={{ padding: '10px 12px' }}>
                     <span className={`badge ${f.verification_state === 'USER_VERIFIED' ? 'badge-success' : f.verification_state === 'REJECTED' ? 'badge-danger' : 'badge-warning'}`}>
@@ -164,7 +178,8 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
                           type="button"
                           className="btn-secondary"
                           style={{ fontSize: '11px', padding: '3px 8px' }}
-                          onClick={() => handleVerify(f.fact_id)}
+                          disabled={busy !== null}
+                          onClick={() => updateFact(f.fact_id, 'verify')}
                         >
                           Verify
                         </button>
@@ -174,7 +189,8 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
                           type="button"
                           className="btn-secondary"
                           style={{ fontSize: '11px', padding: '3px 8px', color: 'var(--jp-danger)' }}
-                          onClick={() => handleReject(f.fact_id)}
+                          disabled={busy !== null}
+                          onClick={() => updateFact(f.fact_id, 'reject')}
                         >
                           Reject
                         </button>

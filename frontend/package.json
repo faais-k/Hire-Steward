@@ -8,7 +8,15 @@
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:e2e": "playwright test",
+    "test:e2e:tier1": "playwright test tests/e2e/tier1_features",
+    "test:e2e:tier2": "playwright test tests/e2e/tier2_boundaries",
+    "test:e2e:tier3": "playwright test tests/e2e/tier3_combinations",
+    "test:e2e:tier4": "playwright test tests/e2e/tier4_scenarios",
+    "test:e2e:headed": "playwright test --headed",
+    "test:e2e:ui": "playwright test --ui",
+    "test:e2e:report": "playwright show-report"
   },
   "dependencies": {
     "react": "^18.3.1",

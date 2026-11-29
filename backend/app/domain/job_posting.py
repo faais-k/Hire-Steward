@@ -4,14 +4,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from ipaddress import ip_address
 import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 
 EMPLOYER_HANDLE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}\Z")
+ASHBY_HANDLE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 POSTING_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 SOURCE_NAME_PATTERN = re.compile(r"^[a-z0-9_]{1,32}\Z")
 SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}\Z")
@@ -137,6 +139,18 @@ class SourceHttpError(JobDiscoveryError):
     def __init__(self, message: str, status_code: int) -> None:
         super().__init__(message, f"HTTP_{status_code}")
         self.status_code = status_code
+
+
+class AntiBotChallengeError(SourceHttpError):
+    """Raised when an external public source returns a CAPTCHA, bot challenge, or Cloudflare 403 block."""
+
+    def __init__(
+        self,
+        message: str = "Anti-bot challenge or Cloudflare block detected",
+        status_code: int = 403,
+    ) -> None:
+        super().__init__(message, status_code)
+        self.code = "MANUAL_ACTION_REQUIRED"
 
 
 class SourceTimeoutError(JobDiscoveryError):
@@ -277,6 +291,7 @@ class NormalizedPosting(BaseModel):
     apply_url: str | None = None
 
     source_raw_hash: str
+    compensation_provenance: dict | None = Field(default=None, exclude=True)
 
     @field_validator("source")
     @classmethod
@@ -294,8 +309,9 @@ class NormalizedPosting(BaseModel):
 
     @field_validator("employer_handle")
     @classmethod
-    def validate_handle(cls, value: str) -> str:
-        if not isinstance(value, str) or not EMPLOYER_HANDLE_PATTERN.fullmatch(value) or value in {".", ".."}:
+    def validate_handle(cls, value: str, info: ValidationInfo) -> str:
+        pattern = ASHBY_HANDLE_PATTERN if info.data.get("source") == "ashby" else EMPLOYER_HANDLE_PATTERN
+        if not pattern.fullmatch(value):
             raise InvalidPostingPayloadError(
                 f"Invalid employer handle: '{value}'", "INVALID_EMPLOYER_HANDLE"
             )
@@ -376,16 +392,6 @@ def validate_reference_url(url: object, field_name: str = "canonical_url") -> st
             f"{field_name} exceeds maximum length of 2048 characters", "URL_TOO_LONG"
         )
 
-    if any(ord(c) <= 32 or ord(c) == 127 for c in stripped):
-        raise InvalidJobIntakeError(
-            f"{field_name} must not contain whitespace or control characters",
-            "INVALID_URL_CHARACTERS",
-        )
-    if any(c in {"<", ">", '"', "'"} for c in stripped):
-        raise InvalidJobIntakeError(
-            f"{field_name} contains invalid characters", "INVALID_URL_CHARACTERS"
-        )
-
     try:
         parts = urlsplit(stripped)
     except ValueError as exc:
@@ -405,6 +411,28 @@ def validate_reference_url(url: object, field_name: str = "canonical_url") -> st
     if parts.username or parts.password:
         raise InvalidJobIntakeError(
             f"{field_name} must not contain user credentials", "CREDENTIALS_IN_URL"
+        )
+    hostname = parts.hostname.rstrip(".").lower()
+    try:
+        address = ip_address(hostname)
+    except ValueError:
+        last_label = hostname.rsplit(".", 1)[-1]
+        is_local = hostname == "localhost" or hostname.endswith(".localhost")
+        # Browsers can interpret non-canonical numeric hostnames as IPv4 addresses.
+        if is_local or re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", last_label):
+            raise InvalidJobIntakeError(f"{field_name} requires a public destination", "LOCAL_REFERENCE_URL") from None
+    else:
+        if not address.is_global or address.is_multicast or address.is_reserved:
+            raise InvalidJobIntakeError(f"{field_name} requires a public destination", "LOCAL_REFERENCE_URL")
+
+    if any(ord(c) <= 32 or ord(c) == 127 for c in stripped):
+        raise InvalidJobIntakeError(
+            f"{field_name} must not contain whitespace or control characters",
+            "INVALID_URL_CHARACTERS",
+        )
+    if any(c in {"<", ">", '"', "'", "\\"} for c in stripped):
+        raise InvalidJobIntakeError(
+            f"{field_name} contains invalid characters", "INVALID_URL_CHARACTERS"
         )
 
     return stripped

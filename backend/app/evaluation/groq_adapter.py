@@ -118,32 +118,34 @@ class GroqProviderAdapter(BaseProviderAdapter):
             with httpx.Client(
                 transport=self.transport,
                 timeout=self.config.timeout_seconds,
+                trust_env=False,
+                follow_redirects=False,
             ) as client:
                 resp = client.post(url, headers=headers, json=request_body)
                 elapsed_ms = int((time.perf_counter() - start_time) * 1000)
 
-        except httpx.TimeoutException as exc:
+        except httpx.TimeoutException:
             elapsed_ms = int((time.perf_counter() - start_time) * 1000)
             return ModelInferenceResponse(
                 success=False,
                 http_status=0,
                 latency_ms=elapsed_ms,
                 error_type="TIMEOUT_CLIENT",
-                error_message=f"Groq request timed out after {self.config.timeout_seconds}s: {exc}",
+                error_message=f"Groq request timed out after {self.config.timeout_seconds}s.",
                 raw_response_body="",
                 resolved_checkpoint_id=checkpoint_id,
                 resolved_family_id=family_id,
                 resolved_creator_entity=creator,
                 system_fingerprint=self.config.system_fingerprint,
             )
-        except httpx.RequestError as exc:
+        except httpx.RequestError:
             elapsed_ms = int((time.perf_counter() - start_time) * 1000)
             return ModelInferenceResponse(
                 success=False,
                 http_status=0,
                 latency_ms=elapsed_ms,
                 error_type="HTTP_5XX_SERVER_ERROR",
-                error_message=f"Groq transport connection error: {exc}",
+                error_message="Groq transport connection failed.",
                 raw_response_body="",
                 resolved_checkpoint_id=checkpoint_id,
                 resolved_family_id=family_id,
@@ -294,3 +296,80 @@ class GroqProviderAdapter(BaseProviderAdapter):
             resolved_creator_entity=creator,
             system_fingerprint=fp,
         )
+
+    def generate_structured(
+        self,
+        task_name: str,
+        prompt: str,
+        system_instruction: str | None = None,
+        output_schema: Any = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Generate structured response from Groq for general AI tasks."""
+        if self.api_key is None or not self.api_key.get_secret_value():
+            raise RuntimeError("Groq API key is missing or not configured.")
+
+        base = self.config.base_url.rstrip("/")
+        url = f"{base}/v1/chat/completions" if not base.endswith("/v1") else f"{base}/chat/completions"
+        timeout = timeout_seconds or self.config.timeout_seconds
+        headers = {
+            "Authorization": f"Bearer {self.api_key.get_secret_value()}",
+            "Content-Type": "application/json",
+            "x-no-store": "true",
+        }
+
+        messages: list[dict[str, str]] = []
+        sys_content = system_instruction or "You are an assistant. Provide structured JSON output."
+        if output_schema:
+            schema_str = json.dumps(output_schema) if isinstance(output_schema, dict) else str(output_schema)
+            sys_content += f"\nFollow this JSON schema:\n{schema_str}"
+        messages.append({"role": "system", "content": sys_content})
+        messages.append({"role": "user", "content": prompt})
+
+        request_body = {
+            "model": self.config.resolved_checkpoint_id,
+            "messages": messages,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+
+        start_time = time.perf_counter()
+        with httpx.Client(
+            transport=self.transport,
+            timeout=timeout,
+            trust_env=False,
+        ) as client:
+            resp = client.post(url, headers=headers, json=request_body)
+            elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+
+        if resp.status_code != 200:
+            raise RuntimeError(f"Groq error HTTP {resp.status_code}")
+
+        resp_json = resp.json()
+        usage = resp_json.get("usage", {})
+        input_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("completion_tokens")
+
+        choices = resp_json.get("choices") or []
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        message = choice.get("message")
+        message = message if isinstance(message, dict) else {}
+        raw_text = message.get("content")
+        raw_text = raw_text if isinstance(raw_text, str) else ""
+
+        parsed: Any = None
+        if raw_text:
+            try:
+                parsed = json.loads(raw_text)
+            except Exception:
+                parsed = raw_text
+
+        return {
+            "raw_text": raw_text,
+            "parsed": parsed if parsed is not None else {},
+            "output_rejected": bool(message.get("refusal")) or choice.get("finish_reason") not in (None, "stop"),
+            "latency_ms": elapsed_ms,
+            "reported_input_tokens": input_tokens,
+            "reported_output_tokens": output_tokens,
+        }

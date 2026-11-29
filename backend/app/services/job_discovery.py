@@ -1,13 +1,15 @@
 """Service and repository operations for job discovery persistence and execution."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import hashlib
+import random
 import re
+import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import (
@@ -20,6 +22,7 @@ from backend.app.db.models import (
 )
 from backend.app.adapters.job_sources import JobSourceAdapter
 from backend.app.domain.job_posting import (
+    AntiBotChallengeError,
     PaginationLoopError,
     CircuitBreakerTrippedError,
     ClosedPostingReappearedError,
@@ -28,25 +31,43 @@ from backend.app.domain.job_posting import (
     InvalidJobIntakeError,
     InvalidPaginationBoundsError,
     InvalidPostingPayloadError,
+    JobDiscoveryError,
     LeaseFencingError,
     NormalizedPosting,
     PostingLifecycleStatus,
     PublicationDateStatus,
     SourceCapabilityStatus,
     SourceGloballyDisabledError,
+    SourceHttpError,
     SourceNotApprovedError,
+    SourceRateLimitError,
     SourceTermsReviewStaleError,
+    SourceTimeoutError,
     SubscriptionDisabledError,
     UserJobIntake,
     extract_sections_from_plain_text,
     validate_reference_url,
 )
+from backend.app.domain.user_settings import (
+    CANONICAL_TARGET_ROLES,
+    is_role_taxonomy_compliant,
+)
+
+
+def filter_postings_by_taxonomy(
+    postings: list[NormalizedPosting],
+    target_roles: list[str] | None = None,
+) -> list[NormalizedPosting]:
+    """Filter normalized postings to only those compliant with target-role taxonomy."""
+    roles = target_roles if target_roles is not None else list(CANONICAL_TARGET_ROLES)
+    return [p for p in postings if is_role_taxonomy_compliant(p.title, roles)]
 
 
 # Hire-Steward internal policy: source terms reviews must be reassessed within 365 days.
 # This is an internal freshness discipline, not a statutory or third-party requirement.
 TERMS_REVIEW_MAX_AGE_DAYS: int = 365
 TERMS_REVIEW_MAX_AGE_SECONDS: int = TERMS_REVIEW_MAX_AGE_DAYS * 86400
+THROTTLED_RUN_MAX_AGE = timedelta(hours=24)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +94,9 @@ class DiscoveryRunResult:
     pages_processed: int = 0
     error_code: str | None = None
     error_message: str | None = None
+    retry_after_seconds: int | None = None
+    items_new_this_attempt: int = 0
+    items_updated_this_attempt: int = 0
 
 
 def _get_db_wall_clock(session: Session) -> datetime:
@@ -89,6 +113,10 @@ def _get_db_wall_clock(session: Session) -> datetime:
     if now is not None and now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     return now
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 def verify_source_authorization_gate(
@@ -129,7 +157,7 @@ def verify_source_authorization_gate(
 
     if (
         terms_reviewed_at is None
-        or not source.terms_review_reference
+        or not (source.terms_review_reference or "").strip()
         or terms_reviewed_at > now
         or (now - terms_reviewed_at).total_seconds() > TERMS_REVIEW_MAX_AGE_SECONDS
     ):
@@ -215,6 +243,9 @@ def begin_discovery_run(
     subscription_id: str,
     page_limit: int = 100,
     lease_duration_minutes: int = 10,
+    *,
+    resume_max_pages: int | None = None,
+    expected_run_id: str | None = None,
 ) -> tuple[DiscoveryRun, str | None]:
     """Initiate a discovery run attempt with atomic lease acquisition and fencing.
 
@@ -243,21 +274,11 @@ def begin_discovery_run(
             "PAGE_LIMIT_OUT_OF_BOUNDS",
         )
 
-    run_id = str(uuid4())
     new_token = str(uuid4())
     bind = session.get_bind()
     is_sqlite = bind.dialect.name == "sqlite"
 
     with session.begin_nested() if session.in_transaction() else session.begin():
-        run = DiscoveryRun(
-            id=run_id,
-            subscription_id=subscription_id,
-            status=DiscoveryRunStatus.PENDING,
-            page_limit=page_limit,
-        )
-        session.add(run)
-        session.flush()
-
         if is_sqlite:
             acquire_stmt = text(
                 """
@@ -296,18 +317,58 @@ def begin_discovery_run(
 
         session.expire(subscription)
 
-        if result.rowcount == 0:
-            now = _get_db_wall_clock(session)
-            run.status = DiscoveryRunStatus.SKIPPED_CONCURRENT_LEASE
-            run.finished_at = now
-            run.error_code = "LEASE_ACTIVE"
-            session.flush()
-            return run, None
+        now = _get_db_wall_clock(session)
+        acquired = result.rowcount > 0
+        if acquired and resume_max_pages is not None:
+            latest = session.scalar(
+                select(DiscoveryRun)
+                .where(
+                    DiscoveryRun.subscription_id == subscription_id,
+                    DiscoveryRun.status != DiscoveryRunStatus.SKIPPED_CONCURRENT_LEASE,
+                )
+                .order_by(
+                    DiscoveryRun.started_at.desc(),
+                    func.coalesce(DiscoveryRun.finished_at, DiscoveryRun.started_at).desc(),
+                    DiscoveryRun.id.desc(),
+                )
+                .limit(1)
+                .execution_options(populate_existing=True)
+            )
+            if (
+                latest is not None
+                and (expected_run_id is None or latest.id == expected_run_id)
+                and (
+                    (latest.status == DiscoveryRunStatus.FAILED and latest.error_code == "RATE_LIMIT_EXCEEDED")
+                    or (expected_run_id is not None and latest.status == DiscoveryRunStatus.RUNNING)
+                )
+                and (latest.items_seen_count > 0 or expected_run_id is not None)
+                and latest.page_limit == page_limit
+                and latest.current_page_index < resume_max_pages
+                and latest.current_skip == latest.current_page_index * page_limit
+                and now - THROTTLED_RUN_MAX_AGE <= _as_utc(latest.started_at) <= now
+            ):
+                latest.status = DiscoveryRunStatus.RUNNING
+                latest.finished_at = None
+                latest.error_code = None
+                latest.error_message_redacted = None
+                session.flush()
+                return latest, new_token
+        if acquired and expected_run_id is not None:
+            raise JobDiscoveryError("The scheduled discovery run can no longer resume.", "DISCOVERY_CONTINUATION_STALE")
 
-        run.status = DiscoveryRunStatus.RUNNING
+        run = DiscoveryRun(
+            id=str(uuid4()),
+            subscription_id=subscription_id,
+            status=DiscoveryRunStatus.RUNNING if acquired else DiscoveryRunStatus.SKIPPED_CONCURRENT_LEASE,
+            page_limit=page_limit,
+            started_at=now,
+            finished_at=None if acquired else now,
+            error_code=None if acquired else "LEASE_ACTIVE",
+        )
+        session.add(run)
         session.flush()
 
-    return run, new_token
+    return run, new_token if acquired else None
 
 
 def renew_subscription_lease(
@@ -434,6 +495,7 @@ def fenced_page_commit(
                     subscription_id=subscription_id,
                     posting_id=posting.posting_id,
                     current_raw_hash=posting.source_raw_hash,
+                    compensation_provenance=posting.compensation_provenance,
                     lifecycle_status=PostingLifecycleStatus.ACTIVE,
                     consecutive_misses_count=0,
                     version=1,
@@ -478,6 +540,7 @@ def fenced_page_commit(
                         f"Posting '{posting.posting_id}' is marked CLOSED_CONFIRMED and cannot "
                         f"be silently reactivated without candidate confirmation"
                     )
+                existing.compensation_provenance = posting.compensation_provenance
 
                 if existing.current_raw_hash != posting.source_raw_hash:
                     existing.current_raw_hash = posting.source_raw_hash
@@ -555,6 +618,8 @@ def complete_discovery_run(
     run_id: str,
     lease_token: str,
     seen_posting_ids: set[str],
+    *,
+    infer_absence: bool = True,
 ) -> DiscoveryRun:
     """Finalize a successful discovery run, handle absence detection, and release lease.
 
@@ -590,31 +655,24 @@ def complete_discovery_run(
                 f"Discovery run '{run_id}' does not match subscription '{subscription_id}'"
             )
 
-        # Absence and staleness evaluation for non-CLOSED_CONFIRMED postings
-        eval_postings = session.scalars(
-            select(JobPosting).where(
-                JobPosting.subscription_id == subscription_id,
-                JobPosting.lifecycle_status.in_([
-                    PostingLifecycleStatus.ACTIVE,
-                    PostingLifecycleStatus.REMOVED,
-                ]),
-            )
-        ).all()
-
-        for p in eval_postings:
-            if p.lifecycle_status == PostingLifecycleStatus.ACTIVE:
-                if p.posting_id not in seen_posting_ids:
-                    p.consecutive_misses_count += 1
-                    if p.consecutive_misses_count >= 2:
-                        p.lifecycle_status = PostingLifecycleStatus.REMOVED
-
-            # Staleness: unobserved for > 30 days transitions ACTIVE/REMOVED to STALE
-            p_last = p.last_observed_at
-            if p_last is not None:
-                if p_last.tzinfo is None:
-                    p_last = p_last.replace(tzinfo=timezone.utc)
-                if (now - p_last).total_seconds() > 30 * 86400:
-                    p.lifecycle_status = PostingLifecycleStatus.STALE
+        # Mutable offsets can shift between rate windows, so resumed data only proves presence.
+        if infer_absence:
+            eval_postings = session.scalars(
+                select(JobPosting).where(
+                    JobPosting.subscription_id == subscription_id,
+                    JobPosting.lifecycle_status.in_([
+                        PostingLifecycleStatus.ACTIVE,
+                        PostingLifecycleStatus.REMOVED,
+                    ]),
+                )
+            ).all()
+            for posting in eval_postings:
+                if posting.lifecycle_status == PostingLifecycleStatus.ACTIVE and posting.posting_id not in seen_posting_ids:
+                    posting.consecutive_misses_count += 1
+                    if posting.consecutive_misses_count >= 2:
+                        posting.lifecycle_status = PostingLifecycleStatus.REMOVED
+                if posting.last_observed_at is not None and now - _as_utc(posting.last_observed_at) > timedelta(days=30):
+                    posting.lifecycle_status = PostingLifecycleStatus.STALE
 
         run.status = DiscoveryRunStatus.SUCCEEDED
         run.finished_at = now
@@ -645,6 +703,17 @@ def complete_discovery_run(
     return run
 
 
+def _release_held_lease(session: Session, subscription_id: str, lease_token: str) -> bool:
+    subscription = EmployerSubscription
+    released_id = session.scalar(
+        update(subscription)
+        .where(subscription.id == subscription_id, subscription.lease_token == lease_token)
+        .values(lease_token=None, lease_expires_at=None)
+        .returning(subscription.id)
+    )
+    return released_id is not None
+
+
 def fail_discovery_run(
     session: Session,
     subscription_id: str,
@@ -653,10 +722,20 @@ def fail_discovery_run(
     error_code: str,
     error_message: str | None = None,
     mutate_checkpoint: bool = True,
-) -> DiscoveryRun:
+) -> DiscoveryRun | None:
     """Record discovery run failure, advance circuit breaker, and release held lease."""
     now = _get_db_wall_clock(session)
     with session.begin_nested() if session.in_transaction() else session.begin():
+        if error_code == "MANUAL_ACTION_REQUIRED":
+            # A provider denial applies to the whole source even after lease takeover.
+            source_name = select(EmployerSubscription.source_name).where(
+                EmployerSubscription.id == subscription_id,
+            ).scalar_subquery()
+            session.execute(
+                update(JobSource).where(JobSource.source_name == source_name).values(is_enabled=False)
+            )
+        if lease_token is not None and not _release_held_lease(session, subscription_id, lease_token):
+            return None
         run = session.get(DiscoveryRun, run_id)
         if run is not None and run.subscription_id == subscription_id:
             run.status = DiscoveryRunStatus.FAILED
@@ -677,20 +756,11 @@ def fail_discovery_run(
             else:
                 checkpoint.consecutive_failure_count += 1
                 checkpoint.updated_at = now
-                if checkpoint.consecutive_failure_count >= 3:
-                    checkpoint.circuit_breaker_tripped = True
-                    checkpoint.circuit_breaker_reason = error_code
-                    checkpoint.circuit_breaker_tripped_at = now
 
-        if lease_token is not None:
-            sub = session.get(
-                EmployerSubscription,
-                subscription_id,
-                execution_options={"populate_existing": True},
-            )
-            if sub is not None and sub.lease_token == lease_token:
-                sub.lease_token = None
-                sub.lease_expires_at = None
+            if error_code == "MANUAL_ACTION_REQUIRED" or checkpoint.consecutive_failure_count >= 3:
+                checkpoint.circuit_breaker_tripped = True
+                checkpoint.circuit_breaker_reason = error_code
+                checkpoint.circuit_breaker_tripped_at = now
 
         session.flush()
 
@@ -710,21 +780,13 @@ def interrupt_discovery_run(
     """
     now = _get_db_wall_clock(session)
     with session.begin_nested() if session.in_transaction() else session.begin():
+        if lease_token is not None and not _release_held_lease(session, subscription_id, lease_token):
+            return None
         run = session.get(DiscoveryRun, run_id)
         if run is not None and run.subscription_id == subscription_id:
             run.status = DiscoveryRunStatus.INTERRUPTED
             run.finished_at = now
             run.error_code = reason
-
-        if lease_token is not None:
-            sub = session.get(
-                EmployerSubscription,
-                subscription_id,
-                execution_options={"populate_existing": True},
-            )
-            if sub is not None and sub.lease_token == lease_token:
-                sub.lease_token = None
-                sub.lease_expires_at = None
 
         session.flush()
 
@@ -738,6 +800,9 @@ def orchestrate_discovery_run(
     page_limit: int = 100,
     lease_duration_minutes: int = 10,
     max_pages: int = 50,
+    *,
+    expected_run_id: str | None = None,
+    on_run_progress: Callable[[Session, str, DiscoveryRunResult | None], None] | None = None,
 ) -> DiscoveryRunResult:
     """Orchestrate an end-to-end job discovery run for an employer subscription.
 
@@ -757,6 +822,8 @@ def orchestrate_discovery_run(
       page commits, and finalization. The entry precondition applies solely to the state of the session
       when passed in by the caller.
     - Exceptions roll back any in-flight uncommitted page mutations before recording run failure.
+    - A progress callback participates in the lease and success transactions. It receives no result
+      on lease acquisition and the attempt result on successful discovery.
 
     Coordinates:
     1. Entry precondition check (no active transaction and no pending changes).
@@ -817,7 +884,11 @@ def orchestrate_discovery_run(
         subscription_id=subscription_id,
         page_limit=page_limit,
         lease_duration_minutes=lease_duration_minutes,
+        resume_max_pages=max_pages,
+        expected_run_id=expected_run_id,
     )
+    if lease_token is not None and on_run_progress is not None:
+        on_run_progress(session, run.id, None)
     session.commit()
 
     if lease_token is None:
@@ -834,20 +905,47 @@ def orchestrate_discovery_run(
             error_message=run.error_message_redacted,
         )
 
-    seen_posting_ids: set[str] = set()
+    start_page = run.current_page_index + 1 if run.items_seen_count else 0
     seen_page_signatures: set[tuple[str, ...]] = set()
-    total_seen = 0
-    total_new = 0
-    total_updated = 0
-    total_duplicate = 0
-    pages_processed = 0
+    total_seen = run.items_seen_count
+    total_new = previous_new = run.items_new_count
+    total_updated = previous_updated = run.items_updated_count
+    total_duplicate = run.items_duplicate_count
+    pages_processed = start_page
 
     try:
+        seen_posting_ids: set[str] = set()
+        if start_page:
+            seen_posting_ids.update(session.scalars(select(JobPosting.posting_id).where(
+                JobPosting.subscription_id == subscription_id,
+                JobPosting.last_seen_run_id == run.id,
+            )))
+            session.commit()
+        observed_this_window = set() if start_page else seen_posting_ids
         terminated_early = False
 
-        for page_idx in range(max_pages):
+        for page_idx in range(start_page, max_pages):
             skip = page_idx * page_limit
-            raw_page = adapter.fetch_page(employer_handle, skip=skip, limit=page_limit)
+
+            # Bounded retry loop for transient network / 5xx server errors per ADR-0012 §5.4
+            raw_page = None
+            max_retries = 2
+            for attempt in range(max_retries + 1):
+                try:
+                    raw_page = adapter.fetch_page(employer_handle, skip=skip, limit=page_limit)
+                    break
+                except (SourceTimeoutError, SourceHttpError) as fetch_err:
+                    if isinstance(fetch_err, AntiBotChallengeError) or getattr(fetch_err, "status_code", None) == 403:
+                        raise
+                    is_transient = (
+                        isinstance(fetch_err, SourceTimeoutError)
+                        or getattr(fetch_err, "status_code", None) == 0
+                        or (getattr(fetch_err, "status_code", None) is not None and getattr(fetch_err, "status_code", 0) >= 500)
+                    )
+                    if not is_transient or attempt >= max_retries:
+                        raise
+                    backoff = min(0.02 * (2 ** attempt) + random.uniform(0.005, 0.015), 0.5)
+                    time.sleep(backoff)
 
             if raw_page is None:
                 # End of available pages
@@ -856,7 +954,7 @@ def orchestrate_discovery_run(
             postings = adapter.parse_listing_page(
                 employer_handle,
                 raw_page,
-                skip=skip,
+                skip=0,  # fetch_page has already selected this offset.
                 limit=page_limit,
             )
 
@@ -878,15 +976,15 @@ def orchestrate_discovery_run(
                 )
             seen_page_signatures.add(page_signature)
 
-            new_ids_on_page = {p.posting_id for p in postings} - seen_posting_ids
-            if page_idx > 0 and not new_ids_on_page:
+            page_posting_ids = {posting.posting_id for posting in postings}
+            if page_idx > start_page and page_posting_ids <= observed_this_window:
                 raise PaginationLoopError(
                     f"Detected cycle in pagination: page {page_idx} produced zero new postings",
                     "PAGINATION_CYCLE_DETECTED",
                 )
 
-            for posting in postings:
-                seen_posting_ids.add(posting.posting_id)
+            observed_this_window.update(page_posting_ids)
+            seen_posting_ids.update(page_posting_ids)
 
             commit_result = fenced_page_commit(
                 session=session,
@@ -926,9 +1024,11 @@ def orchestrate_discovery_run(
             run_id=run.id,
             lease_token=lease_token,
             seen_posting_ids=seen_posting_ids,
+            infer_absence=start_page == 0,
         )
-        session.commit()
-        return DiscoveryRunResult(
+        if on_run_progress is None:
+            session.commit()
+        successful_result = DiscoveryRunResult(
             run_id=completed_run.id,
             status=completed_run.status,
             items_seen=completed_run.items_seen_count,
@@ -936,6 +1036,8 @@ def orchestrate_discovery_run(
             items_updated=completed_run.items_updated_count,
             items_duplicate=completed_run.items_duplicate_count,
             pages_processed=pages_processed,
+            items_new_this_attempt=total_new - previous_new,
+            items_updated_this_attempt=total_updated - previous_updated,
         )
 
     except KeyboardInterrupt:
@@ -959,6 +1061,8 @@ def orchestrate_discovery_run(
             items_updated=total_updated,
             items_duplicate=total_duplicate,
             pages_processed=pages_processed,
+            items_new_this_attempt=total_new - previous_new,
+            items_updated_this_attempt=total_updated - previous_updated,
             error_code="RUNNER_INTERRUPTED",
             error_message="Execution interrupted by runner signal",
         )
@@ -986,12 +1090,17 @@ def orchestrate_discovery_run(
             items_updated=total_updated,
             items_duplicate=total_duplicate,
             pages_processed=pages_processed,
+            items_new_this_attempt=total_new - previous_new,
+            items_updated_this_attempt=total_updated - previous_updated,
             error_code="LEASE_FENCING_FAILED",
             error_message=str(exc),
         )
 
     except Exception as exc:
         error_code = getattr(exc, "code", type(exc).__name__)
+        if isinstance(exc, AntiBotChallengeError) or getattr(exc, "status_code", None) == 403:
+            error_code = "MANUAL_ACTION_REQUIRED"
+        error_message = f"Discovery stopped ({error_code})."
         try:
             session.rollback()
             fail_discovery_run(
@@ -1000,8 +1109,8 @@ def orchestrate_discovery_run(
                 run_id=run.id,
                 lease_token=lease_token,
                 error_code=error_code,
-                error_message=str(exc),
-                mutate_checkpoint=True,
+                error_message=error_message,
+                mutate_checkpoint=error_code not in {"RATE_LIMIT_EXCEEDED", "SOURCE_RATE_STATE_UNAVAILABLE"},
             )
             session.commit()
         except Exception:
@@ -1014,9 +1123,17 @@ def orchestrate_discovery_run(
             items_updated=total_updated,
             items_duplicate=total_duplicate,
             pages_processed=pages_processed,
+            items_new_this_attempt=total_new - previous_new,
+            items_updated_this_attempt=total_updated - previous_updated,
             error_code=error_code,
-            error_message=str(exc),
+            error_message=error_message,
+            retry_after_seconds=exc.retry_after_seconds if isinstance(exc, SourceRateLimitError) else None,
         )
+    else:
+        if on_run_progress is not None:
+            on_run_progress(session, successful_result.run_id, successful_result)
+            session.commit()
+        return successful_result
 
 
 def create_user_job_intake(

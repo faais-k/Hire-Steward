@@ -11,7 +11,7 @@ from enum import Enum
 import hashlib
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ApplicationStatus(str, Enum):
@@ -204,11 +204,24 @@ class StatusTransitionRequest(BaseModel):
 
 class SubmissionConfirmRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    handoff_plan_id: str | None = Field(default=None, min_length=1, max_length=36)
+    record_without_materials: bool = False
     resume_markdown: str | None = Field(default=None, max_length=100000)
     cover_letter_markdown: str | None = Field(default=None, max_length=100000)
     applied_at: datetime | None = None
     notes: str | None = Field(default=None, max_length=10000)
     expected_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def validate_history_only_confirmation(self) -> SubmissionConfirmRequest:
+        if self.record_without_materials and (
+            self.applied_at is None
+            or self.handoff_plan_id is not None
+            or self.resume_markdown is not None
+            or self.cover_letter_markdown is not None
+        ):
+            raise ValueError("A history-only record requires a submission date and omits packet materials.")
+        return self
 
 
 class MarkReviewedRequest(BaseModel):

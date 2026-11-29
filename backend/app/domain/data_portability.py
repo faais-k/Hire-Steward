@@ -14,9 +14,12 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import re
 from typing import Any
+
+from backend.app.domain.answer_bank import AnswerBankEntry, AnswerBankError
 
 EXPORT_FORMAT_VERSION = "hire-steward-export-v1"
 MAX_IMPORT_PAYLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -52,6 +55,7 @@ SUPPORTED_COLLECTIONS = (
     "application_status_history",
     "submission_plans",
     "application_attempts",
+    "interview_attempts",
     "audit_events",
 )
 
@@ -117,15 +121,23 @@ def compute_bundle_checksum(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def compute_preview_token(checksum: str, collisions: dict[str, int], new_counts: dict[str, int]) -> str:
-    """Generate deterministic SHA-256 token binding the validated bundle checksum to the collision assessment."""
+def compute_preview_token(
+    checksum: str,
+    collisions: dict[str, int],
+    new_counts: dict[str, int],
+    destination_fingerprints: dict[str, dict[str, str]],
+    *,
+    key: bytes,
+) -> str:
+    """Sign the bundle checksum and the destination rows observed in preview."""
     token_seed = {
         "checksum": checksum,
-        "collisions": sorted(collisions.items()),
-        "new_counts": sorted(new_counts.items()),
+        "collisions": collisions,
+        "new_counts": new_counts,
+        "destination_fingerprints": destination_fingerprints,
     }
     canonical = json.dumps(token_seed, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return hmac.new(key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -263,6 +275,37 @@ def validate_bundle_entity_records(bundle: dict[str, Any]) -> list[str]:
     return warnings
 
 
+def _validate_answer_bank_records(records: list[Any]) -> list[str]:
+    warnings: list[str] = []
+    for index, record in enumerate(records):
+        try:
+            if not isinstance(record, dict):
+                raise ValueError
+            answer_id = record.get("id")
+            question = record.get("question")
+            answer = record.get("answer")
+            category = record.get("category", "general")
+            fact_ids = record.get("fact_ids", [])
+            consent = record.get("reuse_consent", False)
+            revoked = record.get("is_revoked", False)
+            version = record.get("version", 1)
+            if (
+                not isinstance(answer_id, str) or not answer_id.strip() or len(answer_id) > 36
+                or not isinstance(question, str) or not isinstance(answer, str) or not isinstance(category, str)
+                or not isinstance(fact_ids, list) or not all(isinstance(fact_id, str) for fact_id in fact_ids)
+                or type(consent) is not bool or type(revoked) is not bool
+                or type(version) is not int or not 1 <= version <= 2**31 - 1
+            ):
+                raise ValueError
+            AnswerBankEntry(
+                id=answer_id, question=question, answer=answer, category=category, fact_ids=fact_ids,
+                reuse_consent=consent, is_revoked=revoked,
+            ).validate()
+        except (AnswerBankError, ValueError):
+            warnings.append(f"answer_bank_items[{index}] contains invalid answer data.")
+    return warnings
+
+
 def validate_import_bundle_manifest(bundle: dict[str, Any]) -> ImportPreviewResult:
     """Validate structure, format version, integrity checksum, and schemas of incoming bundle."""
     if not isinstance(bundle, dict):
@@ -328,6 +371,13 @@ def validate_import_bundle_manifest(bundle: dict[str, Any]) -> ImportPreviewResu
     record_warnings = validate_bundle_entity_records(bundle)
     if record_warnings:
         warnings.extend(record_warnings)
+
+    answers = bundle.get("answer_bank_items")
+    if isinstance(answers, list):
+        invalid_answers = _validate_answer_bank_records(answers)
+        if invalid_answers:
+            is_valid = False
+            warnings.extend(invalid_answers)
 
     return ImportPreviewResult(
         is_valid=is_valid,

@@ -44,12 +44,32 @@ class EvidenceSettings:
         object.__setattr__(self, "storage_root", root)
 
 
-def evidence_settings_from_environment() -> EvidenceSettings | None:
-    raw_root = os.getenv("EVIDENCE_STORAGE_ROOT")
-    if not raw_root:
-        return None
+def _get_platform_data_dir() -> Path:
+    """Resolve OS-appropriate local application data root."""
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data)
+    xdg = os.getenv("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg)
+    if os.name == "nt":
+        return Path.home() / "AppData" / "Local"
+    return Path.home() / ".local" / "share"
+
+
+def get_default_evidence_dir() -> Path:
+    """Get the default workspace evidence directory outside repository."""
+    raw = (os.getenv("EVIDENCE_STORAGE_ROOT") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (_get_platform_data_dir() / "HireSteward" / "workspace" / "evidence").resolve()
+
+
+def evidence_settings_from_environment() -> EvidenceSettings:
+    raw_root = (os.getenv("EVIDENCE_STORAGE_ROOT") or "").strip()
+    storage_root = Path(raw_root) if raw_root else get_default_evidence_dir()
     return EvidenceSettings(
-        storage_root=Path(raw_root),
+        storage_root=storage_root,
         max_version_bytes=int(os.getenv("EVIDENCE_MAX_VERSION_BYTES", DEFAULT_MAX_VERSION_BYTES)),
         max_total_bytes=int(os.getenv("EVIDENCE_MAX_TOTAL_BYTES", DEFAULT_MAX_TOTAL_BYTES)),
         max_concurrent_uploads=int(os.getenv("EVIDENCE_MAX_CONCURRENT_UPLOADS", "2")),

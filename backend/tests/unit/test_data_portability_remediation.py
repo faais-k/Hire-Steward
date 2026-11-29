@@ -9,6 +9,7 @@ from backend.app.db.models import (
     AnswerBankItem,
     CandidateFact,
     CandidateProfile,
+    CandidateProfileRevision,
     CompensationPreference,
     TrackedApplication,
     UserSettingsModel,
@@ -36,6 +37,7 @@ def test_db():
         poolclass=StaticPool,
     )
     CandidateProfile.__table__.create(engine)
+    CandidateProfileRevision.__table__.create(engine)
     CompensationPreference.__table__.create(engine)
     UserSettingsModel.__table__.create(engine)
     AnswerBankItem.__table__.create(engine)
@@ -71,7 +73,7 @@ def test_tampered_checksum_rejected(test_db: Session):
 
     # Attempting to commit tampered bundle must fail
     with pytest.raises(DataPortabilityError) as exc_info:
-        commit_import_dataset(test_db, bundle)
+        commit_import_dataset(test_db, bundle, preview_token=preview["preview_token"])
     assert "IMPORT_VALIDATION_FAILED" in str(exc_info.value) or "CHECKSUM_MISMATCH" in str(exc_info.value)
 
 
@@ -84,7 +86,7 @@ def test_missing_checksum_rejected(test_db: Session):
     assert preview["checksum_verified"] is False
 
     with pytest.raises(DataPortabilityError):
-        commit_import_dataset(test_db, bundle)
+        commit_import_dataset(test_db, bundle, preview_token=preview["preview_token"])
 
 
 def test_complete_roundtrip_restoration(test_db: Session):
@@ -114,6 +116,7 @@ def test_complete_roundtrip_restoration(test_db: Session):
         poolclass=StaticPool,
     )
     CandidateProfile.__table__.create(engine2)
+    CandidateProfileRevision.__table__.create(engine2)
     CompensationPreference.__table__.create(engine2)
     UserSettingsModel.__table__.create(engine2)
     AnswerBankItem.__table__.create(engine2)
@@ -132,7 +135,8 @@ def test_complete_roundtrip_restoration(test_db: Session):
             )
         )
         clean_db.commit()
-        result = commit_import_dataset(clean_db, bundle)
+        token = preview_import_dataset(clean_db, bundle)["preview_token"]
+        result = commit_import_dataset(clean_db, bundle, preview_token=token)
         assert result["status"] == "COMPLETED"
         assert result["restored_counts"]["candidate_profile"] == 1
         assert result["restored_counts"]["user_settings"] == 1
@@ -161,6 +165,7 @@ def test_atomic_rollback_on_failure(test_db: Session):
     from backend.app.domain.data_portability import compute_bundle_checksum
     bundle["manifest"]["checksum_sha256"] = compute_bundle_checksum(bundle)
 
+    token = preview_import_dataset(test_db, bundle)["preview_token"]
     with pytest.raises(DataPortabilityError) as exc_info:
-        commit_import_dataset(test_db, bundle)
+        commit_import_dataset(test_db, bundle, preview_token=token)
     assert "IMPORT_FAILED" in str(exc_info.value)

@@ -14,28 +14,18 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.db.models import BackgroundTask
 from backend.app.services.scheduler import LocalScheduler, ScheduledJobDefinition
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 @pytest.fixture
 def session_factory():
     """Isolated SQLite database migrated to Alembic head."""
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     yield factory
@@ -83,7 +73,7 @@ def test_scheduler_deterministic_idempotency_keys_and_tick(session_factory):
 
     with session_factory() as session:
         enqueued_ids = scheduler.tick(session, reference_time=ref_time)
-        assert len(enqueued_ids) == 3  # 03:00 checkpoint, 04:00 runs cleanup, 10:00 daily discovery
+        assert len(enqueued_ids) == 3  # 03:00 checkpoint, 04:00 history inspection, 10:00 discovery
 
         tasks = session.scalars(select(BackgroundTask).order_by(BackgroundTask.scheduled_at.asc())).all()
         keys = {t.idempotency_key for t in tasks}
@@ -92,9 +82,9 @@ def test_scheduler_deterministic_idempotency_keys_and_tick(session_factory):
         assert "maintenance:runs:2026-11-10:04:00" in keys
         assert "discovery:daily:2026-11-10:10:00" in keys
 
-        # Verify offline mock invariant: discovery poll payload is local fixture
+        # The worker chooses eligible boards and consults the live discovery gate.
         disc_task = next(t for t in tasks if t.task_type == "DISCOVERY_POLL")
-        assert disc_task.payload_json == {"source": "local_fixtures", "dry_run": True}
+        assert disc_task.payload_json == {}
 
         # Second tick at 10:30 IST must deduplicate and return 0 new tasks
         ref_time_later = datetime(2026, 11, 10, 10, 30, tzinfo=kolkata_tz)

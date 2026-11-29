@@ -44,6 +44,57 @@ def test_manifest_loads_and_verifies_all_checksums():
     assert len(summary["manifest_sha256"]) == 64
 
 
+def test_manifest_verifies_with_lf_line_endings_cross_platform(tmp_path: Path):
+    """Verify that 188 fixtures verify cleanly when checked out with LF line endings on Linux CI."""
+    import shutil
+    for f in FIXTURES_ROOT.rglob("*"):
+        if f.is_file():
+            rel = f.relative_to(FIXTURES_ROOT)
+            dest = tmp_path / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if f.suffix == ".json" and f.name != "manifest.json":
+                dest.write_bytes(f.read_bytes().replace(b"\r\n", b"\n"))
+            else:
+                shutil.copy2(f, dest)
+
+    summary = verify_dataset_manifest(tmp_path)
+    assert summary["status"] == "VERIFIED_VALID"
+    assert summary["verified_file_count"] == 188
+
+
+def test_manifest_verifies_with_crlf_line_endings_when_manifest_has_lf(tmp_path: Path):
+    """Verify that 188 fixtures with CRLF line endings verify cleanly when manifest hashes expect LF."""
+    import hashlib
+    import shutil
+
+    manifest = load_manifest(FIXTURES_ROOT)
+    lf_checksums = {}
+    for f in FIXTURES_ROOT.rglob("*"):
+        if f.is_file():
+            rel = f.relative_to(FIXTURES_ROOT)
+            dest = tmp_path / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if f.suffix == ".json" and f.name != "manifest.json":
+                raw = f.read_bytes()
+                raw_crlf = raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+                dest.write_bytes(raw_crlf)
+                raw_lf = raw_crlf.replace(b"\r\n", b"\n")
+                lf_checksums[str(rel).replace("\\", "/")] = hashlib.sha256(raw_lf).hexdigest()
+            elif f.name != "manifest.json":
+                shutil.copy2(f, dest)
+
+    tampered_manifest = dict(manifest)
+    tampered_manifest["fixture_checksums"] = lf_checksums
+    tampered_manifest["manifest_sha256"] = compute_manifest_self_digest(tampered_manifest)
+
+    with open(tmp_path / "manifest.json", "w", encoding="utf-8") as f:
+        json.dump(tampered_manifest, f, indent=2)
+
+    summary = verify_dataset_manifest(tmp_path)
+    assert summary["status"] == "VERIFIED_VALID"
+    assert summary["verified_file_count"] == 188
+
+
 def test_manifest_self_digest_tamper_detection(tmp_path: Path):
     """Verify that tampering with manifest contents trips self-digest verification."""
     manifest = load_manifest(FIXTURES_ROOT)

@@ -46,7 +46,10 @@ from backend.app.evaluation.credentials import (
     get_openai_api_key,
     load_provider_credentials,
 )
+from backend.app.evaluation.gemini_adapter import GeminiAdapterConfig, GeminiProviderAdapter
+from backend.app.evaluation.groq_adapter import GroqAdapterConfig, GroqProviderAdapter
 from backend.app.evaluation.ledger import EvaluationLedger, verify_audit_chain
+from backend.app.evaluation.ollama_adapter import OllamaProviderAdapter
 from backend.app.evaluation.openai_adapter import (
     OpenAIAdapterConfig,
     OpenAIProviderAdapter,
@@ -67,6 +70,86 @@ SAMPLE_EVAL_RESPONSE_JSON: dict[str, Any] = {
         }
     ],
 }
+
+
+@pytest.mark.parametrize(("adapter_type", "config_type", "token_path"), [
+    (OpenAIProviderAdapter, OpenAIAdapterConfig, ("max_completion_tokens",)),
+    (GeminiProviderAdapter, GeminiAdapterConfig, ("generationConfig", "maxOutputTokens")),
+    (GroqProviderAdapter, GroqAdapterConfig, ("max_tokens",)),
+    (AnthropicProviderAdapter, AnthropicAdapterConfig, ("max_tokens",)),
+])
+def test_blinded_evaluation_bounds_requests_and_keeps_transport_errors_private(
+    monkeypatch: pytest.MonkeyPatch, adapter_type: type, config_type: type, token_path: tuple[str, ...]
+) -> None:
+    client_options: list[tuple[bool | None, bool | None]] = []
+    request_bodies: list[dict[str, Any]] = []
+    real_client = httpx.Client
+
+    def track_client(**kwargs: Any) -> httpx.Client:
+        client_options.append((kwargs.get("trust_env"), kwargs.get("follow_redirects")))
+        return real_client(**kwargs)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        request_bodies.append(json.loads(request.content))
+        if len(request_bodies) == 1:
+            raise httpx.ReadTimeout("private transport detail", request=request)
+        raise httpx.ConnectError("private transport detail", request=request)
+
+    monkeypatch.setattr(httpx, "Client", track_client)
+    adapter = adapter_type(
+        config=config_type(max_tokens=123),
+        api_key=SecretStr("dummy_key"),
+        transport=httpx.MockTransport(handler),
+    )
+    payload = BlindedEvaluationSerializer().serialize({"case_id": "fixture"})
+    timeout = adapter.execute_inference(payload)
+    failed = adapter.execute_inference(payload)
+
+    assert timeout.error_type == "TIMEOUT_CLIENT"
+    assert failed.error_type == "HTTP_5XX_SERVER_ERROR"
+    assert "private transport detail" not in (timeout.error_message or "")
+    assert "private transport detail" not in (failed.error_message or "")
+    assert client_options == [(False, False)] * 2
+    for body in request_bodies:
+        limit = body
+        for key in token_path:
+            limit = limit[key]
+        assert limit == 123
+
+
+@pytest.mark.parametrize(("done", "reason"), [(False, "stop"), (True, "length")])
+def test_blinded_ollama_rejects_incomplete_evaluations(done: bool, reason: str) -> None:
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
+        "done": done,
+        "done_reason": reason,
+        "message": {"content": json.dumps(SAMPLE_EVAL_RESPONSE_JSON)},
+    }))
+    adapter = OllamaProviderAdapter(transport=transport)
+    payload = BlindedEvaluationSerializer().serialize({"case_id": "fixture"})
+    result = adapter.execute_inference(payload)
+    assert not result.success
+    assert result.match_tier is None
+
+
+def test_openai_structured_request_bounds_completion_tokens() -> None:
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"answer":"example"}'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+
+    adapter = OpenAIProviderAdapter(
+        config=OpenAIAdapterConfig(max_tokens=123),
+        api_key=SecretStr("dummy_key"),
+        transport=httpx.MockTransport(handler),
+    )
+    assert adapter.generate_structured("fixture", "Synthetic fixture.")["parsed"] == {"answer": "example"}
+    assert bodies[0]["max_completion_tokens"] == 123
+    assert "max_tokens" not in bodies[0]
+    assert bodies[0]["store"] is False
 
 
 # ==============================================================================

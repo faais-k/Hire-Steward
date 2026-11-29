@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Restores a Hire-Steward personal data backup into a separate database or runs a recovery drill.
+    Verifies a selected Hire-Steward backup using an isolated recovery drill.
 .DESCRIPTION
     Safely validates a backup package, its cryptographic manifest, and restores
-    into an isolated drill database or a specified new separate database.
+    into a disposable schema within the configured jobpilot_test database.
     Supports secure hidden interactive passphrase input for encrypted backups.
-    NEVER overwrites existing databases (jobpilot, jobpilot_test, jobpilot_e2e, jobpilot_workspace).
+    Full database recovery requires separately authorized operator procedures.
 #>
 
 [CmdletBinding()]
@@ -18,6 +18,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not [string]::IsNullOrWhiteSpace($TargetDatabase)) {
+    throw "Full database restore is not authorized. Use a schema-scoped recovery drill."
+}
+if ([string]::IsNullOrWhiteSpace($BackupDir)) {
+    throw "Supply -BackupDir with the archive to verify."
+}
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "       HIRE-STEWARD DATA RESTORE & DRILL UTILITY            " -ForegroundColor Cyan
@@ -39,22 +46,9 @@ if ($PromptPassphrase -and [string]::IsNullOrWhiteSpace($env:HIRE_STEWARD_BACKUP
 }
 
 try {
-    if ($Drill -or [string]::IsNullOrWhiteSpace($TargetDatabase)) {
-        $cmdArgs = @("run", "python", "-m", "backend.app.backup_cli", "drill")
-        if (-not [string]::IsNullOrWhiteSpace($BackupDir)) {
-            $cmdArgs += @("--backup-dir", $BackupDir)
-        }
-        if (-not [string]::IsNullOrWhiteSpace($PassphraseEnv)) {
-            $cmdArgs += @("--passphrase-env", $PassphraseEnv)
-        }
-    } else {
-        $cmdArgs = @("run", "python", "-m", "backend.app.backup_cli", "restore", "--target-database", $TargetDatabase)
-        if (-not [string]::IsNullOrWhiteSpace($BackupDir)) {
-            $cmdArgs += @("--backup-dir", $BackupDir)
-        }
-        if (-not [string]::IsNullOrWhiteSpace($PassphraseEnv)) {
-            $cmdArgs += @("--passphrase-env", $PassphraseEnv)
-        }
+    $cmdArgs = @("run", "--locked", "python", "-m", "backend.app.backup_cli", "drill", "--backup-dir", $BackupDir)
+    if (-not [string]::IsNullOrWhiteSpace($PassphraseEnv)) {
+        $cmdArgs += @("--passphrase-env", $PassphraseEnv)
     }
 
     uv @cmdArgs

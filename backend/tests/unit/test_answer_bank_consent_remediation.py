@@ -5,32 +5,49 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from fastapi.testclient import TestClient
 
-from backend.app.db.models import AnswerBankItem, CandidateProfile
-from backend.app.domain.answer_bank import AnswerBankEntry
+from decimal import Decimal
+from backend.app.db.models import (
+    AnswerBankItem,
+    CandidateProfile,
+    CompensationAssessment,
+    CompensationPreference,
+    EmployerSubscription,
+    JobPosting,
+    JobPostingSnapshot,
+    SubmissionPlanModel,
+)
+from backend.app.domain.answer_bank import (
+    AnswerBankEntry,
+    AnswerBankError,
+    ConsentRequiredError,
+    VALID_CATEGORIES,
+    validate_answer_reuse,
+)
 from backend.app.services.answer_bank import (
     create_answer_item,
     get_answer_item,
     list_answer_items,
     revoke_answer_item,
 )
+from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
 from backend.app.api.dependencies import get_session
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
+from sqlalchemy import select
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import sessionmaker
+from uuid import uuid4
 
 
 @pytest.fixture
 def test_db():
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    AnswerBankItem.__table__.create(engine)
-    CandidateProfile.__table__.create(engine)
+    engine = create_migrated_sqlite_engine()
     session_factory = sessionmaker(bind=engine)
-    with session_factory() as session:
-        yield session
+    try:
+        with session_factory() as session:
+            yield session
+    finally:
+        engine.dispose()
 
 
 def test_answer_bank_entry_default_consent_false():
@@ -194,3 +211,240 @@ def test_database_migration_resets_historical_consent_raw_sql(tmp_path):
     assert new_val == 0
     conn.close()
 
+
+def test_answer_bank_situational_category_supported(test_db: Session) -> None:
+    """Verify FR-35 situational category in validation and database creation."""
+    assert "situational" in VALID_CATEGORIES
+
+    entry = AnswerBankEntry(
+        id="sit-entry-1",
+        question="How do you resolve a high-stakes disagreement with a tech lead?",
+        answer="I present empirical metrics, align on business impact, and document the agreed trade-off.",
+        category="situational",
+        reuse_consent=True,
+    )
+    # validate should succeed without AnswerBankError
+    entry.validate()
+    assert entry.category == "situational"
+
+    # Database service creation with category situational
+    item = create_answer_item(
+        test_db,
+        question="Describe how you handled an unexpected cloud outage.",
+        answer="Activated incident response playbook and failed over to replica.",
+        category="situational",
+        reuse_consent=True,
+    )
+    assert item.category == "situational"
+    assert item.reuse_consent is True
+
+    fetched = get_answer_item(test_db, item.id)
+    assert fetched is not None
+    assert fetched.category == "situational"
+
+
+def test_consent_required_error_defined_and_raised_on_reuse() -> None:
+    """Verify ConsentRequiredError definition and failure mode when attempting to reuse unconsented answer."""
+    # Check inheritance and defaults
+    assert issubclass(ConsentRequiredError, AnswerBankError)
+    err = ConsentRequiredError()
+    assert err.code == "CONSENT_REQUIRED"
+    assert "ConsentRequiredError" in err.message
+    assert ConsentRequiredError.__doc__ == "Attempting to reuse non-consented answer raises ConsentRequiredError."
+
+    # Unconsented answer raises on reuse validation
+    unconsented_entry = AnswerBankEntry(
+        id="ans-unconsented",
+        question="What are your compensation expectations?",
+        answer="Confidential",
+        category="compensation",
+        reuse_consent=False,
+    )
+    with pytest.raises(ConsentRequiredError) as exc_info:
+        unconsented_entry.validate_for_reuse()
+    assert exc_info.value.code == "CONSENT_REQUIRED"
+
+    with pytest.raises(ConsentRequiredError):
+        validate_answer_reuse(unconsented_entry)
+
+    with pytest.raises(ConsentRequiredError):
+        unconsented_entry.check_reuse_consent()
+
+    # Revoked answer raises on reuse validation
+    revoked_entry = AnswerBankEntry(
+        id="ans-revoked",
+        question="Revoked question",
+        answer="Outdated response",
+        category="technical",
+        reuse_consent=False,
+        is_revoked=True,
+    )
+    with pytest.raises(ConsentRequiredError) as exc_rev:
+        revoked_entry.validate_for_reuse()
+    assert exc_rev.value.code == "CONSENT_REQUIRED"
+
+    # Consented, non-revoked answer passes reuse validation
+    consented_entry = AnswerBankEntry(
+        id="ans-consented",
+        question="Situational problem solving",
+        answer="Systematic root-cause analysis",
+        category="situational",
+        reuse_consent=True,
+        is_revoked=False,
+    )
+    consented_entry.validate_for_reuse()  # Does not raise
+    validate_answer_reuse(consented_entry)  # Does not raise
+
+
+def test_preparation_plan_attaches_consented_answers_and_excludes_unconsented(tmp_path) -> None:
+    """Verify POST /api/v1/preparation/plan attaches consented answers and excludes unconsented ones."""
+    from alembic.config import Config
+    from alembic import command
+
+    engine = create_engine(
+        "sqlite+pysqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    config = Config("backend/alembic.ini")
+    with engine.connect() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+
+    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    storage_root = tmp_path / "evidence_prep_answers"
+    storage_root.mkdir(parents=True, exist_ok=True)
+    settings = EvidenceSettings(storage_root=storage_root)
+
+    with session_factory() as session:
+        # Seed Employer & Posting
+        sub = EmployerSubscription(
+            id="sub_prep_ans_01",
+            source_name="lever",
+            employer_handle="test-employer",
+            display_name="Test Employer",
+            is_enabled=True,
+        )
+        session.add(sub)
+
+        posting = JobPosting(
+            id="post_prep_ans_01",
+            subscription_id=sub.id,
+            posting_id="test_role_01",
+            current_raw_hash="2" * 64,
+            lifecycle_status="ACTIVE",
+            last_seen_run_id=str(uuid4()),
+        )
+        session.add(posting)
+
+        snapshot = JobPostingSnapshot(
+            id="snap_prep_ans_01",
+            subscription_id=sub.id,
+            posting_id=posting.id,
+            run_id=posting.last_seen_run_id,
+            source_raw_hash="2" * 64,
+            title="Senior AI Engineer",
+            location="Remote",
+            description_plain="Full-lifecycle AI systems development using Python and PyTorch.",
+        )
+        session.add(snapshot)
+
+        # Compensation floor
+        comp = session.get(CompensationPreference, 1)
+        if comp:
+            comp.amount = 1500000
+        else:
+            session.add(
+                CompensationPreference(
+                    id=1,
+                    amount=1500000,
+                    currency="INR",
+                    period="YEAR",
+                    version=1,
+                )
+            )
+
+        # Seed verified compensation assessment to satisfy deterministic policy gate
+        comp_assess = CompensationAssessment(
+            id="assess_prep_ans_01",
+            job_reference=posting.id,
+            reported_status="PAID",
+            evidence_verification_state="VERIFIED",
+            source_period="YEAR",
+            source_amount=Decimal("2000000.00"),
+            threshold_amount=Decimal("1500000.00"),
+            threshold_currency="INR",
+            threshold_period="YEAR",
+            threshold_version=1,
+            outcome="MEETS_THRESHOLD",
+            reason_code="MEETS_THRESHOLD",
+            explanation="Verified compensation satisfies floor.",
+        )
+        session.add(comp_assess)
+
+        # Seed Answer Bank items: 1 consented, 1 unconsented, 1 revoked
+        ans_consented = AnswerBankItem(
+            id="ans_consented_01",
+            question="Tell me about your Python architecture experience.",
+            answer="Designed modular monoliths with strict typing and domain isolation.",
+            category="situational",
+            reuse_consent=True,
+            is_revoked=False,
+            version=1,
+        )
+        ans_unconsented = AnswerBankItem(
+            id="ans_unconsented_02",
+            question="What is your current notice period?",
+            answer="30 days",
+            category="logistics",
+            reuse_consent=False,
+            is_revoked=False,
+            version=1,
+        )
+        ans_revoked = AnswerBankItem(
+            id="ans_revoked_03",
+            question="Legacy behavioral question",
+            answer="Old answer",
+            category="behavioral",
+            reuse_consent=False,
+            is_revoked=True,
+            version=1,
+        )
+        session.add_all([ans_consented, ans_unconsented, ans_revoked])
+        session.commit()
+
+    app = create_app(session_factory=session_factory, evidence_settings=settings)
+    with TestClient(app, base_url="http://localhost") as client:
+        resp = client.post(
+            "/api/v1/preparation/plan",
+            json={
+                "job_posting_id": "post_prep_ans_01",
+                "resume_text": "# Resume Markdown\n10 years experience",
+                "cover_letter_text": "# Cover Letter Markdown\nExcited to apply",
+                "approve": False,
+            },
+            headers={"host": "localhost", "origin": "http://localhost"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "plan_id" in data
+        plan_id = data["plan_id"]
+
+    # Inspect persisted SubmissionPlanModel in database
+    with session_factory() as session:
+        plan_model = session.scalar(
+            select(SubmissionPlanModel).where(SubmissionPlanModel.id == plan_id)
+        )
+        assert plan_model is not None
+        answers_json = plan_model.answers_json
+        assert len(answers_json) == 1
+        assert answers_json[0]["question"] == "Tell me about your Python architecture experience."
+        assert answers_json[0]["category"] == "situational"
+        assert answers_json[0]["reuse_consent"] is True
+
+        # Confirm unconsented and revoked answers are NOT included
+        stored_questions = [a["question"] for a in answers_json]
+        assert "What is your current notice period?" not in stored_questions
+        assert "Legacy behavioral question" not in stored_questions
+
+    engine.dispose()

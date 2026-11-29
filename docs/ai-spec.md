@@ -59,6 +59,8 @@ Groq and Gemini API access may be configured as adapters, but their current mode
 
 Local inference/embeddings may be evaluated later to minimize external sharing; do not promise model quality or footprint before a device-specific benchmark.
 
+The current gateway routes embedding requests to the same local deterministic encoder used by the Chroma index. Document extraction and question or requirement classification prefer configured adapters that request JSON at the transport level. Other text tasks use the configured provider order. Local privacy preferences, circuit checks and spend authorization still apply. Diagnostics list each adapter's selected model ID. Hosted account access and model availability require separate verification.
+
 ## 4. Privacy classification before model dispatch
 
 Example classes:
@@ -113,16 +115,16 @@ The JSON is illustrative. The production schema must define types, enums and num
 
 The model may extract a job's stated compensation evidence into a strict schema containing source text/span, amount or range, currency, stated period (`HOUR`, `DAY`, `MONTH`, `YEAR`, `CONTRACT`, or `UNKNOWN`), reported paid/unpaid/unknown status, base/variable/stipend qualification, and confidence. It may explain ambiguity but must preserve unknowns and contradictions. Model output is always an unverified observation; it cannot set evidence verification state, set or change the user's minimum compensation preference, invent missing amounts/hours/days/contract duration/exchange rates, annualize without a defensible basis, or issue the authoritative eligibility decision. A deterministic backend evaluator reads the persisted versioned INR/year setting and applies the compensation and unpaid-role gates. Model output cannot turn an unverified, blocked, or review result into a trusted pass.
 
-The public compensation API likewise accepts reported observations only. A trusted state may be created only by a future controlled source-ingestion/verifier component after it establishes permitted source access, retrieval, immutable source/version provenance, an exact supporting text/span, and consistency of amount, currency, period and paid classification. Such a component does not yet exist; references and model-generated source claims are not verification.
+The public compensation API accepts reported observations. The controlled Ashby ingestion path can establish trusted compensation for an unambiguous INR salary when the approved source, current job identity, posting snapshot and original pay observation meet the verifier's requirements. Imported or model-generated assessments require review. [Compensation provenance and packet review](decisions/ADR-0031-compensation-provenance-and-packet-review.md).
 
 For an explicit recurring monthly rate, the backend may compute a comparable annual rate as amount × 12 and must retain that assumption and the original evidence. Hourly/daily/contract compensation requires reliable work-time or duration evidence. A foreign-currency comparison requires a reliable exchange-rate source, timestamp and basis. If any required basis is missing, the result is investigation/review.
 
 ## 7. Candidate evidence retrieval
 
-### Initial retrieval design
+### Local retrieval design
 
 1. Normalize terms and use PostgreSQL full-text search (and optional trigram/exact skill indexes) for lexical matching.
-2. Add semantic retrieval with `pgvector` only after selecting a model and checking provider/privacy requirements.
+2. Keep semantic indexes in embedded Chroma and rebuild them from canonical PostgreSQL records. Supply deterministic local embeddings. [ADR-0030](decisions/ADR-0030-persistent-chroma.md).
 3. Use separate result lists for lexical, semantic and explicit skill coverage.
 4. Fuse rank positions with RRF; do not directly add raw cosine similarity to BM25 score without calibrated normalization.
 5. Reranking remains off until a benchmark shows measurable benefit.

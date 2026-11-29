@@ -20,8 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -29,7 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
-from backend.app.domain.application_tracking import ApplicationStatus
+from backend.app.api.schemas import PlanApprovalResponse, error_response
 from backend.app.db.models import (
     EmployerSubscription,
     JobPosting,
@@ -38,24 +37,36 @@ from backend.app.db.models import (
     TrackedApplication,
 )
 from backend.app.domain.application_preparation import (
+    AddressedRequirement,
     ApplicationPreparationError,
+    ApplicationReadinessReport,
+    EvidenceGap,
+    RecruiterMessageDraft,
+    TailoredClaim,
 )
+from backend.app.domain.application_tracking import ConcurrencyConflictError
 from backend.app.domain.submission_plan import SubmissionPlan
+from backend.app.services.answer_bank import list_answer_items
 from backend.app.services.application_preparation import (
     check_application_readiness,
+    draft_evidence_facts,
+    draft_evidence_token,
+    local_tailoring_enabled,
+    local_tailoring_error_status,
     prepare_application_draft,
     prepare_recruiter_message,
 )
+from backend.app.services.application_tracking import application_can_be_confirmed, update_current_application
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
     SimulationMaterialsError,
     SimulationMismatchError,
     SimulationNotFoundError,
     SimulationPolicyError,
+    approve_submission_plan_and_application,
     execute_simulation,
 )
 from backend.app.services.submission_eligibility import (
-    EligibilityDecision,
     evaluate_submission_eligibility,
 )
 
@@ -71,7 +82,8 @@ class CreatePlanRequest(BaseModel):
     job_posting_id: str = Field(..., description="ID of target job posting")
     resume_text: str | None = Field(default=None, description="Reviewed resume markdown")
     cover_letter_text: str | None = Field(default=None, description="Reviewed cover letter markdown")
-    approve: bool = Field(default=False, description="Explicit candidate approval of frozen materials")
+    approve: bool = Field(default=False, description="Legacy flag. Review and authorization require separate actions.")
+    draft_evidence_token: str | None = Field(default=None, max_length=131072)
 
 
 class SimulateSubmissionRequest(BaseModel):
@@ -85,22 +97,80 @@ class RecruiterMessageRequest(BaseModel):
     tone: str = Field(default="Professional & Direct", description="Tone for outreach message")
 
 
-@router.post("/tailor")
+class GroundedClaimResponse(BaseModel):
+    claim: str
+    fact_id: str
+    source_excerpt: str
+
+
+class TailorDraftResponse(BaseModel):
+    tailored_resume: str
+    tailored_cover_letter: str
+    generation_mode: Literal["DETERMINISTIC", "OLLAMA"]
+    grounded_claims: list[GroundedClaimResponse]
+    has_sufficient_evidence: bool
+    addressed_requirements: list[AddressedRequirement]
+    evidence_gaps: list[EvidenceGap]
+    unreviewed_claims: list[TailoredClaim]
+    conflicted_claims: list[TailoredClaim]
+    draft_explanation: str
+    draft_evidence_token: str
+
+
+class FrozenAnswerPreview(BaseModel):
+    question: str
+    answer: str
+    category: str
+
+
+class FrozenPlanResponse(BaseModel):
+    plan_id: str
+    plan_hash: str
+    is_compensation_eligible: bool
+    is_cooldown_clear: bool
+    message: str
+    answers: list[FrozenAnswerPreview]
+    resume_markdown: str
+    cover_letter_markdown: str
+
+
+class PlanReviewRequest(BaseModel):
+    packet_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class PreparationSimulationResponse(BaseModel):
+    simulation_id: str
+    receipt: str | None
+    dry_run: bool
+    status: str
+    is_idempotent_replay: bool
+
+
+@router.post("/tailor", response_model=TailorDraftResponse, responses={
+    404: {"description": "Posting or snapshot unavailable"},
+    409: {"description": "Evidence changed during generation"},
+    502: {"description": "Invalid Ollama selection"},
+    503: {"description": "Local Ollama unavailable"},
+})
 def generate_tailored_materials(
     payload: TailorDraftRequest,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
 ) -> dict[str, Any]:
     """Generate tailored resume and cover letter deterministically grounded in candidate facts."""
+    use_local_model = local_tailoring_enabled(session)
     try:
         draft = prepare_application_draft(
             session,
             posting_id=payload.job_posting_id,
             fact_ids=payload.fact_ids,
+            use_local_model=use_local_model,
         )
     except ApplicationPreparationError as exc:
         if exc.code in {"POSTING_NOT_FOUND", "SNAPSHOT_NOT_FOUND"}:
             raise HTTPException(status_code=404, detail=exc.code)
+        if error_status := local_tailoring_error_status(exc.code):
+            raise HTTPException(status_code=error_status, detail=exc.code) from None
         raise HTTPException(status_code=422, detail=exc.message)
 
     grounded_claims = []
@@ -122,6 +192,8 @@ def generate_tailored_materials(
 
     return {
         "tailored_resume": draft.resume_markdown,
+        "draft_evidence_token": draft_evidence_token(draft),
+        "generation_mode": "OLLAMA" if use_local_model else "DETERMINISTIC",
         "tailored_cover_letter": draft.cover_letter_markdown,
         "grounded_claims": grounded_claims,
         "has_sufficient_evidence": draft.has_sufficient_evidence,
@@ -133,7 +205,10 @@ def generate_tailored_materials(
     }
 
 
-@router.post("/plan")
+@router.post("/plan", response_model=FrozenPlanResponse, responses={
+    404: error_response("Posting unavailable"),
+    409: error_response("Application closed or changed"),
+})
 def create_application_submission_plan(
     payload: CreatePlanRequest,
     session: Session = Depends(get_session),
@@ -147,6 +222,13 @@ def create_application_submission_plan(
         )
     if posting is None:
         raise HTTPException(status_code=404, detail="POSTING_NOT_FOUND")
+    try:
+        artifact_facts = (
+            draft_evidence_facts(payload.draft_evidence_token, posting.id)
+            if payload.draft_evidence_token is not None else {}
+        )
+    except ApplicationPreparationError as exc:
+        raise HTTPException(status_code=409, detail=exc.code) from exc
 
     # Find or initialize tracked application
     app = session.scalar(
@@ -154,6 +236,7 @@ def create_application_submission_plan(
         .where(TrackedApplication.job_posting_id == posting.id)
         .limit(1)
     )
+    tracked = app is not None
     if app is None:
         app = TrackedApplication(
             id=str(uuid.uuid4()),
@@ -164,12 +247,8 @@ def create_application_submission_plan(
         )
         session.add(app)
         session.flush()
-    else:
-        if payload.resume_text:
-            app.reviewed_resume_markdown = payload.resume_text
-        if payload.cover_letter_text:
-            app.reviewed_cover_letter_markdown = payload.cover_letter_text
-        session.flush()
+    elif not application_can_be_confirmed(app):
+        raise HTTPException(status_code=409, detail="APPLICATION_NOT_OPEN_FOR_SUBMISSION")
 
     # Enforce non-empty, reviewed application materials (no placeholder fabrication)
     resume_content = (payload.resume_text or app.reviewed_resume_markdown or "").strip()
@@ -180,24 +259,13 @@ def create_application_submission_plan(
             detail="APPLICATION_MATERIALS_INCOMPLETE: Reviewed resume and cover letter markdown are both required to freeze a submission plan.",
         )
 
-    # Authoritative deterministic policy gating (fail closed)
+    # A candidate can review frozen materials while policy still blocks authorization.
     eligibility = evaluate_submission_eligibility(
         session,
         job_posting_id=posting.id,
         current_application_id=app.id,
+        require_trusted_provenance=True,
     )
-
-    if eligibility.overall_decision == EligibilityDecision.BLOCKED:
-        raise HTTPException(
-            status_code=422,
-            detail=f"POLICY_BLOCKED: Submission plan blocked by policy: {'; '.join(eligibility.blocking_reasons)}",
-        )
-
-    if eligibility.overall_decision == EligibilityDecision.REVIEW_REQUIRED:
-        raise HTTPException(
-            status_code=422,
-            detail=f"POLICY_REVIEW_REQUIRED: Submission plan requires verified evidence: {'; '.join(eligibility.review_reasons)}",
-        )
 
     sub = session.get(EmployerSubscription, posting.subscription_id)
     employer_handle = sub.employer_handle if sub else "unknown"
@@ -214,6 +282,16 @@ def create_application_submission_plan(
     r_hash = hashlib.sha256(resume_content.encode("utf-8")).hexdigest()
     cl_hash = hashlib.sha256(cover_content.encode("utf-8")).hexdigest()
 
+    if tracked:
+        try:
+            update_current_application(session, app)
+        except ConcurrencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=exc.code) from exc
+        if payload.resume_text:
+            app.reviewed_resume_markdown = payload.resume_text
+        if payload.cover_letter_text:
+            app.reviewed_cover_letter_markdown = payload.cover_letter_text
+
     # Invalidate prior approval if candidate altered materials
     if (
         getattr(app, "reviewed_resume_sha256", None)
@@ -226,10 +304,24 @@ def create_application_submission_plan(
         app.approved_submission_plan_id = None
 
     # Creating a plan must never imply user approval; all new plans remain UNREVIEWED
-    # until an explicit candidate approval action occurs via POST /plan/{plan_id}/approve
+    # until the candidate reviews the exact stored packet.
     review_state = "UNREVIEWED"
     if not app.approved_submission_plan_id:
         app.review_approval_state = "REVIEW_REQUIRED"
+
+    # Load pre-approved answers with explicit consent (FR-35)
+    consented_items = list_answer_items(session, include_revoked=False, consent_only=True)
+    answers = [
+        {
+            "question": a.question,
+            "answer": a.answer,
+            "category": a.category,
+            "reuse_consent": a.reuse_consent,
+            "answer_id": a.id,
+            "fact_ids": list(a.fact_ids) if a.fact_ids else [],
+        }
+        for a in consented_items
+    ]
 
     plan_id = str(uuid.uuid4())
     plan = SubmissionPlan.create(
@@ -240,7 +332,7 @@ def create_application_submission_plan(
         target_role=job_title,
         resume_markdown=resume_content,
         cover_letter_markdown=cover_content,
-        answers=[],
+        answers=answers,
         is_compensation_eligible=eligibility.is_compensation_eligible,
         is_cooldown_clear=eligibility.is_cooldown_clear,
         compensation_threshold_version=1,
@@ -264,6 +356,7 @@ def create_application_submission_plan(
         resume_markdown=plan.resume_markdown,
         cover_letter_markdown=plan.cover_letter_markdown,
         review_state=plan.review_state,
+        review_evidence={"posting_hash": posting.current_raw_hash, "artifact_fact_hashes": artifact_facts},
     )
     session.add(plan_model)
     session.commit()
@@ -274,39 +367,60 @@ def create_application_submission_plan(
         "is_compensation_eligible": plan.is_compensation_eligible,
         "is_cooldown_clear": plan.is_cooldown_clear,
         "message": "Submission plan created and cryptographically signed for review.",
+        "answers": [answer.to_dict() for answer in plan.answers],
+        "resume_markdown": plan.resume_markdown,
+        "cover_letter_markdown": plan.cover_letter_markdown,
     }
 
 
-@router.post("/plan/{plan_id}/approve")
+@router.post("/plan/{plan_id}/review", response_model=PlanApprovalResponse, responses={
+    404: error_response("Plan, application or posting unavailable"),
+    409: error_response("Frozen packet or posting changed"),
+    422: error_response("Frozen packet failed integrity verification"),
+})
+def review_submission_plan(
+    plan_id: str,
+    payload: PlanReviewRequest,
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> dict[str, Any]:
+    from backend.app.services.simulation_service import review_frozen_plan
+
+    try:
+        return review_frozen_plan(session, plan_id, payload.packet_sha256)
+    except SimulationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=exc.code) from exc
+    except SimulationPolicyError as exc:
+        raise HTTPException(status_code=409, detail=exc.code) from exc
+    except (SimulationIntegrityError, SimulationMaterialsError, SimulationMismatchError) as exc:
+        raise HTTPException(status_code=422, detail=f"{exc.code}: {exc.message}") from exc
+
+
+@router.post("/plan/{plan_id}/approve", response_model=PlanApprovalResponse, responses={
+    404: {"description": "Plan, application, or posting unavailable"},
+    409: error_response("Application closed or changed"),
+    422: error_response("Candidate review, verified facts or valid packet required"),
+})
 def approve_submission_plan(
     plan_id: str,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
 ) -> dict[str, Any]:
-    """Explicitly review and approve a frozen submission plan and its materials."""
-    from backend.app.services.simulation_service import approve_submission_plan_and_application
-
+    """Authorize an already reviewed packet after evaluating current policy."""
     try:
         return approve_submission_plan_and_application(session, plan_id=plan_id)
     except SimulationNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.code)
+    except SimulationPolicyError as exc:
+        code = 422 if exc.code in {"USER_REVIEW_REQUIRED", "FACT_VERIFICATION_INVALID"} else 409
+        raise HTTPException(status_code=code, detail=exc.code) from exc
     except (SimulationIntegrityError, SimulationMaterialsError, SimulationMismatchError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{exc.code}: {exc.message}")
 
-    return {
-        "plan_id": plan.id,
-        "application_id": app.id,
-        "approval_state": "APPROVED",
-        "review_state": "APPROVED",
-        "reviewed_resume_hash": resume_hash,
-        "reviewed_cover_letter_hash": cover_hash,
-        "packet_sha256": plan.packet_sha256,
-        "reviewed_at": now.isoformat(),
-        "message": "Submission plan explicitly approved by candidate.",
-    }
 
-
-@router.post("/simulate")
+@router.post("/simulate", response_model=PreparationSimulationResponse, responses={
+    404: {"description": "Plan, application, or posting unavailable"},
+})
 def simulate_ats_dispatch(
     payload: SimulateSubmissionRequest,
     session: Session = Depends(get_session),
@@ -366,7 +480,9 @@ def simulate_ats_dispatch(
     }
 
 
-@router.post("/recruiter-message")
+@router.post("/recruiter-message", response_model=RecruiterMessageDraft, responses={
+    404: {"description": "Posting or snapshot unavailable"},
+})
 def generate_recruiter_outreach(
     payload: RecruiterMessageRequest,
     session: Session = Depends(get_session),
@@ -388,7 +504,9 @@ def generate_recruiter_outreach(
     return msg.model_dump()
 
 
-@router.get("/readiness/{posting_id}")
+@router.get("/readiness/{posting_id}", response_model=ApplicationReadinessReport, responses={
+    404: {"description": "Posting or snapshot unavailable"},
+})
 def get_submission_readiness(
     posting_id: str,
     session: Session = Depends(get_session),

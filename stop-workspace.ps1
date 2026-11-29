@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Stops the Hire-Steward personal workspace server cleanly.
+    Stops the Hire-Steward server identified by its workspace launch record.
 .DESCRIPTION
     Terminates only the local Uvicorn process associated with the workspace.
     Explicitly preserves Docker containers, PostgreSQL databases, and data volumes.
@@ -8,6 +8,7 @@
 
 [CmdletBinding()]
 param(
+    [ValidateRange(1, 65535)]
     [int]$Port = 8000
 )
 
@@ -17,48 +18,40 @@ Write-Host "============================================================" -Foreg
 Write-Host "       HIRE-STEWARD WORKSPACE SHUTDOWN                      " -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-$pidFile = Join-Path $env:LOCALAPPDATA "HireSteward\workspace\server.pid"
-$stopped = $false
-
-# 1. Check PID file first
-if (Test-Path $pidFile) {
-    $recordedPid = (Get-Content $pidFile -ErrorAction SilentlyContinue).Trim()
-    if ($recordedPid -match "^\d+$") {
-        $proc = Get-Process -Id ([int]$recordedPid) -ErrorAction SilentlyContinue
-        if ($proc -and $proc.ProcessName -match "python|uv") {
-            Write-Host "Stopping recorded server process and child processes (PID: $recordedPid)..." -NoNewline
-            # Terminate any child processes launched by uv/uvicorn
-            Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ParentProcessId -eq ([int]$recordedPid) } | ForEach-Object {
-                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-            }
-            Stop-Process -Id ([int]$recordedPid) -Force -ErrorAction SilentlyContinue
-            Write-Host " STOPPED" -ForegroundColor Green
-            $stopped = $true
-        }
-    }
-    Remove-Item -Path $pidFile -Force -ErrorAction SilentlyContinue
-}
-
-# 2. Check port 8000 listener if not already stopped
-if (-not $stopped) {
-    $conn = Get-NetTCPConnection -LocalPort $Port -LocalAddress "127.0.0.1" -ErrorAction SilentlyContinue
-    if ($conn) {
-        $procId = $conn.OwningProcess
-        $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
-        if ($proc -and $proc.ProcessName -match "python|uv") {
-            Write-Host "Stopping process on port $Port (PID: $procId, Name: $($proc.ProcessName))..." -NoNewline
-            Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-            Write-Host " STOPPED" -ForegroundColor Green
-            $stopped = $true
-        } else {
-            Write-Warning "Port $Port is occupied by PID $procId ($($proc.ProcessName)) which is not a recognized workspace process."
-        }
-    }
-}
-
-if ($stopped) {
-    Write-Host "`nWorkspace application stopped cleanly." -ForegroundColor Green
-    Write-Host "Note: PostgreSQL container and Docker volumes remain intact and running." -ForegroundColor Gray
+$baseDataDir = $null
+if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $baseDataDir = $env:LOCALAPPDATA
+} elseif (-not [string]::IsNullOrWhiteSpace($env:XDG_DATA_HOME)) {
+    $baseDataDir = $env:XDG_DATA_HOME
+} elseif ($IsWindows -or ($null -ne $env:OS -and $env:OS -match "Windows")) {
+    $baseDataDir = [System.IO.Path]::Combine([string]$HOME, "AppData", "Local")
 } else {
-    Write-Host "`nNo active workspace process found listening on port $Port." -ForegroundColor Yellow
+    $baseDataDir = [System.IO.Path]::Combine([string]$HOME, ".local", "share")
 }
+$pidFile = [System.IO.Path]::Combine($baseDataDir, "HireSteward", "workspace", "server.pid")
+if (-not (Test-Path -LiteralPath $pidFile)) {
+    Write-Host "No workspace launch record was found."
+    return
+}
+
+$recordedPid = (Get-Content -LiteralPath $pidFile -Raw).Trim()
+if ($recordedPid -notmatch '^[0-9]{1,10}$') {
+    throw "The workspace launch record does not contain a valid process ID."
+}
+
+$runtime = Get-CimInstance Win32_Process -Filter "ProcessId = $recordedPid"
+$repoMatch = '--app-dir\s+"?' + [regex]::Escape($PSScriptRoot) + '"?(?:\s|$)'
+$portMatch = '--port\s+{0}(?:\s|$)' -f $Port
+if (-not $runtime -or $runtime.CommandLine -notmatch '\bbackend\.app\.main:app(?:\s|$)' -or
+    $runtime.CommandLine -notmatch $repoMatch -or $runtime.CommandLine -notmatch $portMatch) {
+    throw "The launch record does not identify this workspace server on the requested port."
+}
+
+Get-CimInstance Win32_Process -Filter "ParentProcessId = $recordedPid" |
+    Where-Object { $_.CommandLine -match $repoMatch -and $_.CommandLine -match $portMatch } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId }
+if (Get-Process -Id $recordedPid -ErrorAction SilentlyContinue) {
+    Stop-Process -Id $recordedPid
+}
+Remove-Item -LiteralPath $pidFile
+Write-Host "Workspace server stopped. Containers and data volumes are still available."

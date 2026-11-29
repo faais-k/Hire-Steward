@@ -16,12 +16,10 @@ import hashlib
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
-from alembic import command
-from alembic.config import Config
 
 from backend.app.db.models import (
     ApplicationStatusHistory,
@@ -61,15 +59,7 @@ from backend.app.services.application_tracking import (
 @pytest.fixture
 def sqlite_session() -> Session:
     """In-memory SQLite session with full schema upgraded via Alembic migrations."""
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
 
     session = Session(engine)
     try:

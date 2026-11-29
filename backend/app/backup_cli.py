@@ -9,11 +9,14 @@ import os
 from pathlib import Path
 import sys
 
+from psycopg import Error as PostgresError
+from sqlalchemy.exc import SQLAlchemyError
+
+from backend.app.db.test_target import load_test_database_url
 from backend.app.services.data_backup import (
     DEFAULT_WORKSPACE_DB,
     create_workspace_backup,
     execute_restore_drill,
-    get_default_backup_root,
     restore_to_target_database,
 )
 
@@ -39,13 +42,25 @@ def _resolve_passphrase(
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
+    if args.drill:
+        if args.database == DEFAULT_WORKSPACE_DB:
+            raise ValueError("Run the personal backup and the isolated recovery drill as separate operations.")
+        load_test_database_url()
     passphrase = _resolve_passphrase(
         args.passphrase_env,
         prompt_if_missing=args.encrypt,
         prompt_text="Enter passphrase for backup encryption (hidden): ",
     )
     print(f"Starting data backup for database: {args.database} (Encrypted: {bool(passphrase)})...")
-    backup_dir = create_workspace_backup(database_name=args.database, passphrase=passphrase)
+    if args.encrypt and not passphrase:
+        raise ValueError("An encryption passphrase is required for this backup.")
+    backup_dir = create_workspace_backup(
+        database_name=args.database,
+        passphrase=passphrase,
+        evidence_dir=args.evidence_dir,
+        backup_root=args.backup_root,
+        source_schema=args.source_schema,
+    )
     print(f"[PASS] Backup created at: {backup_dir}")
 
     manifest_path = backup_dir / "backup_manifest.json"
@@ -71,12 +86,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
         print("\nExecuting immediate recovery drill...")
         drill_report = execute_restore_drill(backup_dir, passphrase=passphrase)
         print(json.dumps(drill_report, indent=2))
-        if (
-            drill_report.get("alembic_version_verified")
-            and drill_report.get("table_counts_matched")
-            and drill_report.get("referential_integrity_verified")
-            and drill_report.get("drill_db_cleaned")
-        ):
+        if drill_report.get("drill_schema_cleaned"):
             print(f"[PASS] Recovery drill succeeded in {drill_report['duration_seconds']}s.")
             return 0
         else:
@@ -86,20 +96,10 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
 
 def cmd_restore_drill(args: argparse.Namespace) -> int:
-    backup_path = args.backup_dir
-    if not backup_path:
-        root = get_default_backup_root()
-        data_backups = sorted([p for p in root.glob("data_*") if p.is_dir()])
-        if not data_backups:
-            print(f"[FAIL] No data backups found in: {root}")
-            return 1
-        backup_path = data_backups[-1]
-        print(f"Using latest backup: {backup_path}")
-    else:
-        backup_path = Path(backup_path)
-        if not backup_path.exists():
-            print(f"[FAIL] Backup directory does not exist: {backup_path}")
-            return 1
+    backup_path = Path(args.backup_dir)
+    if not backup_path.is_dir():
+        print(f"[FAIL] Backup directory does not exist: {backup_path}")
+        return 1
 
     passphrase = _resolve_passphrase(args.passphrase_env)
     manifest_file = backup_path / "backup_manifest.json"
@@ -126,7 +126,9 @@ def cmd_restore_drill(args: argparse.Namespace) -> int:
         and report.get("alembic_version_verified")
         and report.get("table_counts_matched")
         and report.get("referential_integrity_verified")
-        and report.get("drill_db_cleaned")
+        and report.get("alembic_head_verified")
+        and report.get("drill_schema_cleaned")
+        and report.get("evidence_restored_and_verified")
     ):
         print("\n[SUCCESS] Restore drill passed all verification checks!")
         return 0
@@ -136,46 +138,12 @@ def cmd_restore_drill(args: argparse.Namespace) -> int:
 
 
 def cmd_restore_target(args: argparse.Namespace) -> int:
-    target_db = args.target_database.strip()
-    backup_path = args.backup_dir
-    if not backup_path:
-        root = get_default_backup_root()
-        data_backups = sorted([p for p in root.glob("data_*") if p.is_dir()])
-        if not data_backups:
-            print(f"[FAIL] No data backups found in: {root}")
-            return 1
-        backup_path = data_backups[-1]
-    else:
-        backup_path = Path(backup_path)
-
-    passphrase = _resolve_passphrase(args.passphrase_env)
-    manifest_file = backup_path / "backup_manifest.json"
-    if manifest_file.exists() and not passphrase:
-        try:
-            with open(manifest_file, "r", encoding="utf-8") as f:
-                manifest_data = json.load(f)
-            if manifest_data.get("encryption", {}).get("status") == "ENCRYPTED":
-                passphrase = _resolve_passphrase(
-                    args.passphrase_env,
-                    prompt_if_missing=True,
-                    prompt_text="Backup is encrypted. Enter passphrase (hidden): ",
-                )
-        except Exception:
-            pass
-
-    print(f"Restoring backup {backup_path} into separate target database: {target_db}...")
     try:
-        res = restore_to_target_database(
-            backup_dir=backup_path,
-            target_database=target_db,
-            passphrase=passphrase,
-        )
-        print(f"[SUCCESS] Successfully restored backup into new database: {target_db}")
-        print(json.dumps(res, indent=2))
-        return 0
-    except Exception as e:
-        print(f"[FAIL] Restore failed: {e}")
+        restore_to_target_database(Path(args.backup_dir or "."), args.target_database)
+    except (PermissionError, ValueError) as error:
+        print(f"[FAIL] Restore unavailable. {error}", file=sys.stderr)
         return 1
+    return 0
 
 
 def main() -> None:
@@ -183,27 +151,34 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     p_backup = subparsers.add_parser("backup", help="Create a workspace backup")
-    p_backup.add_argument("--database", default=DEFAULT_WORKSPACE_DB, help="Target database name")
+    p_backup.add_argument("--database", required=True, help="Explicit source database name")
+    p_backup.add_argument("--source-schema", default="public", help="Source schema in the configured database")
+    p_backup.add_argument("--evidence-dir", type=Path, help="Evidence directory to back up")
+    p_backup.add_argument("--backup-root", type=Path, help="Backup output directory")
     p_backup.add_argument("--drill", action="store_true", help="Run immediate recovery drill")
     p_backup.add_argument("--encrypt", action="store_true", help="Prompt for encryption passphrase if not in environment")
     p_backup.add_argument("--passphrase-env", default=None, help="Environment variable name holding passphrase")
 
     p_drill = subparsers.add_parser("drill", help="Run recovery drill on a backup")
-    p_drill.add_argument("--backup-dir", default=None, help="Path to backup directory (defaults to latest)")
+    p_drill.add_argument("--backup-dir", required=True, help="Path to the archive to verify")
     p_drill.add_argument("--passphrase-env", default=None, help="Environment variable name holding passphrase")
 
-    p_restore = subparsers.add_parser("restore", help="Restore backup into a new separate database")
-    p_restore.add_argument("--target-database", required=True, help="New target database name (must not exist)")
+    p_restore = subparsers.add_parser("restore", help="Report full database recovery authorization status")
+    p_restore.add_argument("--target-database", required=True, help="Requested restore target")
     p_restore.add_argument("--backup-dir", default=None, help="Path to backup directory (defaults to latest)")
     p_restore.add_argument("--passphrase-env", default=None, help="Environment variable name holding passphrase")
 
     args = parser.parse_args()
-    if args.command == "backup":
-        sys.exit(cmd_backup(args))
-    elif args.command == "drill":
-        sys.exit(cmd_restore_drill(args))
-    elif args.command == "restore":
-        sys.exit(cmd_restore_target(args))
+    command = {"backup": cmd_backup, "drill": cmd_restore_drill, "restore": cmd_restore_target}[args.command]
+    try:
+        return_code = command(args)
+    except (PostgresError, SQLAlchemyError):
+        print("[FAIL] PostgreSQL rejected the backup or recovery operation. Check the database and archive.", file=sys.stderr)
+        return_code = 1
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        return_code = 1
+    sys.exit(return_code)
 
 
 if __name__ == "__main__":

@@ -67,7 +67,7 @@ No specific extractor, scheduler or frontend state-management package is approve
 
 ### Do not add by default
 
-- Redis, Celery, RabbitMQ, Kafka, Kubernetes, service mesh, a second vector database, a separate search cluster, or a second relational database.
+- Celery, RabbitMQ, Kafka, Kubernetes, service mesh, a second vector database, a separate search cluster, or a second relational database. Redis is approved for local task dispatch and operational caching under [ADR-0023](decisions/ADR-0023-redis-task-dispatch-and-cache.md).
 - A generic “agent framework” if a small task orchestrator and typed tools solve the use case.
 - A giant UI component library if accessible primitives and a few well-tested components are sufficient.
 - A PDF/Word conversion service that uploads candidate documents to an unknown third party.

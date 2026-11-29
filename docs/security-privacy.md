@@ -36,7 +36,8 @@ Candidate-document uploads accept only bounded, non-empty UTF-8 `text/plain` byt
 
 - Bind API to loopback by default.
 - Do not bind `0.0.0.0` without explicit deployment configuration, authentication, TLS and firewall/network review.
-- Current state-changing compensation routes require a loopback `Host` and matching `Origin`; Starlette's trusted-host middleware rejects non-loopback host names. This is a local browser request guard, not user authentication, and must not be treated as safe remote access. No permissive CORS policy is enabled.
+- The supported deployment serves a single operator on loopback. It has no account sessions or multiuser authorization boundary.
+- Mutating routes require a loopback `Host` and a matching `Origin` scheme, hostname and port. Private download and interview-history reads accept a same-origin `Referer` when browsers omit `Origin`. The workbench serves its compiled assets with a content security policy. CORS remains disabled.
 - Provide separate liveness and readiness endpoints; health output must not include environment variables or secrets.
 - Use restrictive filesystem permissions for data/credential directories and run containers as non-root where feasible.
 

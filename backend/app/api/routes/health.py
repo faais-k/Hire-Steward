@@ -1,14 +1,16 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal, TypedDict
 
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session
+from backend.app.api.schemas import error_response
 from backend.app.db import models
 from backend.app.domain.compensation import validate_money
 from backend.app.services.preferences import get_minimum_compensation
@@ -36,9 +38,10 @@ def _verify_required_schema(session: Session) -> None:
     if not _REQUIRED_TABLE_COLUMNS.keys() <= actual_tables:
         raise RuntimeError("required database schema is incomplete")
 
+    reflected_columns = inspector.get_multi_columns(filter_names=list(_REQUIRED_TABLE_COLUMNS))
     for table_name, expected_columns in _REQUIRED_TABLE_COLUMNS.items():
         actual_columns = {
-            column["name"] for column in inspector.get_columns(table_name)
+            column["name"] for column in reflected_columns.get((None, table_name), ())
         }
         if not expected_columns <= actual_columns:
             raise RuntimeError("required database schema is incomplete")
@@ -62,13 +65,23 @@ def _verify_preference(preference: models.CompensationPreference) -> None:
         raise RuntimeError("compensation preference is invalid")
 
 
+class LivenessResponse(TypedDict):
+    status: Literal["ok"]
+
+
+class ReadinessResponse(TypedDict):
+    status: Literal["ready"]
+
+
 @router.get("/health")
-def health() -> dict[str, str]:
+def health() -> LivenessResponse:
     return {"status": "ok"}
 
 
-@router.get("/ready")
-def ready(session: Session = Depends(get_session)) -> dict[str, str]:
+@router.get("/ready", responses={503: error_response(
+    "The database, schema, policy state or required background worker is unavailable."
+)})
+def ready(request: Request, session: Session = Depends(get_session)) -> ReadinessResponse:
     try:
         session.execute(text("SELECT 1"))
         _verify_required_schema(session)
@@ -80,4 +93,8 @@ def ready(session: Session = Depends(get_session)) -> dict[str, str]:
         _verify_preference(get_minimum_compensation(session))
     except (SQLAlchemyError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail="DATABASE_NOT_READY") from exc
+    if getattr(request.app.state, "background_services_required", False):
+        worker = getattr(request.app.state, "background_worker", None)
+        if worker is None or worker.get_status(session)["status"] not in ("ACTIVE", "PAUSED"):
+            raise HTTPException(status_code=503, detail="BACKGROUND_WORKER_NOT_READY")
     return {"status": "ready"}

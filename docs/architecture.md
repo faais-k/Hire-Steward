@@ -26,7 +26,8 @@ flowchart TB
   UI --> API[FastAPI Application]
   API --> AUTH[Local Access Guard]
   API --> DOMAIN[Domain Services]
-  DOMAIN --> DB[(PostgreSQL + FTS + pgvector)]
+  DOMAIN --> DB[(PostgreSQL + FTS)]
+  DOMAIN --> IDX[(Embedded Chroma)]
   DOMAIN --> FILES[Evidence File Store]
   DOMAIN --> POLICY[Deterministic Policy Engine]
   DOMAIN --> ROUTER[AI Provider Router]
@@ -75,7 +76,7 @@ Use bounded concurrency, source-specific rate limiters, job leases/locking, dead
 
 ### 4.4 Persistence
 
-PostgreSQL holds canonical application state, user settings, job records, source observations, application attempts, audit events, provider usage and structured facts. Enable PostgreSQL full-text search for lexical retrieval. Use `pgvector` only for embedding retrieval after selecting a compatible model and validating the desired vector dimension; tag every embedding with model and dimension metadata.
+PostgreSQL holds canonical application state, user settings, job records, source observations, application attempts, audit events, provider usage and structured facts. PostgreSQL full-text search narrows lexical candidates. Embedded Chroma persists rebuildable candidate and job embeddings with model and dimension metadata. [ADR-0030](decisions/ADR-0030-persistent-chroma.md).
 
 Original files live on a controlled local filesystem volume with content hashes and version metadata. The database stores metadata and references, not arbitrary unlimited binary blobs. A future object storage adapter may replace the local store without rewriting domain services.
 
@@ -278,7 +279,7 @@ Keep one canonical dependency/lock strategy and avoid duplicating dependency man
 | API | FastAPI + Pydantic | Typed request boundaries, generated API schema | Avoid domain logic in routes |
 | DB access | SQLAlchemy 2.x + Alembic | Mature relational modeling and migrations | Use one DB session per unit of work/task; do not share async sessions concurrently |
 | Database | PostgreSQL | Transactional state, durable job history, FTS | External managed PostgreSQL is a future deployment choice |
-| Vector search | pgvector, if evaluation supports it | One database and transactional provenance | Start exact search; add HNSW only after recall/latency benchmark |
+| Vector search | Embedded Chroma | Local, rebuildable semantic retrieval | Preserve canonical PostgreSQL references and measure ranking quality |
 | Frontend | React + TypeScript + Vite | Fast local dashboard development and type-safe contracts | Keep server state in a query/cache layer only where needed |
 | Browser | Playwright | Browser automation with explicit visibility and state checks | Restrict domains/actions; browser automation remains source-policy-dependent |
 | Scheduling | Small scheduler + DB-backed run/lease records | Adequate for one user and three daily runs | Move to broker/queue after evidence of need |
@@ -301,7 +302,7 @@ Never hard-code a presumed embedding model dimension before selecting and probin
 
 - Source-specific worker concurrency and leases.
 - Add partial indexes, query-plan review, bounded pagination, efficient incremental embedding.
-- Use pgvector approximate indexing only if exact retrieval fails a measured latency/scale target; benchmark recall and filtered queries.
+- Benchmark Chroma recall and filtered queries before expanding the retrieval scope.
 - Separate large files into a storage abstraction; consider object storage for remote deployment.
 
 ### Stage 3 — always-on host
@@ -317,12 +318,12 @@ Never hard-code a presumed embedding model dimension before selecting and probin
 
 ## 11. Key technical risks and spikes
 
-Before production automation, run focused spikes for: source terms/capabilities, ATS form stability, PDF/DOCX extraction quality, local secret storage, pgvector model selection and retrieval performance, submission reconciliation, and backup restore. Record results in ADRs and `memory.md`.
+Before production automation, evaluate source terms and capabilities, ATS form stability, PDF/DOCX extraction quality, local secret storage, retrieval quality and performance, submission reconciliation, and backup restore. Record results in ADRs and `memory.md`.
 
 ## 12. External technical references
 
 - PostgreSQL full-text search: https://www.postgresql.org/docs/current/textsearch.html
-- pgvector indexing and vector types: https://github.com/pgvector/pgvector
+- [Chroma collection API](https://docs.trychroma.com/docs/collections/add-data)
 - SQLAlchemy ORM: https://docs.sqlalchemy.org/en/20/orm/
 - SQLAlchemy asyncio safety considerations: https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html
 - Docker Compose production guidance: https://docs.docker.com/compose/how-tos/production/

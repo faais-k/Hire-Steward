@@ -1,46 +1,37 @@
-"""Integration tests for the personal workspace (jobpilot_workspace).
+"""Integration tests for genuine first-run workspace state and backup drills.
 
 Verifies:
-1. Isolated database connection to jobpilot_workspace.
+1. Isolated database connection to jobpilot_test per-test schema.
 2. Genuine first-run profile state: clean, empty, 0% complete, no synthetic candidate data.
 3. Dedicated evidence storage outside the git repository.
 4. Opportunities, Pipeline, Answer Bank, and Activity Feed start clean with 0 records.
-5. First-run user workflow on isolated test schema.
+5. Backup and recovery drills run strictly on test/disposable databases.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
+from backend.tests.integration.conftest import PostgresDatabase, local_headers, upgrade
 
-WORKSPACE_DB_URL = "postgresql+psycopg://jobpilot:local_dev_only@127.0.0.1:5432/jobpilot_workspace"
-
-def local_headers() -> dict[str, str]:
-    return {"host": "localhost", "origin": "http://localhost"}
+TEST_DB_NAME = "jobpilot_test"
 
 
-@pytest.fixture(scope="module")
-def workspace_client():
-    """Client connected directly to jobpilot_workspace for read-only state verification."""
-    engine = create_engine(WORKSPACE_DB_URL)
-    factory = sessionmaker(bind=engine, expire_on_commit=False)
-    
-    local_appdata = Path(os.environ.get("LOCALAPPDATA", "C:/Users/FAZIL K FAAZI/AppData/Local"))
-    evidence_path = (local_appdata / "HireSteward" / "workspace" / "evidence").resolve()
+@pytest.fixture
+def workspace_client(postgres_database: PostgresDatabase, tmp_path: Path):
+    """Client connected to isolated test schema in jobpilot_test for first-run state verification."""
+    upgrade(postgres_database)
+    evidence_path = (tmp_path / "HireSteward" / "workspace" / "evidence").resolve()
     evidence_path.mkdir(parents=True, exist_ok=True)
     settings = EvidenceSettings(storage_root=evidence_path)
-    
-    app = create_app(session_factory=factory, evidence_settings=settings)
+
+    app = create_app(session_factory=postgres_database.session_factory, evidence_settings=settings)
     with TestClient(app, base_url="http://localhost") as client:
         yield client
-    engine.dispose()
 
 
 @pytest.mark.postgres
@@ -48,15 +39,9 @@ def test_workspace_initial_clean_profile_state(workspace_client: TestClient) -> 
     resp = workspace_client.get("/api/v1/profile", headers=local_headers())
     assert resp.status_code == 200
     data = resp.json()
-    profile = data.get("profile", {})
-    completeness = data.get("completeness", {})
-    
-    # Must NOT have synthetic "Autonomous Engineer" name
-    name = profile.get("name") or ""
-    assert name in ("", "Faais K")
-    assert "Autonomous" not in name
-    headline = profile.get("headline") or ""
-    assert headline in ("", "AI Engineer", "AI Engineer | Generative AI")
+    assert data["profile"]["name"] == ""
+    assert data["profile"]["headline"] == ""
+    assert data["completeness"]["score"] == 0
 
 
 @pytest.mark.postgres
@@ -83,13 +68,10 @@ def test_workspace_initial_collections_are_clean(workspace_client: TestClient) -
     assert facts_resp.status_code == 200
     assert len(facts_resp.json()) == 0
 
-    # 5. Documents must be 0 or only authentic candidate uploaded resume
+    # 5. First-run storage has no documents.
     docs_resp = workspace_client.get("/api/v1/documents", headers=local_headers())
     assert docs_resp.status_code == 200
-    docs = docs_resp.json()
-    assert len(docs) <= 1
-    if len(docs) == 1:
-        assert docs[0].get("display_name") == "Faais_K_Resume.pdf"
+    assert docs_resp.json() == []
 
 
 @pytest.mark.postgres
@@ -124,12 +106,15 @@ def test_workspace_settings_defaults_are_loaded(workspace_client: TestClient) ->
 
 
 @pytest.mark.postgres
-def test_workspace_data_backup_and_recovery_drill(tmp_path: Path) -> None:
+def test_workspace_data_backup_and_recovery_drill(tmp_path: Path, postgres_database: PostgresDatabase) -> None:
     from backend.app.services.data_backup import create_workspace_backup, execute_restore_drill
 
     # 1. Create backup in isolated tmp_path
+    upgrade(postgres_database)
     backup_dir = create_workspace_backup(
-        database_name="jobpilot_workspace",
+        database_name=TEST_DB_NAME,
+        source_schema=postgres_database.schema,
+        evidence_dir=tmp_path / "evidence",
         backup_root=tmp_path,
     )
     assert backup_dir.exists()
@@ -144,23 +129,24 @@ def test_workspace_data_backup_and_recovery_drill(tmp_path: Path) -> None:
     assert drill_report["alembic_version_verified"] is True
     assert drill_report["table_counts_matched"] is True
     assert drill_report["referential_integrity_verified"] is True
-    assert drill_report["drill_db_cleaned"] is True
+    assert drill_report["drill_schema_cleaned"] is True
     assert drill_report["drill_evidence_cleaned"] is True
-    assert drill_report["restored_alembic_version"] in (
-        "0010_background_tasks",
-        "0011_plan_frozen_material",
-    )
+    assert drill_report["alembic_head_verified"] is True
+    assert drill_report["restored_alembic_version"] == drill_report["restored_alembic_head"]
 
 
 @pytest.mark.postgres
-def test_workspace_encrypted_backup_and_recovery_drill(tmp_path: Path) -> None:
+def test_workspace_encrypted_backup_and_recovery_drill(tmp_path: Path, postgres_database: PostgresDatabase) -> None:
     import json
     from backend.app.services.data_backup import create_workspace_backup, execute_restore_drill
 
     passphrase = "test_super_secure_vault_passphrase_2026!"
     # 1. Create encrypted backup
+    upgrade(postgres_database)
     backup_dir = create_workspace_backup(
-        database_name="jobpilot_workspace",
+        database_name=TEST_DB_NAME,
+        source_schema=postgres_database.schema,
+        evidence_dir=tmp_path / "evidence",
         backup_root=tmp_path,
         passphrase=passphrase,
     )
@@ -181,7 +167,7 @@ def test_workspace_encrypted_backup_and_recovery_drill(tmp_path: Path) -> None:
     assert drill_report["manifest_verified"] is True
     assert drill_report["dump_sha256_verified"] is True
     assert drill_report["database_restored"] is True
-    assert drill_report["drill_db_cleaned"] is True
+    assert drill_report["drill_schema_cleaned"] is True
 
     # 3. Drill with wrong passphrase fails safely before restore
     with pytest.raises(RuntimeError, match="Authentication failed"):
@@ -193,12 +179,15 @@ def test_workspace_encrypted_backup_and_recovery_drill(tmp_path: Path) -> None:
 
 
 @pytest.mark.postgres
-def test_workspace_backup_tampered_dump_ciphertext_rejected(tmp_path: Path) -> None:
+def test_workspace_backup_tampered_dump_ciphertext_rejected(tmp_path: Path, postgres_database: PostgresDatabase) -> None:
     from backend.app.services.data_backup import create_workspace_backup, execute_restore_drill
 
     passphrase = "test_adversarial_tamper_passphrase_2026!"
+    upgrade(postgres_database)
     backup_dir = create_workspace_backup(
-        database_name="jobpilot_workspace",
+        database_name=TEST_DB_NAME,
+        source_schema=postgres_database.schema,
+        evidence_dir=tmp_path / "evidence",
         backup_root=tmp_path,
         passphrase=passphrase,
     )
@@ -215,13 +204,16 @@ def test_workspace_backup_tampered_dump_ciphertext_rejected(tmp_path: Path) -> N
 
 
 @pytest.mark.postgres
-def test_workspace_backup_tampered_manifest_rejected(tmp_path: Path) -> None:
+def test_workspace_backup_tampered_manifest_rejected(tmp_path: Path, postgres_database: PostgresDatabase) -> None:
     import json
     from backend.app.services.data_backup import create_workspace_backup, execute_restore_drill
 
     passphrase = "test_adversarial_tamper_passphrase_2026!"
+    upgrade(postgres_database)
     backup_dir = create_workspace_backup(
-        database_name="jobpilot_workspace",
+        database_name=TEST_DB_NAME,
+        source_schema=postgres_database.schema,
+        evidence_dir=tmp_path / "evidence",
         backup_root=tmp_path,
         passphrase=passphrase,
     )
@@ -239,13 +231,16 @@ def test_workspace_backup_tampered_manifest_rejected(tmp_path: Path) -> None:
 
 
 @pytest.mark.postgres
-def test_workspace_backup_tampered_salt_rejected(tmp_path: Path) -> None:
+def test_workspace_backup_tampered_salt_rejected(tmp_path: Path, postgres_database: PostgresDatabase) -> None:
     import json
     from backend.app.services.data_backup import create_workspace_backup, execute_restore_drill
 
     passphrase = "test_adversarial_tamper_passphrase_2026!"
+    upgrade(postgres_database)
     backup_dir = create_workspace_backup(
-        database_name="jobpilot_workspace",
+        database_name=TEST_DB_NAME,
+        source_schema=postgres_database.schema,
+        evidence_dir=tmp_path / "evidence",
         backup_root=tmp_path,
         passphrase=passphrase,
     )
@@ -263,13 +258,16 @@ def test_workspace_backup_tampered_salt_rejected(tmp_path: Path) -> None:
 
 
 @pytest.mark.postgres
-def test_workspace_backup_tampered_iv_rejected(tmp_path: Path) -> None:
+def test_workspace_backup_tampered_iv_rejected(tmp_path: Path, postgres_database: PostgresDatabase) -> None:
     import json
     from backend.app.services.data_backup import create_workspace_backup, execute_restore_drill
 
     passphrase = "test_adversarial_tamper_passphrase_2026!"
+    upgrade(postgres_database)
     backup_dir = create_workspace_backup(
-        database_name="jobpilot_workspace",
+        database_name=TEST_DB_NAME,
+        source_schema=postgres_database.schema,
+        evidence_dir=tmp_path / "evidence",
         backup_root=tmp_path,
         passphrase=passphrase,
     )
@@ -287,12 +285,15 @@ def test_workspace_backup_tampered_iv_rejected(tmp_path: Path) -> None:
 
 
 @pytest.mark.postgres
-def test_workspace_backup_missing_file_rejected(tmp_path: Path) -> None:
+def test_workspace_backup_missing_file_rejected(tmp_path: Path, postgres_database: PostgresDatabase) -> None:
     from backend.app.services.data_backup import create_workspace_backup, execute_restore_drill
 
     passphrase = "test_adversarial_tamper_passphrase_2026!"
+    upgrade(postgres_database)
     backup_dir = create_workspace_backup(
-        database_name="jobpilot_workspace",
+        database_name=TEST_DB_NAME,
+        source_schema=postgres_database.schema,
+        evidence_dir=tmp_path / "evidence",
         backup_root=tmp_path,
         passphrase=passphrase,
     )
@@ -303,31 +304,14 @@ def test_workspace_backup_missing_file_rejected(tmp_path: Path) -> None:
         execute_restore_drill(backup_dir, passphrase=passphrase)
 
 
-@pytest.mark.postgres
-def test_workspace_restore_target_safety_and_execution(tmp_path: Path) -> None:
-    import subprocess
-    from backend.app.services.data_backup import create_workspace_backup, restore_to_target_database
+def test_workspace_full_database_restore_is_unavailable(tmp_path: Path) -> None:
+    from backend.app.services.data_backup import restore_to_target_database
 
-    passphrase = "test_target_restore_passphrase_2026!"
-    backup_dir = create_workspace_backup(
-        database_name="jobpilot_workspace",
-        backup_root=tmp_path,
-        passphrase=passphrase,
-    )
-
-    # Safety: Cannot overwrite protected databases
-    for protected in ["jobpilot", "jobpilot_test", "jobpilot_e2e", "jobpilot_workspace"]:
+    for database in ("jobpilot", "jobpilot_test", "jobpilot_e2e", "jobpilot_workspace"):
         with pytest.raises(ValueError, match="Safety violation"):
-            restore_to_target_database(backup_dir, protected, passphrase=passphrase)
-
-    # Restore into fresh isolated database
-    target_db = f"jobpilot_target_restore_test_{int(tmp_path.stat().st_mtime)}"
-    try:
-        report = restore_to_target_database(backup_dir, target_db, passphrase=passphrase)
-        assert report["status"] == "success"
-        assert report["target_database"] == target_db
-    finally:
-        subprocess.run(["docker", "exec", "autonomous-job-search-agent-db-1", "dropdb", "-U", "jobpilot", target_db], capture_output=True)
+            restore_to_target_database(tmp_path, database)
+    with pytest.raises(PermissionError, match="not authorized"):
+        restore_to_target_database(tmp_path, "unknown_new_database")
 
 
 @pytest.mark.postgres
@@ -339,6 +323,6 @@ def test_workspace_backup_low_disk_space_guard(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr("shutil.disk_usage", lambda _: MockDiskUsage())
 
     with pytest.raises(RuntimeError, match="Insufficient free disk space for backup"):
-        create_workspace_backup(database_name="jobpilot_workspace", backup_root=tmp_path)
+        create_workspace_backup(database_name=TEST_DB_NAME, evidence_dir=tmp_path / "evidence", backup_root=tmp_path)
 
 

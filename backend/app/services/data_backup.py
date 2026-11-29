@@ -9,33 +9,167 @@ and isolated recovery drills.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from collections.abc import Iterable
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import platform
+import re
 import secrets
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 from typing import Any
-from sqlalchemy import create_engine, inspect, text
+from uuid import uuid4
+
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from psycopg import sql
+from sqlalchemy import Row, create_engine, inspect
+from sqlalchemy.engine import Connection, URL
+
+from backend.app.db.test_target import (
+    POSTGRES_TEST_DATABASE,
+    TEST_DATABASE_ENV,
+    confirm_postgres_database,
+    load_test_database_url,
+    parse_local_postgres_url,
+    postgres_connect_args,
+)
 
 
 BACKUP_FORMAT_VERSION = "hire-steward-data-backup-v1"
 BACKUP_FORMAT_VERSION_ENCRYPTED = "hire-steward-data-backup-v1-encrypted"
 BACKUP_FORMAT_VERSION_V2_ETM = "hire-steward-data-backup-v2-etm"
 
-DEFAULT_DOCKER_CONTAINER = "autonomous-job-search-agent-db-1"
-DEFAULT_DB_USER = "jobpilot"
+DEFAULT_DOCKER_CONTAINER = os.getenv("JOBPILOT_DOCKER_CONTAINER", "autonomous-job-search-agent-db-1")
 DEFAULT_WORKSPACE_DB = "jobpilot_workspace"
 MIN_FREE_DISK_BYTES = 50 * 1024 * 1024  # 50 MB pre-flight check
 PBKDF2_ITERATIONS = 600_000
 SALT_BYTES = 32
 IV_BYTES = 16
 PROTECTED_DATABASES = frozenset({"jobpilot", "jobpilot_test", "jobpilot_e2e", "jobpilot_workspace"})
+_SOURCE_SCHEMA = re.compile(r"public|(?:jobpilot_test|jobpilot_e2e|hire_steward_e2e)_[a-f0-9]{32}")
+_SQL_IDENTIFIER = rb'"?([a-z_][a-z0-9_]*)"?'
+_COPY_START = re.compile(rb'COPY ' + _SQL_IDENTIFIER + rb'\.' + _SQL_IDENTIFIER + rb' \(([^()]+)\) FROM stdin;')
+_SEQUENCE_VALUE = re.compile(
+    rb"SELECT pg_catalog\.setval\('"
+    + _SQL_IDENTIFIER + rb"\." + _SQL_IDENTIFIER + rb"', (-?\d+), (true|false)\);"
+)
+
+
+def _run_postgres_cmd(
+    tool: str,
+    args: list[str],
+    *,
+    container_name: str,
+    url: URL | None = None,
+    stdin: Any = None,
+    stdout: Any,
+) -> subprocess.CompletedProcess[bytes]:
+    """Execute a pinned dump or decode an archive with no database connection."""
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PG")}
+    connection_arguments: list[str] = []
+    if tool == "pg_dump" and url is not None:
+        if any(
+            arg not in {"-Fc", "--encoding=UTF8"}
+            and not (arg.startswith("--schema=") and _SOURCE_SCHEMA.fullmatch(arg.removeprefix("--schema=")))
+            and not re.fullmatch(r"--snapshot=[A-Fa-f0-9]+-[A-Fa-f0-9]+-\d+", arg)
+            for arg in args
+        ):
+            raise ValueError("Unsupported PostgreSQL dump arguments.")
+        connection_arguments = [
+            "-h", url.host or "", "-p", str(url.port),
+            "-U", url.username or "", "-d", url.database or "", "-w",
+        ]
+        if url.password:
+            env["PGPASSWORD"] = url.password
+    else:
+        if tool != "pg_restore" or url is not None or not {"--file=-", "--data-only"}.issubset(args) or any(
+            arg not in {"--data-only", "--strict-names", "--file=-"}
+            and not (arg.startswith("--schema=") and _SOURCE_SCHEMA.fullmatch(arg.removeprefix("--schema=")))
+            for arg in args
+        ):
+            raise ValueError("Only offline PostgreSQL archive decoding is supported.")
+
+    direct_tool = shutil.which(tool)
+    if direct_tool is not None:
+        cmd = [direct_tool, *connection_arguments, *args]
+    else:
+        if url is not None:
+            raise RuntimeError("Install pg_dump locally to back up the verified PostgreSQL endpoint.")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container_name):
+            raise ValueError("Invalid PostgreSQL CLI container name.")
+        docker_args = ["docker", "exec"]
+        if stdin is not None:
+            docker_args.append("-i")
+        cmd = [*docker_args, container_name, tool, *args]
+    return subprocess.run(cmd, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, env=env)
+
+
+def _source_database_url(database_name: str | None) -> URL:
+    if database_name is None:
+        raise ValueError("Backup requires an explicit database selection.")
+    if database_name in TEST_DATABASE_ENV:
+        return load_test_database_url(database_name)
+    if database_name != DEFAULT_WORKSPACE_DB or any(name in os.environ for name in TEST_DATABASE_ENV.values()):
+        raise ValueError("Backup database target is outside the allowed workspace and test databases.")
+    return parse_local_postgres_url(
+        os.getenv("DATABASE_URL"), database=database_name, label="Workspace backup DATABASE_URL"
+    )
+
+
+def _table_counts(connection: Connection, schema: str) -> dict[str, int]:
+    quote = connection.dialect.identifier_preparer.quote_identifier
+    return {
+        table: connection.exec_driver_sql(f"SELECT count(*) FROM {quote(schema)}.{quote(table)}").scalar_one()
+        for table in sorted(inspect(connection).get_table_names(schema=schema))
+    }
+
+
+def _table_fingerprints(connection: Connection, schema: str) -> tuple[dict[str, int], dict[str, str]]:
+    quote = connection.dialect.identifier_preparer.quote_identifier
+    counts: dict[str, int] = {}
+    hashes: dict[str, str] = {}
+    for table in sorted(inspect(connection).get_table_names(schema=schema)):
+        digest = hashlib.sha256()
+        count = 0
+        with connection.exec_driver_sql(
+            f'SELECT pg_catalog.to_jsonb(row_data)::text COLLATE "C" FROM {quote(schema)}.{quote(table)} AS row_data '
+            "ORDER BY 1",
+            execution_options={"stream_results": True},
+        ).yield_per(512) as rows:
+            for row_text in rows.scalars():
+                digest.update(row_text.encode("utf-8"))
+                digest.update(b"\n")
+                count += 1
+        counts[table] = count
+        hashes[table] = digest.hexdigest()
+    return counts, hashes
+
+
+def _archive_path(root: Path, relative_name: str) -> Path:
+    parts = relative_name.split("/")
+    if (
+        any(
+            not part or part in {".", ".."} or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
+            for part in parts
+        )
+        or any(character in relative_name for character in "\\:\x00")
+    ):
+        raise ValueError("Invalid backup-relative path.")
+    root = root.resolve()
+    resolved = root.joinpath(*parts).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError("Invalid backup-relative path.")
+    return resolved
 
 
 def _sha256_file(path: Path) -> str:
@@ -45,6 +179,15 @@ def _sha256_file(path: Path) -> str:
         while chunk := f.read(65536):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _verify_evidence_blobs(
+    references: Iterable[Row[tuple[str, str, int]]], evidence_root: Path,
+) -> None:
+    for storage_key, content_hash, expected_size in references:
+        path = _archive_path(evidence_root, storage_key)
+        if not path.is_file() or path.stat().st_size != expected_size or _sha256_file(path) != content_hash:
+            raise ValueError("Missing or mismatched evidence blob referenced by database rows.")
 
 
 def derive_etm_keys(passphrase: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS) -> tuple[bytes, bytes]:
@@ -91,59 +234,50 @@ def compute_manifest_hmac(auth_key: bytes, manifest_dict: dict[str, Any]) -> str
 
 
 def encrypt_file_etm(plain_path: Path, enc_path: Path, enc_key: bytes, iv: bytes) -> None:
-    """Encrypt a single file with AES-256-CBC using OpenSSL and raw key/IV."""
-    cmd = [
-        "openssl", "enc", "-aes-256-cbc", "-nosalt",
-        "-K", enc_key.hex(),
-        "-iv", iv.hex(),
-        "-in", str(plain_path),
-        "-out", str(enc_path),
-    ]
-    res = subprocess.run(cmd, capture_output=True)
-    if res.returncode != 0:
-        err = res.stderr.decode("utf-8", errors="replace")
-        raise RuntimeError(f"OpenSSL encryption failed: {err}")
+    """Encrypt in-process with the existing raw AES-256-CBC/PKCS7 format."""
+    encryptor = Cipher(algorithms.AES256(enc_key), modes.CBC(iv)).encryptor()
+    padder = padding.PKCS7(128).padder()
+    with plain_path.open("rb") as source, enc_path.open("wb") as destination:
+        while chunk := source.read(65536):
+            destination.write(encryptor.update(padder.update(chunk)))
+        destination.write(encryptor.update(padder.finalize()) + encryptor.finalize())
 
 
 def decrypt_file_etm(enc_path: Path, dec_path: Path, enc_key: bytes, iv: bytes) -> None:
-    """Decrypt a single file with AES-256-CBC using OpenSSL after authenticity verification."""
-    cmd = [
-        "openssl", "enc", "-d", "-aes-256-cbc", "-nosalt",
-        "-K", enc_key.hex(),
-        "-iv", iv.hex(),
-        "-in", str(enc_path),
-        "-out", str(dec_path),
-    ]
-    res = subprocess.run(cmd, capture_output=True)
-    if res.returncode != 0:
-        err = res.stderr.decode("utf-8", errors="replace")
-        raise RuntimeError(f"OpenSSL decryption failed: {err}")
+    """Decrypt an authenticated archive member without spawning a child process."""
+    decryptor = Cipher(algorithms.AES256(enc_key), modes.CBC(iv)).decryptor()
+    unpadder = padding.PKCS7(128).unpadder()
+    try:
+        with enc_path.open("rb") as source, dec_path.open("wb") as destination:
+            while chunk := source.read(65536):
+                destination.write(unpadder.update(decryptor.update(chunk)))
+            destination.write(unpadder.update(decryptor.finalize()) + unpadder.finalize())
+    except ValueError:
+        raise RuntimeError("Backup ciphertext could not be decrypted.") from None
 
 
-def get_default_evidence_dir() -> Path:
-    """Get the default workspace evidence directory."""
-    raw = os.getenv("EVIDENCE_STORAGE_ROOT")
-    if raw:
-        return Path(raw).resolve()
-    local_app_data = os.getenv("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
-    return (Path(local_app_data) / "HireSteward" / "workspace" / "evidence").resolve()
+from backend.app.evidence_config import (
+    _get_platform_data_dir,
+    get_default_evidence_dir,
+)
 
 
 def get_default_backup_root() -> Path:
     """Get the default backups storage root outside checkout."""
-    local_app_data = os.getenv("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
-    root = Path(local_app_data) / "HireSteward" / "backups"
+    root = _get_platform_data_dir() / "HireSteward" / "backups"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
 
 def create_workspace_backup(
-    database_name: str = DEFAULT_WORKSPACE_DB,
+    database_name: str | None = None,
     evidence_dir: Path | None = None,
     backup_root: Path | None = None,
     container_name: str = DEFAULT_DOCKER_CONTAINER,
-    db_user: str = DEFAULT_DB_USER,
+    db_user: str | None = None,
     passphrase: str | None = None,
+    *,
+    source_schema: str = "public",
 ) -> Path:
     """Create a point-in-time logical dump of the workspace database and evidence store.
 
@@ -153,8 +287,21 @@ def create_workspace_backup(
     with PBKDF2-HMAC-SHA256 (600,000 iterations, 32-byte salt, independent derived keys).
     Returns the Path to the timestamped backup directory.
     """
+    url = _source_database_url(database_name)
+    if db_user is not None and db_user != url.username:
+        raise ValueError("Backup database user must match the configured connection.")
+    if database_name in TEST_DATABASE_ENV and (evidence_dir is None or backup_root is None):
+        raise ValueError("Test backups require explicit evidence and backup paths.")
+    if not _SOURCE_SCHEMA.fullmatch(source_schema):
+        raise ValueError("Backup source schema is outside the supported workspace and test schemas.")
+    effective_passphrase = passphrase or os.getenv("HIRE_STEWARD_BACKUP_PASSPHRASE")
+    if database_name == DEFAULT_WORKSPACE_DB and not effective_passphrase:
+        raise ValueError("Workspace backup requires a passphrase for authenticated encryption.")
+
     evidence_path = (evidence_dir or get_default_evidence_dir()).resolve()
     root = (backup_root or get_default_backup_root()).resolve()
+    if root.is_relative_to(evidence_path):
+        raise ValueError("Backup destination must be outside the evidence source.")
 
     # Pre-flight: Check free disk space
     free_bytes = shutil.disk_usage(root).free
@@ -164,26 +311,50 @@ def create_workspace_backup(
             f"{MIN_FREE_DISK_BYTES} bytes required."
         )
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     backup_dir = root / f"data_{timestamp}"
     staging_dir = root / f".staging_data_{timestamp}"
     if backup_dir.exists():
         raise FileExistsError(f"Target backup directory already exists: {backup_dir}")
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir, ignore_errors=True)
-    staging_dir.mkdir(parents=True, exist_ok=False)
+    staging_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
 
     try:
         raw_dump_filename = "workspace_db.dump"
         raw_dump_path = staging_dir / raw_dump_filename
 
-        # 1. Execute pg_dump custom format (-Fc)
-        cmd = ["docker", "exec", container_name, "pg_dump", "-U", db_user, "-d", database_name, "-Fc"]
-        with open(raw_dump_path, "wb") as dump_out:
-            res = subprocess.run(cmd, stdout=dump_out, stderr=subprocess.PIPE)
-            if res.returncode != 0:
-                err = res.stderr.decode("utf-8", errors="replace")
-                raise RuntimeError(f"pg_dump failed with exit code {res.returncode}: {err}")
+        # pg_dump and manifest counts see the same consistent database snapshot.
+        engine = create_engine(url, connect_args=postgres_connect_args(url), hide_parameters=True)
+        try:
+            with engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection, connection.begin():
+                connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+                confirm_postgres_database(connection, url.database or "")
+                postgres_version = connection.exec_driver_sql("SHOW server_version").scalar_one()
+                connection.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
+                table_counts, table_hashes = _table_fingerprints(connection, source_schema)
+                blob_references: Iterable[Row[tuple[str, str, int]]] = ()
+                if "candidate_document_blobs" in table_counts:
+                    blob_references = connection.exec_driver_sql(
+                        f'SELECT storage_key, content_hash, byte_size FROM "{source_schema}".candidate_document_blobs'
+                    ).all()
+                expected_version = table_counts.get("alembic_version")
+                if expected_version != 1:
+                    raise ValueError("Backup source schema requires one applied Alembic revision.")
+                alembic_version = connection.exec_driver_sql(
+                    f'SELECT version_num FROM "{source_schema}".alembic_version'
+                ).scalar_one()
+                snapshot = connection.exec_driver_sql("SELECT pg_catalog.pg_export_snapshot()").scalar_one()
+                with raw_dump_path.open("wb") as dump_out:
+                    result = _run_postgres_cmd(
+                        "pg_dump",
+                        ["-Fc", "--encoding=UTF8", f"--schema={source_schema}", f"--snapshot={snapshot}"],
+                        container_name=container_name,
+                        url=url,
+                        stdout=dump_out,
+                    )
+                if result.returncode:
+                    raise RuntimeError(f"pg_dump failed (exit {result.returncode}).")
+        finally:
+            engine.dispose()
 
         # 2. Copy evidence storage files
         evidence_backup_dir = staging_dir / "evidence"
@@ -191,7 +362,7 @@ def create_workspace_backup(
 
         if evidence_path.exists():
             for file_path in evidence_path.rglob("*"):
-                if not file_path.is_file():
+                if not file_path.is_file() or not file_path.resolve().is_relative_to(evidence_path):
                     continue
                 rel = file_path.relative_to(evidence_path)
                 if rel.parts and rel.parts[0] in ("staging", ".tmp", "temp"):
@@ -210,27 +381,9 @@ def create_workspace_backup(
                     "size_bytes": file_size,
                     "is_encrypted": False,
                 })
-
-        # 3. Query table row counts and Alembic version directly from database
-        db_url = f"postgresql+psycopg://{db_user}:local_dev_only@127.0.0.1:5432/{database_name}"
-        engine = create_engine(db_url)
-        table_counts: dict[str, int] = {}
-        alembic_version = None
-
-        try:
-            with engine.connect() as conn:
-                insp = inspect(engine)
-                for t in sorted(insp.get_table_names()):
-                    cnt = conn.execute(text(f'SELECT count(*) FROM "{t}"')).scalar()
-                    table_counts[t] = int(cnt or 0)
-
-                if "alembic_version" in table_counts and table_counts["alembic_version"] > 0:
-                    alembic_version = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
-        finally:
-            engine.dispose()
+        _verify_evidence_blobs(blob_references, evidence_backup_dir)
 
         # 4. Optional Encryption: Authenticated Encrypt-then-MAC (v2-etm)
-        effective_passphrase = passphrase or os.getenv("HIRE_STEWARD_BACKUP_PASSPHRASE")
         is_encrypted = bool(effective_passphrase)
         final_dump_filename = raw_dump_filename
         dump_pt_sha256 = _sha256_file(raw_dump_path)
@@ -338,20 +491,19 @@ def create_workspace_backup(
                 "sha256": dump_ct_sha256,  # Backward compatibility field
                 "size_bytes": dump_size,
                 "alembic_version": alembic_version,
+                "source_schema": source_schema,
                 "table_counts": table_counts,
+                "table_content_sha256": table_hashes,
             },
             "evidence_storage": {
-                "source_path": str(evidence_path),
                 "total_files": len(evidence_files_manifest),
                 "total_bytes": sum(f["size_bytes"] for f in evidence_files_manifest),
                 "files": evidence_files_manifest,
             },
             "system_metadata": {
-                "platform": "windows",
+                "platform": platform.system(),
                 "disk_encryption_verified": False,
-                "disk_encryption_note": "BitLocker unverified / access denied / no bitlocker volume on C:",
-                "docker_container": container_name,
-                "postgresql_version": "17.11",
+                "postgresql_version": postgres_version,
             },
         }
 
@@ -397,30 +549,38 @@ def verify_backup_authenticity(
     if fmt not in (BACKUP_FORMAT_VERSION, BACKUP_FORMAT_VERSION_ENCRYPTED, BACKUP_FORMAT_VERSION_V2_ETM):
         raise ValueError(f"Unsupported backup format: {fmt}")
 
-    is_encrypted = manifest.get("encryption", {}).get("status") == "ENCRYPTED"
+    encryption = manifest.get("encryption", {})
+    is_encrypted = encryption.get("status") == "ENCRYPTED"
+    if fmt == BACKUP_FORMAT_VERSION_V2_ETM and not is_encrypted:
+        raise ValueError("Authenticated backups require encrypted manifest metadata.")
     effective_passphrase = passphrase or os.getenv("HIRE_STEWARD_BACKUP_PASSPHRASE")
 
     if is_encrypted and not effective_passphrase:
         raise ValueError("Backup is encrypted. Passphrase must be provided to restore.")
 
     dump_info = manifest["database_dump"]
-    dump_path = backup_dir / dump_info["filename"]
-    if not dump_path.exists():
+    dump_path = _archive_path(backup_dir, dump_info["filename"])
+    if not dump_path.is_file():
         raise FileNotFoundError(f"Missing dump file: {dump_path}")
 
-    evidence_backup_dir = backup_dir / "evidence"
+    evidence_backup_dir = _archive_path(backup_dir, "evidence")
+    visited_paths: set[Path] = set()
     for item in manifest["evidence_storage"]["files"]:
-        item_path = evidence_backup_dir / item["relative_path"]
-        if not item_path.exists():
+        item_path = _archive_path(evidence_backup_dir, item["relative_path"])
+        if item_path in visited_paths:
+            raise ValueError("Duplicate evidence paths in backup manifest.")
+        visited_paths.add(item_path)
+        if not item_path.is_file():
             raise FileNotFoundError(f"Missing evidence file in backup: {item_path}")
 
     if is_encrypted and fmt == BACKUP_FORMAT_VERSION_V2_ETM:
-        enc_meta = manifest.get("encryption", {})
-        master_salt_hex = enc_meta.get("master_salt_hex")
+        master_salt_hex = encryption.get("master_salt_hex")
         if not master_salt_hex:
             raise RuntimeError("Authentication failed: backup is missing master salt.")
         master_salt = bytes.fromhex(master_salt_hex)
-        iterations = enc_meta.get("kdf_iterations", PBKDF2_ITERATIONS)
+        iterations = encryption.get("kdf_iterations", PBKDF2_ITERATIONS)
+        if len(master_salt) != SALT_BYTES or iterations != PBKDF2_ITERATIONS:
+            raise RuntimeError("Authentication failed: invalid backup key derivation parameters.")
 
         enc_key, auth_key = derive_etm_keys(effective_passphrase, master_salt, iterations)
 
@@ -454,7 +614,7 @@ def verify_backup_authenticity(
 
         # 3. Verify Evidence Files Ciphertext Hash & HMAC Tags
         for item in manifest["evidence_storage"]["files"]:
-            item_path = evidence_backup_dir / item["relative_path"]
+            item_path = _archive_path(evidence_backup_dir, item["relative_path"])
             actual_item_hash = _sha256_file(item_path)
             expected_item_hash = item.get("ciphertext_sha256") or item.get("sha256")
             if not hmac.compare_digest(actual_item_hash, expected_item_hash):
@@ -482,7 +642,7 @@ def verify_backup_authenticity(
         if actual_dump_hash != dump_info["sha256"]:
             raise ValueError(f"Database dump SHA-256 mismatch! Expected {dump_info['sha256']}, got {actual_dump_hash}")
         for item in manifest["evidence_storage"]["files"]:
-            item_path = evidence_backup_dir / item["relative_path"]
+            item_path = _archive_path(evidence_backup_dir, item["relative_path"])
             if _sha256_file(item_path) != item["sha256"]:
                 raise ValueError(f"Evidence file {item['relative_path']} SHA-256 mismatch!")
         return None, None
@@ -493,352 +653,281 @@ def verify_backup_authenticity(
         if actual_dump_hash != dump_info["sha256"]:
             raise ValueError(f"Database dump SHA-256 mismatch! Expected {dump_info['sha256']}, got {actual_dump_hash}")
         for item in manifest["evidence_storage"]["files"]:
-            item_path = evidence_backup_dir / item["relative_path"]
+            item_path = _archive_path(evidence_backup_dir, item["relative_path"])
             if _sha256_file(item_path) != item["sha256"]:
                 raise ValueError(f"Evidence file {item['relative_path']} SHA-256 mismatch!")
         return None, None
 
 
+def _restore_archive_files(
+    backup_dir: Path,
+    temporary_dir: Path,
+    manifest: dict[str, Any],
+    enc_key: bytes | None,
+) -> Path:
+    dump_info = manifest["database_dump"]
+    source = _archive_path(backup_dir, dump_info["filename"])
+    dump_path = source
+    if enc_key is not None:
+        dump_path = temporary_dir / "archive.dump"
+        decrypt_file_etm(source, dump_path, enc_key, bytes.fromhex(dump_info["iv_hex"]))
+    expected = dump_info.get("plaintext_sha256") or dump_info["sha256"]
+    if _sha256_file(dump_path) != expected:
+        raise ValueError("Restored database archive plaintext hash mismatch.")
+
+    evidence_source = _archive_path(backup_dir, "evidence")
+    evidence_target = temporary_dir / "evidence"
+    for item in manifest["evidence_storage"]["files"]:
+        relative_name = item["relative_path"]
+        source = _archive_path(evidence_source, relative_name)
+        if enc_key is not None and not relative_name.endswith(".enc"):
+            raise ValueError("Encrypted evidence path is missing its encrypted suffix.")
+        target = _archive_path(evidence_target, relative_name.removesuffix(".enc") if enc_key else relative_name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if enc_key is not None:
+            decrypt_file_etm(source, target, enc_key, bytes.fromhex(item["iv_hex"]))
+        else:
+            shutil.copyfile(source, target)
+        expected = item.get("plaintext_sha256") or item["sha256"]
+        if _sha256_file(target) != expected:
+            raise ValueError("Restored evidence plaintext hash mismatch.")
+    return dump_path
+
+
+def _stage_archive_files(backup_dir: Path, stage: Path, manifest: dict[str, Any]) -> None:
+    dump_name = manifest["database_dump"]["filename"]
+    source_evidence = _archive_path(backup_dir, "evidence")
+    target_evidence = stage / "evidence"
+    files = [(_archive_path(backup_dir, dump_name), _archive_path(stage, dump_name))]
+    for item in manifest["evidence_storage"]["files"]:
+        name = item["relative_path"]
+        files.append((_archive_path(source_evidence, name), _archive_path(target_evidence, name)))
+    for source, target in files:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            raise ValueError("Duplicate archive file paths.")
+        shutil.copyfile(source, target)
+
+
+def _load_archive_rows(
+    connection: Connection, payload: Path, *, source_schema: str, drill_schema: str
+) -> None:
+    """Use native COPY rows from a pg_restore data-only projection, never archive SQL."""
+    inspector = inspect(connection)
+    columns = {
+        table: [column["name"] for column in inspector.get_columns(table, schema=drill_schema)]
+        for table in inspector.get_table_names(schema=drill_schema)
+    }
+    sequences = set(inspector.get_sequence_names(schema=drill_schema))
+    seen_tables: set[str] = set()
+    seen_sequences: set[str] = set()
+
+    with connection.connection.driver_connection.cursor() as cursor, payload.open("rb") as archive:
+        relations = [sql.Identifier(drill_schema, table) for table in columns]
+        # Migrations may seed records. The scratch tables must contain only archived rows.
+        cursor.execute(sql.SQL("TRUNCATE {}").format(sql.SQL(", ").join(relations)))
+        for table in columns:
+            for key in inspector.get_foreign_keys(table, schema=drill_schema):
+                if key["referred_schema"] not in (None, drill_schema):
+                    raise ValueError("Recovery schema contains a cross-schema foreign key.")
+                cursor.execute(
+                    sql.SQL("ALTER TABLE {} ALTER CONSTRAINT {} DEFERRABLE").format(
+                        sql.Identifier(drill_schema, table), sql.Identifier(key["name"])
+                    )
+                )
+        cursor.execute("SET CONSTRAINTS ALL DEFERRED")
+
+        for line in archive:
+            line = line.rstrip(b"\r\n")
+            if copy_match := _COPY_START.fullmatch(line):
+                schema, table = (part.decode("ascii") for part in copy_match.groups()[:2])
+                column_names = [
+                    name.strip().strip(b'"').decode("ascii") for name in copy_match[3].split(b",")
+                ]
+                if schema != source_schema or table in seen_tables or columns.get(table) != column_names:
+                    raise ValueError("Archive table or columns do not match the migrated recovery schema.")
+                seen_tables.add(table)
+                copy_query = sql.SQL("COPY {} ({}) FROM STDIN").format(
+                    sql.Identifier(drill_schema, table),
+                    sql.SQL(", ").join(sql.Identifier(name) for name in column_names),
+                )
+                with cursor.copy(copy_query) as copy:
+                    for row in archive:
+                        if row.rstrip(b"\r\n") == br"\.":
+                            break
+                        copy.write(row)
+                    else:
+                        raise ValueError("Archive COPY block is incomplete.")
+            elif sequence_match := _SEQUENCE_VALUE.fullmatch(line):
+                schema, name, value, used = sequence_match.groups()
+                sequence = name.decode("ascii")
+                if schema.decode("ascii") != source_schema or sequence not in sequences or sequence in seen_sequences:
+                    raise ValueError("Archive sequence does not match the migrated recovery schema.")
+                seen_sequences.add(sequence)
+                # A generated schema and an introspected sequence are the only possible target.
+                cursor.execute(
+                    "SELECT pg_catalog.setval(%s::regclass, %s, %s)",
+                    (f"{drill_schema}.{sequence}", int(value), used == b"true"),
+                )
+            elif line.startswith((b"COPY ", b"INSERT ", b"SELECT pg_catalog.setval")):
+                raise ValueError("Unsupported data record in database archive.")
+        if seen_tables != columns.keys() or seen_sequences != sequences:
+            raise ValueError("Missing table or sequence data in database archive.")
+        # Force all deferred PostgreSQL foreign-key checks before rolling back.
+        cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+
+def _verify_database_recovery(
+    url: URL, payload: Path, *, dump_info: dict[str, Any], drill_schema: str, recovered_evidence: Path,
+) -> dict[str, Any]:
+    source_schema = dump_info.get("source_schema", "public")
+    if not _SOURCE_SCHEMA.fullmatch(source_schema):
+        raise ValueError("Archive source schema is outside the supported workspace and test schemas.")
+    config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    scripts = ScriptDirectory.from_config(config)
+    head = scripts.get_current_head()
+    archive_revision = dump_info.get("alembic_version")
+    known_revisions = {revision.revision for revision in scripts.walk_revisions()}
+    if archive_revision not in known_revisions:
+        raise ValueError("Alembic version mismatch. The archive revision is unavailable.")
+
+    engine = create_engine(url, connect_args=postgres_connect_args(url), hide_parameters=True)
+    try:
+        with engine.connect() as connection:
+            with connection.begin() as transaction:
+                confirm_postgres_database(connection, POSTGRES_TEST_DATABASE)
+                connection.exec_driver_sql(f'CREATE SCHEMA "{drill_schema}"')
+                connection.exec_driver_sql(f'SET LOCAL search_path TO "{drill_schema}"')
+                connection.exec_driver_sql("SET LOCAL client_encoding TO 'UTF8'")
+                connection.exec_driver_sql("SET LOCAL DateStyle TO 'ISO, MDY'")
+                connection.exec_driver_sql("SET LOCAL IntervalStyle TO 'postgres'")
+                connection.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
+                config.attributes["connection"] = connection
+                command.upgrade(config, archive_revision)
+                _load_archive_rows(connection, payload, source_schema=source_schema, drill_schema=drill_schema)
+
+                restored_revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+                if restored_revision != archive_revision:
+                    raise ValueError("Alembic version mismatch after archive rows were restored.")
+                expected_hashes = dump_info.get("table_content_sha256")
+                if expected_hashes is None:
+                    counts = _table_counts(connection, drill_schema)
+                else:
+                    counts, hashes = _table_fingerprints(connection, drill_schema)
+                if counts != dump_info["table_counts"]:
+                    raise ValueError("Table count mismatch between restored rows and archive manifest.")
+                if expected_hashes is not None and hashes != expected_hashes:
+                    raise ValueError("Table content hash mismatch between restored rows and archive manifest.")
+                blob_references_verified = "candidate_document_blobs" in counts
+                if blob_references_verified:
+                    records = connection.exec_driver_sql(
+                        "SELECT storage_key, content_hash, byte_size FROM candidate_document_blobs",
+                        execution_options={"stream_results": True},
+                    ).yield_per(512)
+                    with records:
+                        _verify_evidence_blobs(records, recovered_evidence)
+
+                command.upgrade(config, "head")
+                restored_head = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+                if restored_head != head:
+                    raise ValueError("Alembic head mismatch after validating the restored schema.")
+                transaction.rollback()
+            remaining = connection.exec_driver_sql(
+                "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s", (drill_schema,)
+            ).scalar()
+            if remaining is not None:
+                raise RuntimeError("Disposable recovery schema persisted after rollback.")
+    finally:
+        engine.dispose()
+
+    return {
+        "database_restored": True,
+        "alembic_version_verified": True,
+        "restored_alembic_version": restored_revision,
+        "alembic_head_verified": True,
+        "restored_alembic_head": restored_head,
+        "table_counts_matched": True,
+        "restored_table_counts": counts,
+        "row_content_hashes_verified": expected_hashes is not None,
+        "referential_integrity_verified": True,
+        "evidence_blob_references_verified": blob_references_verified,
+        "drill_schema_cleaned": True,
+        "drill_db_cleaned": True,  # Compatibility alias for earlier drill report consumers.
+    }
+
+
 def execute_restore_drill(
     backup_dir: Path,
     container_name: str = DEFAULT_DOCKER_CONTAINER,
-    db_user: str = DEFAULT_DB_USER,
+    db_user: str | None = None,
     passphrase: str | None = None,
 ) -> dict[str, Any]:
-    """Execute an isolated recovery drill into a temporary database and temp evidence dir.
-
-    Verifies manifest integrity and file authenticity BEFORE any decryption or database action.
-    Restores into an ephemeral database, verifies record counts, Alembic version, referential
-    integrity, and evidence checksums.
-    Drops the temporary database and deletes temporary evidence directory upon completion.
-    """
-    manifest_path = backup_dir / "backup_manifest.json"
-    if not manifest_path.exists():
+    """Verify an archive and restore it into a transaction-scoped schema in jobpilot_test."""
+    started = time.monotonic()
+    manifest_path = _archive_path(backup_dir, "backup_manifest.json")
+    if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing backup_manifest.json in {backup_dir}")
-
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
-
-    effective_passphrase = passphrase or os.getenv("HIRE_STEWARD_BACKUP_PASSPHRASE")
-
-    # Step 1: Pre-flight Cryptographic Authenticity Verification (BEFORE touching PostgreSQL)
-    enc_key, auth_key = verify_backup_authenticity(backup_dir, manifest, effective_passphrase)
-
-    is_encrypted = manifest.get("encryption", {}).get("status") == "ENCRYPTED"
-    fmt = manifest.get("format_version")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    encryption_status = manifest.get("encryption", {}).get("status", "UNENCRYPTED")
     dump_info = manifest["database_dump"]
-    dump_path = backup_dir / dump_info["filename"]
-    evidence_backup_dir = backup_dir / "evidence"
+    source_schema = dump_info.get("source_schema", "public")
+    if not _SOURCE_SCHEMA.fullmatch(source_schema):
+        raise ValueError("Archive source schema is outside the supported workspace and test schemas.")
+    drill_schema = f"hire_steward_drill_{uuid4().hex}"
 
-    # Step 2: Generate unique drill DB name and ensure non-collision
-    drill_ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    drill_db_name = f"jobpilot_restore_drill_{drill_ts}"
+    with TemporaryDirectory(prefix="hire-steward-recovery-") as temp_directory:
+        temporary_dir = Path(temp_directory)
+        staged_archive = temporary_dir / "input"
+        _stage_archive_files(backup_dir, staged_archive, manifest)
+        enc_key, _ = verify_backup_authenticity(staged_archive, manifest, passphrase)
+        if encryption_status == "ENCRYPTED" and enc_key is None:
+            raise ValueError("Recovery drills require authenticated encryption for encrypted backups.")
 
-    check_db_cmd = [
-        "docker", "exec", container_name,
-        "psql", "-U", db_user, "-d", "postgres", "-t", "-c",
-        f"SELECT 1 FROM pg_database WHERE datname='{drill_db_name}';"
-    ]
-    res_check = subprocess.run(check_db_cmd, capture_output=True, text=True)
-    if "1" in res_check.stdout:
-        raise RuntimeError(f"Drill database {drill_db_name} already exists! Aborting drill for safety.")
+        url = load_test_database_url()
+        if db_user is not None and db_user != url.username:
+            raise ValueError("Recovery database user must match the configured test database connection.")
+        restore_dump_path = _restore_archive_files(staged_archive, temporary_dir, manifest, enc_key)
+        payload_path = temporary_dir / "rows.sql"
+        with restore_dump_path.open("rb") as archive, payload_path.open("wb") as payload:
+            result = _run_postgres_cmd(
+                "pg_restore",
+                ["--data-only", "--strict-names", f"--schema={source_schema}", "--file=-"],
+                container_name=container_name,
+                stdin=archive,
+                stdout=payload,
+            )
+        if result.returncode:
+            raise RuntimeError(f"pg_restore archive decoding failed (exit {result.returncode}).")
+        verified = _verify_database_recovery(
+            url, payload_path, dump_info=dump_info, drill_schema=drill_schema, recovered_evidence=temporary_dir / "evidence",
+        )
 
-    # Step 3: Create drill DB
-    create_db_cmd = ["docker", "exec", container_name, "createdb", "-U", db_user, drill_db_name]
-    res_create = subprocess.run(create_db_cmd, capture_output=True, text=True)
-    if res_create.returncode != 0:
-        raise RuntimeError(f"createdb failed for {drill_db_name}: {res_create.stderr}")
-
-    drill_evidence_dir = get_default_backup_root() / f"drill_evidence_{drill_ts}"
-    drill_temp_decrypted_dir = get_default_backup_root() / f"drill_temp_dec_{drill_ts}"
-    drill_evidence_dir.mkdir(parents=True, exist_ok=True)
-    drill_temp_decrypted_dir.mkdir(parents=True, exist_ok=True)
-
-    drill_results: dict[str, Any] = {
+    return {
+        **verified,
         "drill_timestamp": datetime.now(timezone.utc).isoformat(),
-        "drill_database": drill_db_name,
+        "drill_database": POSTGRES_TEST_DATABASE,
+        "drill_schema": drill_schema,
         "backup_source": str(backup_dir),
-        "format_version": fmt,
-        "encryption_status": manifest.get("encryption", {}).get("status", "UNENCRYPTED"),
+        "format_version": manifest["format_version"],
+        "encryption_status": encryption_status,
+        "manifest_authenticated": enc_key is not None,
         "manifest_verified": True,
         "dump_sha256_verified": True,
         "evidence_files_verified": len(manifest["evidence_storage"]["files"]),
-        "database_restored": False,
-        "alembic_version_verified": False,
-        "table_counts_matched": False,
-        "referential_integrity_verified": False,
-        "evidence_restored_and_verified": False,
-        "drill_db_cleaned": False,
-        "drill_evidence_cleaned": False,
-        "duration_seconds": 0.0,
+        "evidence_restored_and_verified": True,
+        "drill_evidence_cleaned": True,
+        "duration_seconds": round(time.monotonic() - started, 3),
     }
-
-    t0 = time.time()
-    drill_engine = None
-    try:
-        # Step 4: Decrypt database dump if encrypted
-        restore_dump_path = dump_path
-        if is_encrypted:
-            dec_dump_path = drill_temp_decrypted_dir / "decrypted_workspace_db.dump"
-            if fmt == BACKUP_FORMAT_VERSION_V2_ETM and enc_key:
-                dump_iv = bytes.fromhex(dump_info["iv_hex"])
-                decrypt_file_etm(dump_path, dec_dump_path, enc_key, dump_iv)
-            else:
-                env = os.environ.copy()
-                env["TEMP_BACKUP_PASS"] = effective_passphrase
-                res_dec = subprocess.run([
-                    "openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
-                    "-in", str(dump_path), "-out", str(dec_dump_path),
-                    "-pass", "env:TEMP_BACKUP_PASS"
-                ], env=env, capture_output=True)
-                if res_dec.returncode != 0:
-                    err_msg = res_dec.stderr.decode("utf-8", errors="replace")
-                    raise RuntimeError(f"Decryption failed: bad passphrase or corrupted ciphertext ({err_msg})")
-            restore_dump_path = dec_dump_path
-
-        # Step 5: Restore database using pg_restore
-        restore_cmd = [
-            "docker", "exec", "-i", container_name,
-            "pg_restore", "-U", db_user, "-d", drill_db_name, "--no-owner", "--no-privileges"
-        ]
-        with open(restore_dump_path, "rb") as dump_in:
-            res_restore = subprocess.run(restore_cmd, stdin=dump_in, capture_output=True)
-            if res_restore.returncode != 0 and b"errors ignored on restore" not in res_restore.stderr:
-                err_msg = res_restore.stderr.decode("utf-8", errors="replace")
-                raise RuntimeError(f"pg_restore failed with exit code {res_restore.returncode}: {err_msg}")
-        drill_results["database_restored"] = True
-
-        # Step 6: Restore and verify evidence files
-        for item in manifest["evidence_storage"]["files"]:
-            src_item = evidence_backup_dir / item["relative_path"]
-            if is_encrypted and item["relative_path"].endswith(".enc"):
-                rel_plain = item["relative_path"][:-4]
-                dst_item = drill_evidence_dir / rel_plain
-                dst_item.parent.mkdir(parents=True, exist_ok=True)
-
-                if fmt == BACKUP_FORMAT_VERSION_V2_ETM and enc_key:
-                    item_iv = bytes.fromhex(item["iv_hex"])
-                    decrypt_file_etm(src_item, dst_item, enc_key, item_iv)
-                else:
-                    env = os.environ.copy()
-                    env["TEMP_BACKUP_PASS"] = effective_passphrase
-                    res_dec_ev = subprocess.run([
-                        "openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
-                        "-in", str(src_item), "-out", str(dst_item),
-                        "-pass", "env:TEMP_BACKUP_PASS"
-                    ], env=env, capture_output=True)
-                    if res_dec_ev.returncode != 0:
-                        raise RuntimeError("Failed to decrypt evidence file")
-
-                # Verify plaintext hash of restored file
-                exp_pt = item.get("plaintext_sha256")
-                if exp_pt and _sha256_file(dst_item) != exp_pt:
-                    raise ValueError(f"Restored evidence {dst_item} plaintext hash mismatch!")
-            else:
-                dst_item = drill_evidence_dir / item["relative_path"]
-                dst_item.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_item, dst_item)
-                if _sha256_file(dst_item) != item["sha256"]:
-                    raise ValueError(f"Restored drill evidence file {dst_item} hash mismatch!")
-
-        drill_results["evidence_restored_and_verified"] = True
-
-        # Step 7: Verify restored database contents
-        drill_url = f"postgresql+psycopg://{db_user}:local_dev_only@127.0.0.1:5432/{drill_db_name}"
-        drill_engine = create_engine(drill_url)
-
-        with drill_engine.connect() as conn:
-            restored_alembic = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
-            expected_alembic = dump_info.get("alembic_version")
-            if expected_alembic and restored_alembic != expected_alembic:
-                raise ValueError(f"Alembic version mismatch! Expected {expected_alembic}, got {restored_alembic}")
-            drill_results["alembic_version_verified"] = True
-            drill_results["restored_alembic_version"] = restored_alembic
-
-            insp = inspect(drill_engine)
-            restored_counts = {}
-            for t in sorted(insp.get_table_names()):
-                cnt = conn.execute(text(f'SELECT count(*) FROM "{t}"')).scalar()
-                restored_counts[t] = int(cnt or 0)
-
-            for t, exp_cnt in dump_info["table_counts"].items():
-                act_cnt = restored_counts.get(t, -1)
-                if act_cnt != exp_cnt:
-                    raise ValueError(f"Table count mismatch for {t}! Expected {exp_cnt}, got {act_cnt}")
-            drill_results["table_counts_matched"] = True
-            drill_results["restored_table_counts"] = restored_counts
-
-            # Referential integrity checks
-            orphans_doc_versions = conn.execute(text(
-                "SELECT count(*) FROM candidate_document_versions v "
-                "LEFT JOIN candidate_documents d ON v.document_id = d.id "
-                "WHERE d.id IS NULL"
-            )).scalar()
-            orphans_doc_blobs = conn.execute(text(
-                "SELECT count(*) FROM candidate_document_versions v "
-                "LEFT JOIN candidate_document_blobs b ON v.blob_hash = b.content_hash "
-                "WHERE b.content_hash IS NULL"
-            )).scalar()
-            orphans_superseded = conn.execute(text(
-                "SELECT count(*) FROM candidate_facts f "
-                "LEFT JOIN candidate_facts s ON f.supersedes_fact_id = s.id "
-                "WHERE f.supersedes_fact_id IS NOT NULL AND s.id IS NULL"
-            )).scalar()
-            orphans_fact_evidence = conn.execute(text(
-                "SELECT count(*) FROM candidate_fact_evidence fe "
-                "LEFT JOIN candidate_facts f ON fe.fact_id = f.id "
-                "WHERE f.id IS NULL"
-            )).scalar()
-            orphans_evidence_version = conn.execute(text(
-                "SELECT count(*) FROM candidate_fact_evidence fe "
-                "LEFT JOIN candidate_document_versions v ON fe.document_version_id = v.id "
-                "WHERE v.id IS NULL"
-            )).scalar()
-            orphans_apps = conn.execute(text(
-                "SELECT count(*) FROM tracked_applications a "
-                "LEFT JOIN job_postings j ON a.job_posting_id = j.id "
-                "WHERE j.id IS NULL"
-            )).scalar()
-            orphans_attempts_app = conn.execute(text(
-                "SELECT count(*) FROM application_attempts att "
-                "LEFT JOIN tracked_applications a ON att.application_id = a.id "
-                "WHERE a.id IS NULL"
-            )).scalar()
-            orphans_attempts_plan = conn.execute(text(
-                "SELECT count(*) FROM application_attempts att "
-                "LEFT JOIN submission_plans p ON att.submission_plan_id = p.id "
-                "WHERE att.submission_plan_id IS NOT NULL AND p.id IS NULL"
-            )).scalar()
-
-            if any([
-                (orphans_doc_versions or 0) > 0,
-                (orphans_doc_blobs or 0) > 0,
-                (orphans_superseded or 0) > 0,
-                (orphans_fact_evidence or 0) > 0,
-                (orphans_evidence_version or 0) > 0,
-                (orphans_apps or 0) > 0,
-                (orphans_attempts_app or 0) > 0,
-                (orphans_attempts_plan or 0) > 0,
-            ]):
-                raise ValueError("Referential integrity failure! Found orphan records in drill restore.")
-            drill_results["referential_integrity_verified"] = True
-
-    finally:
-        # Step 8: Clean up drill DB and temporary directories
-        if drill_engine is not None:
-            drill_engine.dispose()
-
-        term_cmd = [
-            "docker", "exec", container_name,
-            "psql", "-U", db_user, "-d", "postgres", "-c",
-            f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='{drill_db_name}';"
-        ]
-        subprocess.run(term_cmd, capture_output=True)
-
-        drop_cmd = ["docker", "exec", container_name, "dropdb", "-U", db_user, drill_db_name]
-        res_drop = subprocess.run(drop_cmd, capture_output=True, text=True)
-        drill_results["drill_db_cleaned"] = (res_drop.returncode == 0)
-
-        if drill_evidence_dir.exists():
-            shutil.rmtree(drill_evidence_dir, ignore_errors=True)
-            drill_results["drill_evidence_cleaned"] = True
-
-        if drill_temp_decrypted_dir.exists():
-            shutil.rmtree(drill_temp_decrypted_dir, ignore_errors=True)
-
-        drill_results["duration_seconds"] = round(time.time() - t0, 3)
-
-    return drill_results
 
 
 def restore_to_target_database(
     backup_dir: Path,
     target_database: str,
     container_name: str = DEFAULT_DOCKER_CONTAINER,
-    db_user: str = DEFAULT_DB_USER,
+    db_user: str | None = None,
     passphrase: str | None = None,
 ) -> dict[str, Any]:
-    """Safely restore a backup into a new, non-existent target database.
-
-    NEVER touches protected databases (jobpilot, jobpilot_test, jobpilot_e2e, jobpilot_workspace).
-    Verifies cryptographic authenticity of backup BEFORE creating any database.
-    Restores using pg_restore and cleans up all temporary decryption artifacts.
-    """
-    target_db = target_database.strip()
-    if target_db.lower() in PROTECTED_DATABASES:
-        raise ValueError(f"Safety violation: Cannot restore over protected database '{target_db}'!")
-
-    manifest_path = backup_dir / "backup_manifest.json"
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"Missing backup_manifest.json in {backup_dir}")
-
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
-
-    effective_passphrase = passphrase or os.getenv("HIRE_STEWARD_BACKUP_PASSPHRASE")
-
-    # Step 1: Pre-flight Cryptographic Authenticity Verification (BEFORE database creation)
-    enc_key, auth_key = verify_backup_authenticity(backup_dir, manifest, effective_passphrase)
-
-    # Step 2: Check target DB existence
-    res_check = subprocess.run([
-        "docker", "exec", container_name,
-        "psql", "-U", db_user, "-d", "postgres", "-t", "-c",
-        f"SELECT 1 FROM pg_database WHERE datname='{target_db}';"
-    ], capture_output=True, text=True)
-    if "1" in res_check.stdout:
-        raise RuntimeError(f"Target database '{target_db}' already exists. Aborting to protect existing data.")
-
-    # Step 3: Create target database
-    subprocess.run(["docker", "exec", container_name, "createdb", "-U", db_user, target_db], check=True)
-
-    fmt = manifest.get("format_version")
-    is_encrypted = manifest.get("encryption", {}).get("status") == "ENCRYPTED"
-    dump_info = manifest["database_dump"]
-    dump_path = backup_dir / dump_info["filename"]
-
-    temp_dec_dir = None
-    restore_file = dump_path
-
-    try:
-        if is_encrypted:
-            temp_dec_dir = get_default_backup_root() / f".temp_restore_dec_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}"
-            temp_dec_dir.mkdir(parents=True, exist_ok=True)
-            restore_file = temp_dec_dir / "decrypted.dump"
-
-            if fmt == BACKUP_FORMAT_VERSION_V2_ETM and enc_key:
-                dump_iv = bytes.fromhex(dump_info["iv_hex"])
-                decrypt_file_etm(dump_path, restore_file, enc_key, dump_iv)
-            else:
-                env = os.environ.copy()
-                env["TEMP_BACKUP_PASS"] = effective_passphrase
-                res_dec = subprocess.run([
-                    "openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
-                    "-in", str(dump_path), "-out", str(restore_file),
-                    "-pass", "env:TEMP_BACKUP_PASS"
-                ], env=env, capture_output=True)
-                if res_dec.returncode != 0:
-                    raise RuntimeError("Decryption failed during target database restore.")
-
-        # Step 4: Restore via pg_restore
-        with open(restore_file, "rb") as f_in:
-            subprocess.run([
-                "docker", "exec", "-i", container_name,
-                "pg_restore", "-U", db_user, "-d", target_db, "--no-owner", "--no-privileges"
-            ], stdin=f_in, check=True)
-
-        return {
-            "status": "success",
-            "target_database": target_db,
-            "backup_source": str(backup_dir),
-            "format_version": fmt,
-            "restored_at": datetime.now(timezone.utc).isoformat(),
-        }
-
-    except Exception:
-        # Cleanup target database on failure
-        subprocess.run(["docker", "exec", container_name, "dropdb", "-U", db_user, target_db], capture_output=True)
-        raise
-    finally:
-        if temp_dec_dir and temp_dec_dir.exists():
-            shutil.rmtree(temp_dec_dir, ignore_errors=True)
+    """Fail closed while a full-database restore environment lacks authorization."""
+    if target_database.strip().lower() in PROTECTED_DATABASES:
+        raise ValueError("Safety violation: Cannot restore over protected database.")
+    raise PermissionError("Full database restore is not authorized. Use a schema-scoped recovery drill.")

@@ -10,12 +10,15 @@ from sqlalchemy.orm import sessionmaker
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from conftest import PostgresDatabase, local_headers, upgrade
 
 from backend.app.db.base import Base
 from backend.app.db.models import CompensationPreference, CompensationPreferenceAudit
 from backend.app.main import create_app
 from backend.app.services.preferences import set_minimum_compensation
+
+MIGRATION_HEAD = ScriptDirectory.from_config(Config("backend/alembic.ini")).get_current_head()
 
 
 pytestmark = pytest.mark.postgres
@@ -77,7 +80,7 @@ def test_fresh_migration_matches_models_and_seeds_exact_default(postgres_databas
     assert preference.amount == Decimal("100000.00")
     assert preference.currency == "INR"
     assert preference.period == "YEAR"
-    assert revision in ("0010_background_tasks", "0011_plan_frozen_material")
+    assert revision == MIGRATION_HEAD
 
 
 def test_readiness_fails_closed_when_required_table_is_dropped_after_migration(
@@ -86,10 +89,7 @@ def test_readiness_fails_closed_when_required_table_is_dropped_after_migration(
     upgrade(postgres_database)
     with postgres_database.engine.begin() as connection:
         connection.exec_driver_sql("DROP TABLE compensation_assessments")
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) in (
-            "0010_background_tasks",
-            "0011_plan_frozen_material",
-        )
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == MIGRATION_HEAD
         assert connection.scalar(
             text("SELECT amount FROM compensation_preferences WHERE id = 1")
         ) == Decimal("100000.00")
@@ -99,6 +99,48 @@ def test_readiness_fails_closed_when_required_table_is_dropped_after_migration(
 
     assert response.status_code == 503
     assert response.json() == {"detail": "DATABASE_NOT_READY"}
+
+
+def test_readiness_checks_postgres_columns_in_bounded_round_trips(postgres_database):
+    upgrade(postgres_database)
+    statements: list[str] = []
+
+    def record_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    with TestClient(create_app(session_factory=postgres_database.session_factory)) as client:
+        event.listen(postgres_database.engine, "before_cursor_execute", record_statement)
+        try:
+            response = client.get("/ready", headers={"host": "localhost"})
+        finally:
+            event.remove(postgres_database.engine, "before_cursor_execute", record_statement)
+
+    assert response.status_code == 200
+    assert len(statements) <= 10, f"Readiness executed {len(statements)} SQL statements"
+
+
+def test_ready_recovers_a_disconnected_postgres_pool_connection(postgres_database):
+    upgrade(postgres_database)
+    with postgres_database.session_factory() as session:
+        set_minimum_compensation(session, Decimal("175000.00"))
+
+    engine = postgres_database.engine
+    app = create_app(session_factory=postgres_database.session_factory, enable_background_services=False)
+    with TestClient(app) as client, engine.connect() as control:
+        with engine.connect() as stale:
+            assert stale.scalar(text("SELECT current_database()")) == "jobpilot_test"
+            assert stale.scalar(text("SELECT current_schema()")) == postgres_database.schema
+            stale_pid = stale.scalar(text("SELECT pg_backend_pid()"))
+        assert control.scalar(
+            text("SELECT pg_terminate_backend(:pid, 5000)"), {"pid": stale_pid},
+        )
+
+        response = client.get("/ready", headers={"host": "localhost"})
+        assert response.status_code == 200
+        assert response.json() == {"status": "ready"}
+        with engine.connect() as recovered:
+            assert recovered.scalar(text("SELECT pg_backend_pid()")) != stale_pid
+            assert recovered.scalar(text("SELECT amount FROM compensation_preferences WHERE id = 1")) == Decimal("175000.00")
 
 
 def test_legacy_assessment_migrates_to_unverified_and_api_fails_closed(postgres_database):

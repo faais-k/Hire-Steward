@@ -17,6 +17,8 @@ Journey 12: API failure handling without fabricated success.
 
 from __future__ import annotations
 
+from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
+
 import hashlib
 import io
 import json
@@ -88,18 +90,18 @@ def test_journey_1_candidate_profile_persistence(isolated_app):
 
     # Edit & Save profile
     update_payload = {
-        "full_name": "Faais K",
+        "full_name": "Alex Example",
         "headline": "Lead AI Systems Engineer",
         "summary": "Specialist in autonomous agents and distributed verifiable systems.",
         "skills": ["Python", "PostgreSQL", "FastAPI", "Docker", "PyTorch"],
         "contact_info": {
-            "email": "faais@example.com",
+            "email": "candidate@example.test",
             "phone": "+91-9999999999",
-            "location": "Kerala, India",
+            "location": "Example City",
         },
         "education": [
             {
-                "institution": "Calicut University",
+                "institution": "Example University",
                 "degree": "B.Sc. Computer Science",
                 "start_year": "2022",
                 "end_year": "2025",
@@ -107,7 +109,7 @@ def test_journey_1_candidate_profile_persistence(isolated_app):
         ],
         "employment": [
             {
-                "company": "SwarmLens Pvt. Ltd.",
+                "company": "Example Research",
                 "role": "AI Engineer",
                 "start_date": "2025-01",
                 "end_date": "Present",
@@ -122,9 +124,9 @@ def test_journey_1_candidate_profile_persistence(isolated_app):
     with factory() as sess:
         prof = sess.scalar(select(CandidateProfile).limit(1))
         assert prof is not None
-        assert prof.name == "Faais K"
+        assert prof.name == "Alex Example"
         assert prof.headline == "Lead AI Systems Engineer"
-        assert prof.contact_info["email"] == "faais@example.com"
+        assert prof.contact_info["email"] == "candidate@example.test"
 
 
 def test_journey_2_document_upload_and_fact_extraction(isolated_app):
@@ -132,7 +134,7 @@ def test_journey_2_document_upload_and_fact_extraction(isolated_app):
     client, factory = isolated_app
 
     # 1. Upload actual synthetic file bytes to the real parser endpoint
-    resume_content = b"""# Faais K
+    resume_content = b"""# Alex Example
 AI Systems Engineer specializing in distributed LLM architectures.
 
 ## Skills
@@ -149,7 +151,7 @@ Built scalable multi-agent systems with deterministic verification.
         headers={
             **local_headers(),
             "content-type": "text/markdown",
-            "x-filename": "Faais_K_Resume.md",
+            "x-filename": "candidate_resume.md",
         },
     )
     assert parse_res.status_code == 200, f"Parse failed: {parse_res.text}"
@@ -257,6 +259,10 @@ def test_journey_5_compensation_and_cooldown_decisions(isolated_app):
         sess.add(sub)
         p1 = JobPosting(id="j5-p1", subscription_id="sub-j5", posting_id="p1", current_raw_hash="1"*64, last_seen_run_id="r1")
         sess.add(p1)
+        sess.add(JobPostingSnapshot(
+            id="snap-j5", subscription_id="sub-j5", posting_id="j5-p1", run_id="r1",
+            source_raw_hash="1" * 64, title="AI Engineer", description_plain="Build local retrieval services.",
+        ))
         sess.commit()
 
     # Negative Path: Missing compensation assessment fails closed
@@ -268,22 +274,7 @@ def test_journey_5_compensation_and_cooldown_decisions(isolated_app):
 
     # Positive Path: Verified compensation meeting floor passes
     with factory() as sess:
-        assess = CompensationAssessment(
-            id="assess-j5",
-            job_reference="j5-p1",
-            reported_status="PAID",
-            evidence_verification_state="VERIFIED",
-            source_period="YEAR",
-            source_amount=Decimal("250000.00"),
-            threshold_amount=Decimal("100000.00"),
-            threshold_currency="INR",
-            threshold_period="YEAR",
-            threshold_version=1,
-            outcome="MEETS_THRESHOLD",
-            reason_code="MEETS_THRESHOLD",
-            explanation="Salary satisfies candidate floor.",
-        )
-        sess.add(assess)
+        seed_trusted_compensation(sess, "j5-p1")
         sess.commit()
 
     elig_res2 = client.get("/api/v1/preparation/readiness/j5-p1", headers=local_headers())
@@ -380,6 +371,8 @@ def test_journey_7_and_8_submission_plan_and_dry_run_simulation(isolated_app):
         sess.commit()
 
     # Journey 7: Create plan without approval first
+    with factory.begin() as session:
+        seed_trusted_compensation(session, "j7-p1", amount=400_000)
     plan_unapproved_res = client.post(
         "/api/v1/preparation/plan",
         json={
@@ -403,11 +396,13 @@ def test_journey_7_and_8_submission_plan_and_dry_run_simulation(isolated_app):
     assert "UNAPPROVED" in sim_unapproved.json()["detail"] or "USER_REVIEW_REQUIRED" in sim_unapproved.json()["detail"]
 
     # Explicitly approve the plan via the approval endpoint
+    packet_review = review_frozen_test_packet(client, plan_unapproved_res.json(), headers=local_headers())
+    assert packet_review.status_code == 200, packet_review.text
     approve_res = client.post(
         f"/api/v1/preparation/plan/{unapproved_plan_id}/approve",
         headers=local_headers(),
     )
-    assert approve_res.status_code == 200
+    assert approve_res.status_code == 200, approve_res.text
     assert approve_res.json()["review_state"] == "USER_REVIEWED"
     assert approve_res.json()["approval_state"] == "APPROVED"
 
@@ -468,7 +463,7 @@ def test_journey_10_data_export_and_backup(isolated_app):
     put_res = client.put(
         "/api/v1/profile",
         json={
-            "full_name": "Faais K - Export Test",
+            "full_name": "Alex Example - Export Test",
             "headline": "Lead Verification Engineer",
             "summary": "Isolated export/import verification profile.",
             "skills": ["Python", "Cryptography", "PostgreSQL"],
@@ -485,7 +480,7 @@ def test_journey_10_data_export_and_backup(isolated_app):
     manifest = bundle["manifest"]
     assert manifest["format_version"] == "hire-steward-export-v1"
     assert len(manifest["checksum_sha256"]) == 64
-    assert bundle.get("candidate_profile", {}).get("name") == "Faais K - Export Test"
+    assert bundle.get("candidate_profile", {}).get("name") == "Alex Example - Export Test"
 
     # 2. Create a fresh, isolated target database for restoration
     target_engine = create_engine(
@@ -564,7 +559,7 @@ def test_journey_10_data_export_and_backup(isolated_app):
         restored_profile_res = target_client.get("/api/v1/profile", headers=local_headers())
         assert restored_profile_res.status_code == 200
         restored_prof = restored_profile_res.json()
-        assert restored_prof["full_name"] == "Faais K - Export Test"
+        assert restored_prof["full_name"] == "Alex Example - Export Test"
         assert restored_prof["headline"] == "Lead Verification Engineer"
 
 

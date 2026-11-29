@@ -140,32 +140,34 @@ class AnthropicProviderAdapter(BaseProviderAdapter):
             with httpx.Client(
                 transport=self.transport,
                 timeout=self.config.timeout_seconds,
+                trust_env=False,
+                follow_redirects=False,
             ) as client:
                 resp = client.post(url, headers=headers, json=request_body)
                 elapsed_ms = int((time.perf_counter() - start_time) * 1000)
 
-        except httpx.TimeoutException as exc:
+        except httpx.TimeoutException:
             elapsed_ms = int((time.perf_counter() - start_time) * 1000)
             return ModelInferenceResponse(
                 success=False,
                 http_status=0,
                 latency_ms=elapsed_ms,
                 error_type="TIMEOUT_CLIENT",
-                error_message=f"Anthropic request timed out after {self.config.timeout_seconds}s: {exc}",
+                error_message=f"Anthropic request timed out after {self.config.timeout_seconds}s.",
                 raw_response_body="",
                 resolved_checkpoint_id=checkpoint_id,
                 resolved_family_id=family_id,
                 resolved_creator_entity=creator,
                 system_fingerprint=self.config.system_fingerprint,
             )
-        except httpx.RequestError as exc:
+        except httpx.RequestError:
             elapsed_ms = int((time.perf_counter() - start_time) * 1000)
             return ModelInferenceResponse(
                 success=False,
                 http_status=0,
                 latency_ms=elapsed_ms,
                 error_type="HTTP_5XX_SERVER_ERROR",
-                error_message=f"Anthropic transport connection error: {exc}",
+                error_message="Anthropic transport connection failed.",
                 raw_response_body="",
                 resolved_checkpoint_id=checkpoint_id,
                 resolved_family_id=family_id,
@@ -336,3 +338,89 @@ class AnthropicProviderAdapter(BaseProviderAdapter):
             resolved_creator_entity=creator,
             system_fingerprint=self.config.system_fingerprint or resp_json.get("id"),
         )
+
+    def generate_structured(
+        self,
+        task_name: str,
+        prompt: str,
+        system_instruction: str | None = None,
+        output_schema: Any = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Generate structured response from Anthropic for general AI tasks."""
+        if self.api_key is None or not self.api_key.get_secret_value():
+            raise RuntimeError("Anthropic API key is missing or not configured.")
+
+        url = f"{self.config.base_url.rstrip('/')}/v1/messages"
+        timeout = timeout_seconds or self.config.timeout_seconds
+        headers = {
+            "x-api-key": self.api_key.get_secret_value(),
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+            "x-no-store": "true",
+        }
+
+        # Build request body:
+        # Sonnet 5.5 invariant: strictly omit temperature, top_p, top_k, tool_choice
+        request_body: dict[str, Any] = {
+            "model": self.config.resolved_checkpoint_id,
+            "max_tokens": self.config.max_tokens,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt,
+                }
+            ],
+        }
+        if system_instruction:
+            request_body["system"] = system_instruction
+
+        if output_schema:
+            schema = output_schema if isinstance(output_schema, dict) else json.loads(output_schema)
+            request_body["output_config"] = {
+                "format": {
+                    "type": "json_schema",
+                    "schema": schema,
+                }
+            }
+
+        start_time = time.perf_counter()
+        with httpx.Client(
+            transport=self.transport,
+            timeout=timeout,
+            trust_env=False,
+        ) as client:
+            resp = client.post(url, headers=headers, json=request_body)
+            elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+
+        if resp.status_code != 200:
+            raise RuntimeError(f"Anthropic error HTTP {resp.status_code}")
+
+        resp_json = resp.json()
+        usage = resp_json.get("usage") or {}
+        input_tokens = usage.get("input_tokens")
+        output_tokens = usage.get("output_tokens")
+
+        content_blocks = resp_json.get("content") or []
+        text_content = ""
+        if isinstance(content_blocks, list):
+            for block in content_blocks:
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    text_content = block["text"]
+                    break
+
+        parsed: Any = None
+        if text_content:
+            try:
+                parsed = json.loads(text_content)
+            except Exception:
+                parsed = text_content
+
+        return {
+            "raw_text": text_content,
+            "parsed": parsed if parsed is not None else {},
+            "output_rejected": resp_json.get("stop_reason") not in (None, "end_turn", "stop_sequence"),
+            "latency_ms": elapsed_ms,
+            "reported_input_tokens": input_tokens,
+            "reported_output_tokens": output_tokens,
+        }

@@ -35,11 +35,19 @@ dist/
 # Frontend dependencies and generated bundles.
 node_modules/
 /frontend/dist/
+/frontend/test-results/
+/frontend/playwright-report/
+/test-results/
+/.playwright-cli/
 
 # Local databases, logs and runtime data.
 *.db
 *.sqlite
 *.sqlite3
+chroma-v1/
+chroma-v1-*/
+.chroma-current*
+chroma-damaged-*/
 *.log
 /data/
 /backups/

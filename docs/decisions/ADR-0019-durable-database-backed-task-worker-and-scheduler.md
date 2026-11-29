@@ -1,5 +1,7 @@
 # ADR-0019 — Durable Database-Backed Task Worker, Atomic Queue Lease & Local Scheduler
 
+[ADR-0023](ADR-0023-redis-task-dispatch-and-cache.md) adds Redis delivery while retaining PostgreSQL task ownership and lease fencing.
+
 - **Status:** Accepted and fully verified in Milestone 2
 - **Date:** 2026-11-10
 

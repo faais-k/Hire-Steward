@@ -3,111 +3,148 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Union
+import re
+from typing import Any, TypedDict
+from unicodedata import normalize
+from urllib.parse import quote, unquote_to_bytes
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from backend.app.adapters.storage import EvidenceStorage
 from backend.app.api.dependencies import get_session, require_local_same_origin
-from backend.app.domain.candidate_evidence import CandidateEvidenceError, FactType
-from backend.app.domain.candidate_profile import calculate_profile_completeness
+from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
+from backend.app.domain.candidate_evidence import CandidateEvidenceError, FactType, FactVerificationState
+from backend.app.domain.candidate_profile import (
+    ProfileUpdateRequest, calculate_profile_completeness, normalized_profile_fields,
+)
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.services import candidate_evidence
 from backend.app.services import candidate_profile as profile_service
 from backend.app.services.document_parser import (
+    ALLOWED_MEDIA_TYPES,
     DocumentParserError,
     parse_document_file,
     sanitize_filename_safe,
 )
 
 router = APIRouter(prefix="/api/v1/profile", tags=["Candidate Profile"])
+STORAGE_UNAVAILABLE = error_response("Evidence storage or the database is unavailable, or evidence needs reconciliation.")
+
+_EXTENDED_FILENAME = re.compile(r"UTF-8''((?:[A-Za-z0-9!#$&+.^_\x60|~-]|%[0-9A-Fa-f]{2})+)", re.ASCII | re.IGNORECASE)
+_FILENAME_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_MAX_PROFILE_FILENAME_LENGTH = 120  # CandidateDocument.display_name column width
+_MAX_ENCODED_FILENAME_LENGTH = len("UTF-8''") + _MAX_PROFILE_FILENAME_LENGTH * 4 * 3
 
 
-class ProfileUpdateRequest(BaseModel):
-    name: str | None = None
-    full_name: str | None = None
-    headline: str | None = None
-    summary: str | None = None
-    contact_info: dict[str, Any] | None = None
-    contact_email: str | None = None
-    email: str | None = None
-    phone: str | None = None
-    location: str | None = None
-    linkedin_url: str | None = None
-    github_url: str | None = None
-    portfolio_url: str | None = None
-    languages: list[str] | None = None
-    education: list[dict[str, Any]] | None = None
-    educations: list[dict[str, Any]] | None = None
-    employment: list[dict[str, Any]] | None = None
-    experiences: list[dict[str, Any]] | None = None
-    projects: list[dict[str, Any]] | None = None
-    skills: list[Union[dict[str, Any], str]] | None = None
-    certifications: list[dict[str, Any]] | None = None
+def _upload_filename(request: Request) -> str:
+    extended = request.headers.getlist("x-filename-utf8")
+    if extended:
+        if len(extended) != 1 or len(extended[0]) > _MAX_ENCODED_FILENAME_LENGTH:
+            raise HTTPException(status_code=422, detail="INVALID_DOCUMENT_FILENAME")
+        match = _EXTENDED_FILENAME.fullmatch(extended[0])
+        if match is None:
+            raise HTTPException(status_code=422, detail="INVALID_DOCUMENT_FILENAME")
+        try:
+            filename = unquote_to_bytes(match.group(1)).decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(status_code=422, detail="INVALID_DOCUMENT_FILENAME") from None
+        if _FILENAME_CONTROL.search(filename):
+            raise HTTPException(status_code=422, detail="INVALID_DOCUMENT_FILENAME")
+    else:
+        filename = request.headers.get("x-filename", "resume.txt")
+
+    filename = sanitize_filename_safe(normalize("NFC", filename))
+    if len(filename) > _MAX_PROFILE_FILENAME_LENGTH:
+        raise HTTPException(status_code=422, detail="INVALID_DOCUMENT_FILENAME")
+    return filename
 
 
-def _normalize_profile_payload(payload: ProfileUpdateRequest) -> dict[str, Any]:
-    raw = payload.model_dump()
-    data: dict[str, Any] = {}
-
-    name = raw.get("name") or raw.get("full_name")
-    if name is not None:
-        data["name"] = name
-    if raw.get("headline") is not None:
-        data["headline"] = raw["headline"]
-    if raw.get("summary") is not None:
-        data["summary"] = raw["summary"]
-
-    contact = dict(raw.get("contact_info") or {})
-    if raw.get("contact_email") is not None:
-        contact["email"] = raw["contact_email"]
-    elif raw.get("email") is not None:
-        contact["email"] = raw["email"]
-    if raw.get("phone") is not None:
-        contact["phone"] = raw["phone"]
-    if raw.get("location") is not None:
-        contact["location"] = raw["location"]
-    if raw.get("linkedin_url") is not None:
-        contact["linkedin"] = raw["linkedin_url"]
-    if raw.get("github_url") is not None:
-        contact["github"] = raw["github_url"]
-    if raw.get("portfolio_url") is not None:
-        contact["portfolio"] = raw["portfolio_url"]
-    if raw.get("languages") is not None:
-        contact["languages"] = raw["languages"]
-
-    if contact or raw.get("contact_info") is not None:
-        data["contact_info"] = contact
-
-    edu = raw.get("education") if raw.get("education") is not None else raw.get("educations")
-    if edu is not None:
-        data["education"] = edu
-
-    emp = raw.get("employment") if raw.get("employment") is not None else raw.get("experiences")
-    if emp is not None:
-        data["employment"] = emp
-
-    if raw.get("projects") is not None:
-        data["projects"] = raw["projects"]
-
-    if raw.get("certifications") is not None:
-        data["certifications"] = raw["certifications"]
-
-    skills_raw = raw.get("skills")
-    if skills_raw is not None:
-        normalized_skills: list[dict[str, Any]] = []
-        for s in skills_raw:
-            if isinstance(s, str):
-                normalized_skills.append({"name": s.strip()})
-            elif isinstance(s, dict):
-                normalized_skills.append(s)
-        data["skills"] = normalized_skills
-
-    return data
+def _artifact_disposition(disposition: str, filename: str) -> str:
+    filename = re.sub(r'[\x00-\x1f\x7f-\x9f"\\/]', "_", filename)
+    fallback = re.sub(r"[^\x20-\x7e]", "_", filename)
+    header = f'{disposition}; filename="{fallback}"'
+    if fallback != filename:
+        header += f"; filename*=UTF-8''{quote(filename, safe='')}"
+    return header
 
 
-def _profile_to_dict(profile: Any) -> dict[str, Any]:
+class ProfileView(TypedDict):
+    id: str
+    revision: int
+    name: str
+    full_name: str
+    headline: str
+    summary: str
+    contact_info: dict[str, Any]
+    # Flat contact fields mirror the legacy, free-form JSON contact record.
+    contact_email: Any
+    email: Any
+    phone: Any
+    location: Any
+    linkedin_url: Any
+    github_url: Any
+    portfolio_url: Any
+    languages: Any
+    education: list[Any]
+    educations: list[Any]
+    employment: list[Any]
+    experiences: list[Any]
+    projects: list[Any]
+    skills: list[Any]
+    skills_flat: list[Any]
+    certifications: list[Any]
+    completeness_score: float
+    updated_at: str | None
+
+
+class CompletenessView(TypedDict):
+    score: float
+    percentage: int
+    missing_elements: list[str]
+    strengths: list[str]
+
+
+class ProfileResponse(ProfileView):
+    profile: ProfileView
+    completeness: CompletenessView
+
+
+class ParsedSectionView(TypedDict):
+    heading: str | None
+    type: str
+    text: str
+    start: int
+    end: int
+    byte_start: int
+    byte_end: int
+    suggested_fact_type: str | None
+
+
+class ParsedDocumentView(TypedDict):
+    document_id: str | None
+    document_version_id: str | None
+    filename: str
+    media_type: str
+    original_sha256: str
+    char_count: int
+    sections_count: int
+    sections: list[ParsedSectionView]
+    metadata: dict[str, Any]
+    raw_text: str
+
+
+class MappedFactView(TypedDict):
+    fact_id: str
+    fact_type: FactType
+    value: dict[str, object]
+    verification_state: FactVerificationState
+    provenance_id: str | None
+    document_version_id: str | None
+
+
+def _profile_to_dict(profile: Any) -> ProfileView:
     contact = profile.contact_info or {}
     skills_list = profile.skills or []
     flat_skills: list[str] = [
@@ -116,6 +153,7 @@ def _profile_to_dict(profile: Any) -> dict[str, Any]:
     ]
     return {
         "id": profile.id,
+        "revision": profile.revision,
         "name": profile.name,
         "full_name": profile.name,
         "headline": profile.headline,
@@ -142,10 +180,10 @@ def _profile_to_dict(profile: Any) -> dict[str, Any]:
     }
 
 
-@router.get("")
+@router.get("", responses={503: DATABASE_UNAVAILABLE_RESPONSE})
 def get_profile(
     session: Session = Depends(get_session),
-) -> dict[str, Any]:
+) -> ProfileResponse:
     """Retrieve candidate profile and completeness assessment."""
     profile = profile_service.get_or_create_profile(session)
     report = profile_service.get_profile_report(session)
@@ -162,16 +200,15 @@ def get_profile(
     }
 
 
-@router.put("")
+@router.put("", responses={503: DATABASE_UNAVAILABLE_RESPONSE})
 def update_profile(
     payload: ProfileUpdateRequest,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
-) -> dict[str, Any]:
+) -> ProfileResponse:
     """Update profile fields, persist changes, and refresh completeness."""
-    update_data = _normalize_profile_payload(payload)
     with session.begin():
-        profile = profile_service.update_profile(session, update_data)
+        profile = profile_service.update_profile(session, payload)
         report = profile_service.get_profile_report(session)
 
     profile_dict = _profile_to_dict(profile)
@@ -190,9 +227,10 @@ def update_profile(
 @router.post("/completeness")
 def assess_completeness(
     payload: ProfileUpdateRequest,
-) -> dict[str, Any]:
+    _guard: None = Depends(require_local_same_origin),
+) -> CompletenessView:
     """Assess completeness report for given profile payload without saving."""
-    data = _normalize_profile_payload(payload)
+    data = normalized_profile_fields(payload)
     report = calculate_profile_completeness(data)
     return {
         "score": report.score,
@@ -208,8 +246,8 @@ class MapFactRequest(BaseModel):
     value: dict[str, Any] = Field(default_factory=dict)
     section_heading: str | None = None
     section_text: str | None = None
-    byte_start: int | None = None
-    byte_end: int | None = None
+    byte_start: int | None = Field(default=None, ge=0)
+    byte_end: int | None = Field(default=None, gt=0)
     excerpt: str | None = None
 
 
@@ -228,13 +266,41 @@ def infer_suggested_fact_type(heading: str | None, text: str) -> str | None:
     return None
 
 
-@router.post("/parse-document")
+@router.post(
+    "/parse-document",
+    responses={
+        400: error_response("EMPTY_DOCUMENT_BODY"),
+        413: error_response("DOCUMENT_TOO_LARGE"),
+        422: error_response("Invalid filename, failed parsing, or invalid evidence content"),
+        500: error_response("STORAGE_PERSISTENCE_FAILED"),
+        503: STORAGE_UNAVAILABLE,
+    },
+    openapi_extra={
+        "parameters": [
+            {"name": "X-Filename", "in": "header", "schema": {"type": "string", "default": "resume.txt"}},
+            {
+                "name": "X-Filename-UTF8",
+                "in": "header",
+                "description": "Optional UTF-8'' prefixed percent-encoded filename that takes precedence over X-Filename.",
+                "schema": {"type": "string"},
+            },
+        ],
+        "requestBody": {
+            "required": True,
+            "content": {
+                media_type: {"schema": {"type": "string", "format": "binary"}}
+                for media_type in sorted(ALLOWED_MEDIA_TYPES)
+            },
+        },
+    },
+)
 async def parse_uploaded_resume(
     request: Request,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
-) -> dict[str, Any]:
+) -> ParsedDocumentView:
     """Parse raw text, markdown, docx, pdf, csv, or xlsx bytes and return extracted sections."""
+    filename = _upload_filename(request)
     max_bytes = 10 * 1024 * 1024  # 10 MB limit
     chunks: list[bytes] = []
     total_bytes = 0
@@ -248,7 +314,6 @@ async def parse_uploaded_resume(
     if not body:
         raise HTTPException(status_code=400, detail="EMPTY_DOCUMENT_BODY")
 
-    filename = sanitize_filename_safe(request.headers.get("x-filename", "resume.txt"))
     try:
         parsed = parse_document_file(filename, body)
     except DocumentParserError as exc:
@@ -260,26 +325,35 @@ async def parse_uploaded_resume(
     document_version_id: str | None = None
 
     if storage is not None and settings is not None:
+        upload_slot_held = False
         try:
-            doc = candidate_evidence.create_document(session, display_name=filename)
-            document_id = doc.id
-            reservation = candidate_evidence.reserve_upload(session, document_id, storage, settings)
-            upload_slot_held = True
+            text_bytes = parsed.raw_text.encode("utf-8")
+            if max(len(body), len(text_bytes)) > settings.max_version_bytes:
+                raise CandidateEvidenceError("DOCUMENT_TOO_LARGE", 413)
+            if not text_bytes:
+                raise CandidateEvidenceError("INVALID_DOCUMENT_CONTENT", 422)
+            sizes = [len(body)] if text_bytes == body else [len(body), len(text_bytes)]
             try:
-                # Stage original binary file
-                staged_original = storage.stage_binary(reservation.temp_key, body)
-                candidate_evidence.mark_reservation_ready(session, reservation.id, staged_original)
-
-                # Stage extracted text artifact
-                text_bytes = parsed.raw_text.encode("utf-8")
-                staged_text = storage.stage_binary(storage.temp_key(), text_bytes)
+                with session.begin():
+                    doc = candidate_evidence.create_document(session, display_name=filename)
+                    document_id = doc.id
+                    reservations = candidate_evidence.reserve_document_artifacts(
+                        session, document_id, storage, settings, sizes
+                    )
+                    upload_slot_held = True
+                staged_original = storage.stage_binary(reservations[0].temp_key, body)
+                candidate_evidence.mark_reservation_ready(session, reservations[0].id, staged_original)
+                staged_text = None
+                if len(reservations) == 2:
+                    staged_text = storage.stage_binary(reservations[1].temp_key, text_bytes)
+                    candidate_evidence.mark_reservation_ready(session, reservations[1].id, staged_text)
 
                 # Transfer upload slot release responsibility to finalize_document_version
                 upload_slot_held = False
                 finalized = candidate_evidence.finalize_document_version(
                     session,
                     document_id=document_id,
-                    reservation_id=reservation.id,
+                    reservation_id=reservations[0].id,
                     staged=staged_original,
                     storage=storage,
                     original_filename=filename,
@@ -297,7 +371,7 @@ async def parse_uploaded_resume(
             raise HTTPException(status_code=exc.status_code, detail=f"EVIDENCE_ERROR: {exc.code}") from exc
         except Exception as exc:
             session.rollback()
-            raise HTTPException(status_code=500, detail=f"STORAGE_PERSISTENCE_FAILED: {str(exc)}") from exc
+            raise HTTPException(status_code=500, detail="STORAGE_PERSISTENCE_FAILED") from exc
 
     return {
         "document_id": document_id,
@@ -325,13 +399,19 @@ async def parse_uploaded_resume(
     }
 
 
-@router.post("/map-fact", status_code=status.HTTP_201_CREATED)
+@router.post("/map-fact", status_code=status.HTTP_201_CREATED, responses={
+    404: error_response("EVIDENCE_ERROR: FACT_OR_DOCUMENT_VERSION_NOT_FOUND"),
+    409: error_response("EVIDENCE_ERROR: DUPLICATE_PROVENANCE"),
+    422: error_response("INVALID_REQUEST, INVALID_FACT_TYPE, INVALID_PROVENANCE_SPAN, or EVIDENCE_ERROR: INVALID_PROVENANCE"),
+    500: error_response("FACT_MAPPING_FAILED"),
+    503: STORAGE_UNAVAILABLE,
+})
 def map_fact(
     payload: MapFactRequest,
     request: Request,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
-) -> dict[str, Any]:
+) -> MappedFactView:
     """Map an extracted section to a CandidateFact and optionally attach provenance."""
     fact_type_str = payload.fact_type.strip().upper()
     try:
@@ -342,6 +422,12 @@ def map_fact(
             status_code=422,
             detail=f"INVALID_FACT_TYPE: '{payload.fact_type}'. Allowed: {valid_types}",
         )
+
+    version_id, start, end = payload.document_version_id, payload.byte_start, payload.byte_end
+    if any(value is not None for value in (version_id, start, end)) and (
+        not version_id or start is None or end is None or end <= start
+    ):
+        raise HTTPException(status_code=422, detail="INVALID_PROVENANCE_SPAN")
 
     try:
         with session.begin_nested() if session.in_transaction() else session.begin():
@@ -362,21 +448,16 @@ def map_fact(
                 session, fact_type=fact_type_enum.value, value=fact_val
             )
             provenance_id = None
-            if (
-                payload.document_version_id
-                and payload.byte_start is not None
-                and payload.byte_end is not None
-            ):
+            if version_id and start is not None and end is not None:
                 storage: EvidenceStorage | None = getattr(request.app.state, "evidence_storage", None)
                 if storage is None:
                     raise HTTPException(status_code=503, detail="EVIDENCE_STORAGE_UNAVAILABLE")
-                doc_excerpt = payload.excerpt or (payload.section_text[:500] if payload.section_text else None)
                 evidence = candidate_evidence.attach_provenance(
                     session=session,
                     fact_id=fact.id,
-                    version_id=payload.document_version_id,
-                    start=payload.byte_start,
-                    end=payload.byte_end,
+                    version_id=version_id,
+                    start=start,
+                    end=end,
                     excerpt=payload.excerpt,
                     storage=storage,
                 )
@@ -389,19 +470,28 @@ def map_fact(
         raise
     except Exception as exc:
         session.rollback()
-        raise HTTPException(status_code=500, detail=f"FACT_MAPPING_FAILED: {str(exc)}") from exc
+        raise HTTPException(status_code=500, detail="FACT_MAPPING_FAILED") from exc
 
     return {
         "fact_id": fact.id,
-        "fact_type": fact.fact_type,
+        "fact_type": FactType(fact.fact_type),
         "value": fact.value_json,
-        "verification_state": fact.verification_state,
+        "verification_state": FactVerificationState(fact.verification_state),
         "provenance_id": provenance_id,
         "document_version_id": payload.document_version_id,
     }
 
 
-@router.get("/documents/{document_id}/versions/{version_id}/original")
+@router.get(
+    "/documents/{document_id}/versions/{version_id}/original",
+    response_class=Response,
+    responses={
+        200: {"content": {
+            media_type: {"schema": {"type": "string", "format": "binary"}}
+            for media_type in sorted(ALLOWED_MEDIA_TYPES - {"application/csv", "application/octet-stream"})
+        }},
+    },
+)
 def get_original_binary_document(
     document_id: str,
     version_id: str,
@@ -424,18 +514,22 @@ def get_original_binary_document(
         raise HTTPException(status_code=503, detail="EVIDENCE_STORAGE_UNAVAILABLE")
 
     try:
-        raw_bytes = storage.read_bytes(blob.storage_key)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"STORAGE_READ_FAILED: {exc}") from exc
+        raw_bytes = storage.read_verified_bytes(blob.storage_key, blob.content_hash, blob.byte_size)
+    except CandidateEvidenceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
 
     return Response(
         content=raw_bytes,
         media_type=blob.media_type,
-        headers={"Content-Disposition": f'attachment; filename="{version.original_filename}"'},
+        headers={"Content-Disposition": _artifact_disposition("attachment", version.original_filename)},
     )
 
 
-@router.get("/documents/{document_id}/versions/{version_id}/text-artifact")
+@router.get(
+    "/documents/{document_id}/versions/{version_id}/text-artifact",
+    response_class=Response,
+    responses={200: {"content": {"text/plain": {"schema": {"type": "string"}}}}},
+)
 def get_extracted_text_artifact(
     document_id: str,
     version_id: str,
@@ -459,13 +553,13 @@ def get_extracted_text_artifact(
         raise HTTPException(status_code=503, detail="EVIDENCE_STORAGE_UNAVAILABLE")
 
     try:
-        raw_bytes = storage.read_bytes(blob.storage_key)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"STORAGE_READ_FAILED: {exc}") from exc
+        raw_bytes = storage.read_verified_bytes(blob.storage_key, blob.content_hash, blob.byte_size)
+    except CandidateEvidenceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
 
     return Response(
         content=raw_bytes,
         media_type="text/plain; charset=utf-8",
-        headers={"Content-Disposition": f'inline; filename="{version.original_filename}.txt"'},
+        headers={"Content-Disposition": _artifact_disposition("inline", f"{version.original_filename}.txt")},
     )
 

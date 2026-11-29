@@ -377,6 +377,19 @@ class JobSource(Base):
     )
 
 
+class JobSourceRequestState(Base):
+    __tablename__ = "job_source_request_state"
+    __table_args__ = (
+        CheckConstraint("blocked_until >= 0", name="ck_job_source_request_state_blocked"),
+    )
+
+    source_name: Mapped[str] = mapped_column(
+        ForeignKey("job_sources.source_name", ondelete="RESTRICT"), primary_key=True,
+    )
+    request_times: Mapped[list[float]] = mapped_column(JSON, nullable=False)
+    blocked_until: Mapped[float] = mapped_column(Float, nullable=False)
+
+
 class EmployerSubscription(Base):
     __tablename__ = "employer_subscriptions"
     __table_args__ = (
@@ -387,7 +400,8 @@ class EmployerSubscription(Base):
         ),
         UniqueConstraint("source_name", "employer_handle", name="uq_employer_subscriptions_identity"),
         CheckConstraint(
-            "employer_handle ~ '^[a-z0-9][a-z0-9_-]{0,127}$' AND employer_handle NOT IN ('.', '..')",
+            "employer_handle ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' "
+            "AND (source_name = 'ashby' OR employer_handle = lower(employer_handle))",
             name="ck_subscriptions_handle_format",
         ),
         CheckConstraint(
@@ -542,6 +556,28 @@ class JobPosting(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     last_seen_run_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    compensation_provenance: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class InterviewAttempt(Base):
+    __tablename__ = "interview_attempts"
+    __table_args__ = (
+        CheckConstraint("duration_seconds BETWEEN 0 AND 86400", name="ck_interview_duration"),
+        Index("ix_interview_attempts_created_at", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    question_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    question_text: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(String(16), nullable=False)
+    role: Mapped[str] = mapped_column(String(128), nullable=False)
+    job_posting_id: Mapped[str | None] = mapped_column(
+        ForeignKey("job_postings.id", ondelete="SET NULL")
+    )
+    candidate_answer: Mapped[str] = mapped_column(Text, nullable=False)
+    evaluation: Mapped[dict] = mapped_column(JSON, nullable=False)
+    duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class JobPostingSnapshot(Base):
@@ -692,6 +728,7 @@ class CandidateProfile(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default="default")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     headline: Mapped[str] = mapped_column(String(500), nullable=False, default="")
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -708,6 +745,17 @@ class CandidateProfile(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class CandidateProfileRevision(Base):
+    __tablename__ = "candidate_profile_revisions"
+
+    profile_id: Mapped[str] = mapped_column(
+        ForeignKey("candidate_profiles.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class AnswerBankItem(Base):
@@ -750,6 +798,9 @@ class UserSettingsModel(Base):
     dry_run_simulation_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     ai_provider_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="OFFLINE_MOCK")
     ai_budget_limit_usd: Mapped[float] = mapped_column(Float, nullable=False, default=5.0)
+    allow_broadened_roles: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.text("false")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -758,8 +809,33 @@ class UserSettingsModel(Base):
     )
 
 
+class AiSpendApproval(Base):
+    __tablename__ = "ai_spend_approvals"
+    __table_args__ = (
+        CheckConstraint("approved_micros >= 0", name="ck_ai_spend_approved_amount"),
+        CheckConstraint(
+            "reserved_micros IS NULL OR (reserved_micros >= 0 AND reserved_micros <= approved_micros)",
+            name="ck_ai_spend_reserved_amount",
+        ),
+        CheckConstraint(
+            "settled_micros IS NULL OR (reserved_micros IS NOT NULL AND settled_micros >= 0)",
+            name="ck_ai_spend_settled_amount",
+        ),
+    )
+
+    token_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    task: Mapped[str] = mapped_column(String(128), nullable=False)
+    approved_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reserved_micros: Mapped[int | None] = mapped_column(BigInteger)
+    settled_micros: Mapped[int | None] = mapped_column(BigInteger)
+
+
 class SubmissionPlanModel(Base):
     __tablename__ = "submission_plans"
+    review_evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_submission_plans"),
         ForeignKeyConstraint(
@@ -829,7 +905,7 @@ class ApplicationAttempt(Base):
     outcome: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING", server_default="PENDING")
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
-    simulated_receipt: Mapped[str | None] = mapped_column(String(128))
+    simulated_receipt: Mapped[str | None] = mapped_column(Text)
     metadata_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

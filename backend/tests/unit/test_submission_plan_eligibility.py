@@ -2,17 +2,14 @@
 
 import pytest
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
+from backend.tests.trusted_compensation_fixtures import seed_trusted_compensation
 from fastapi.testclient import TestClient
 
 from backend.app.db.models import (
     AnswerBankItem,
     CandidateProfile,
-    CompensationAssessment,
-    CompensationPreference,
     EmployerSubscription,
     JobPosting,
     JobPostingSnapshot,
@@ -24,20 +21,10 @@ from backend.app.main import create_app
 from backend.app.api.dependencies import get_session
 
 
-from alembic import command
-from alembic.config import Config
 
 @pytest.fixture
 def test_db():
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
 
     session_factory = sessionmaker(bind=engine)
     with session_factory() as session:
@@ -103,23 +90,7 @@ def test_submission_plan_unverified_compensation_is_ineligible(test_db: Session)
 
 
 def test_submission_plan_verified_compensation_meets_threshold(test_db: Session):
-    # Add verified compensation meeting threshold
-    assess = CompensationAssessment(
-        id="assess-1",
-        job_reference="job-1",
-        reported_status="PAID",
-        evidence_verification_state="VERIFIED",
-        source_period="YEAR",
-        source_amount=Decimal("150000.00"),
-        threshold_amount=Decimal("100000.00"),
-        threshold_currency="INR",
-        threshold_period="YEAR",
-        threshold_version=1,
-        outcome="MEETS_THRESHOLD",
-        reason_code="EXACT_AMOUNT_MEETS_THRESHOLD",
-        explanation="Verified annual compensation meets minimum preference",
-    )
-    test_db.add(assess)
+    seed_trusted_compensation(test_db, "job-1", amount=150_000)
     test_db.commit()
 
     app = create_app()

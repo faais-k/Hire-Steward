@@ -526,11 +526,11 @@ def parse_csv(content_bytes: bytes, filename: str = "document.csv") -> ParsedDoc
         raise DocumentParserError(f"Malformed CSV content: {exc}", code="INVALID_CSV") from exc
 
     # 3. Clean and bound rows
-    non_empty_rows: list[list[str]] = []
-    for r in all_raw_rows:
+    non_empty_rows: list[tuple[int, list[str]]] = []
+    for record_number, r in enumerate(all_raw_rows, 1):
         cleaned_row = [re.sub(r"[\r\n]+", " ", c).strip()[:MAX_CELL_LENGTH] for c in r[:MAX_CSV_COLUMNS]]
         if any(cleaned_row):
-            non_empty_rows.append(cleaned_row)
+            non_empty_rows.append((record_number, cleaned_row))
         if len(non_empty_rows) >= MAX_CSV_ROWS:
             break
 
@@ -538,12 +538,12 @@ def parse_csv(content_bytes: bytes, filename: str = "document.csv") -> ParsedDoc
         raise DocumentParserError("CSV document contains no tabular data", code="EMPTY_DOCUMENT")
 
     # 4. Resolve column headers
-    raw_headers = non_empty_rows[0]
+    header_number, raw_headers = non_empty_rows[0]
     columns: list[str] = [
         raw_headers[i] if raw_headers[i] else f"Col_{i+1}"
         for i in range(len(raw_headers))
     ]
-    max_cols = max(len(r) for r in non_empty_rows)
+    max_cols = max(len(r) for _, r in non_empty_rows)
     if max_cols > len(columns):
         columns.extend([f"Col_{i+1}" for i in range(len(columns), max_cols)])
 
@@ -570,17 +570,20 @@ def parse_csv(content_bytes: bytes, filename: str = "document.csv") -> ParsedDoc
     )
 
     for col_idx, col_name in enumerate(columns):
+        if col_idx >= len(raw_headers) or not raw_headers[col_idx]:
+            continue
         col_start_in_row = sum(len(columns[k]) + 3 for k in range(col_idx))
         col_end_in_row = col_start_in_row + len(col_name)
         cell_start_char = row_start_char + col_start_in_row
         cell_end_char = row_start_char + col_end_in_row
         col_letter = _col_idx_to_letters(col_idx)
-        coord = f"{col_letter}1"
+        coord = f"{col_letter}{header_number}"
         b_start = len(full_text[:cell_start_char].encode("utf-8"))
         b_end = len(full_text[:cell_end_char].encode("utf-8"))
         provenance_cells.append({
-            "row": 1,
-            "row_index": 1,
+            "row": header_number,
+            "row_index": header_number,
+            "column_index": col_idx + 1,
             "column": col_letter,
             "column_header": col_name,
             "coordinate": coord,
@@ -593,7 +596,7 @@ def parse_csv(content_bytes: bytes, filename: str = "document.csv") -> ParsedDoc
         })
 
     # 6. Data rows (Row 2, 3, ...)
-    for row_idx, row_cells in enumerate(non_empty_rows[1:], start=2):
+    for row_idx, row_cells in non_empty_rows[1:]:
         row_items: list[tuple[int, str, str]] = []
         for col_idx in range(max(len(columns), len(row_cells))):
             col_header = columns[col_idx] if col_idx < len(columns) else f"Col_{col_idx+1}"
@@ -642,6 +645,7 @@ def parse_csv(content_bytes: bytes, filename: str = "document.csv") -> ParsedDoc
             provenance_cells.append({
                 "row": row_idx,
                 "row_index": row_idx,
+                "column_index": col_idx + 1,
                 "column": col_letter,
                 "column_header": col_header,
                 "coordinate": coord,
@@ -780,7 +784,7 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
             except Exception as exc:
                 raise DocumentParserError(f"Invalid sharedStrings XML in XLSX: {exc}", code="INVALID_XLSX_XML") from exc
 
-        # 2. Discover worksheets via workbook.xml + rels, or fallback
+        # 2. Resolve worksheet identities from workbook metadata.
         sheet_targets: list[tuple[str, str]] = []  # (display_name, zip_path)
         if "xl/workbook.xml" in namelist and "xl/_rels/workbook.xml.rels" in namelist:
             try:
@@ -803,22 +807,19 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
                 for sheet_elem in wb_root.iter():
                     stag = sheet_elem.tag.split("}")[-1] if "}" in sheet_elem.tag else sheet_elem.tag
                     if stag == "sheet":
-                        name = sheet_elem.attrib.get("name", "Sheet")
+                        name = sheet_elem.attrib.get("name", "")
+                        if not name.strip():
+                            raise DocumentParserError("Worksheet name is missing", code="INVALID_XLSX")
                         rid = ""
                         for attr_name, attr_val in sheet_elem.attrib.items():
                             if attr_name.endswith("id"):
                                 rid = attr_val
                                 break
-                        if rid and rid in rid_to_target and rid_to_target[rid] in namelist:
-                            sheet_targets.append((name, rid_to_target[rid]))
-            except Exception:
-                sheet_targets = []
-
-        if not sheet_targets:
-            ws_files = [n for n in namelist if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)]
-            ws_files.sort(key=lambda s: int(re.search(r"\d+", s).group(0)) if re.search(r"\d+", s) else s)
-            for idx, wf in enumerate(ws_files, 1):
-                sheet_targets.append((f"Sheet{idx}", wf))
+                        if rid not in rid_to_target or rid_to_target[rid] not in namelist:
+                            raise DocumentParserError("Worksheet relationship is missing", code="INVALID_XLSX")
+                        sheet_targets.append((name, rid_to_target[rid]))
+            except ET.ParseError as exc:
+                raise DocumentParserError("Invalid workbook metadata", code="INVALID_XLSX_XML") from exc
 
         if not sheet_targets:
             raise DocumentParserError("No worksheets found in XLSX archive", code="INVALID_XLSX")
@@ -921,6 +922,8 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
                         v_start = cur_hdr_char
                         v_end = cur_hdr_char + len(h_name)
                         cur_hdr_char = v_end
+                        if h_idx not in hdr_map:
+                            continue
                         col_letter = _col_idx_to_letters(h_idx)
                         coord = f"{col_letter}{current_row_num}"
                         c_info = {
@@ -1017,8 +1020,9 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
                 c_byte_start = len(full_text[:c_char_start].encode("utf-8"))
                 c_byte_end = len(full_text[:c_char_end].encode("utf-8"))
                 provenance_cells.append({
-                    "sheet": meta.get("sheet", "Sheet"),
+                    "sheet": meta["sheet"],
                     "row": c_info["row"],
+                    "column_index": c_info["col_idx"] + 1,
                     "column": c_info["col_letter"],
                     "coordinate": c_info["coordinate"],
                     "value": c_info["value"],

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useLayoutEffect, useRef } from 'react';
 import { api } from './api/client';
 import type { JobPosting, TrackedApplication } from './types';
 import { Sidebar } from './components/Sidebar';
@@ -19,6 +19,7 @@ import { SettingsView } from './views/SettingsView';
 import { PortabilityView } from './views/PortabilityView';
 import { ActivityView } from './views/ActivityView';
 import { SystemView } from './views/SystemView';
+import { InterviewView } from './views/InterviewView';
 
 export const App: React.FC = () => {
   const [currentView, setCurrentView] = useState<string>('overview');
@@ -26,16 +27,50 @@ export const App: React.FC = () => {
   const [isAddJobOpen, setIsAddJobOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isSeeding, setIsSeeding] = useState(false);
+  const [demoAvailable, setDemoAvailable] = useState(false);
 
   const [jobs, setJobs] = useState<JobPosting[]>([]);
+  const [opportunitiesCount, setOpportunitiesCount] = useState(0);
   const [trackedApplications, setTrackedApplications] = useState<TrackedApplication[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [lastIntakeId, setLastIntakeId] = useState<string | null>(null);
 
   const [factsCount, setFactsCount] = useState(0);
   const [profileScore, setProfileScore] = useState(0);
   const [answersCount, setAnswersCount] = useState(0);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const mainContent = useRef<HTMLDivElement>(null);
+  const previousView = useRef(currentView);
+  const activeViewId = currentView === 'opportunities' ? 'workbench-view' : `${currentView}-view`;
+
+  const focusActiveView = useCallback(() => {
+    const view = document.getElementById(activeViewId);
+    if (!view) return;
+    view.tabIndex = -1;
+    if (mainContent.current) mainContent.current.scrollTop = 0;
+    view.focus({ preventScroll: true });
+  }, [activeViewId]);
+
+  const closeSidebar = useCallback(() => {
+    if (mainContent.current) mainContent.current.inert = false;
+    setIsSidebarOpen(false);
+    document.getElementById('mobile-menu-btn')?.focus();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (mainContent.current) mainContent.current.inert = isSidebarOpen;
+    if (isSidebarOpen) document.getElementById('sidebar-close-btn')?.focus();
+  }, [isSidebarOpen]);
+
+  useEffect(() => {
+    const mobile = window.matchMedia?.('(max-width: 900px)');
+    const handleLayoutChange = (event: MediaQueryListEvent) => {
+      if (!event.matches) setIsSidebarOpen(false);
+    };
+    mobile?.addEventListener('change', handleLayoutChange);
+    return () => mobile?.removeEventListener('change', handleLayoutChange);
+  }, []);
 
   const showToast = useCallback((text: string, type: 'info' | 'success' | 'error' | 'warning' = 'info') => {
     const id = Math.random().toString(36).substring(2, 9);
@@ -49,13 +84,15 @@ export const App: React.FC = () => {
     try {
       const data = await api.getJobs();
       setJobs(data.items || []);
-      if (!selectedJobId && data.items?.length > 0) {
-        setSelectedJobId(data.items[0].id);
+      setOpportunitiesCount(data.total);
+      setDemoAvailable(data.demo_fixtures_available === true);
+      if (data.items?.length > 0) {
+        setSelectedJobId((current) => current ?? data.items[0].id);
       }
     } catch {
       // ignore
     }
-  }, [selectedJobId]);
+  }, []);
 
   const loadApplications = useCallback(async () => {
     try {
@@ -77,18 +114,20 @@ export const App: React.FC = () => {
     }).catch(() => {});
   }, [loadJobs, loadApplications]);
 
-  // Scroll to top and focus main container when switching views
+  // Keep the initial Tab stop available, then announce view changes by moving focus.
   useEffect(() => {
-    const mainEl = document.getElementById('main-content');
-    if (mainEl) {
-      mainEl.scrollTop = 0;
-      mainEl.focus({ preventScroll: true });
-    }
-  }, [currentView]);
+    if (previousView.current === currentView) return;
+    previousView.current = currentView;
+    if (document.activeElement?.id !== 'search-input') focusActiveView();
+  }, [currentView, focusActiveView]);
 
-  // Keyboard shortcut listener (Ctrl+K search, Escape modals)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('dialog[open]')) return;
+      if (isSidebarOpen) {
+        if (e.key === 'Escape') closeSidebar();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         const searchEl = document.getElementById('search-input') as HTMLInputElement | null;
@@ -96,17 +135,11 @@ export const App: React.FC = () => {
           searchEl.focus();
           searchEl.select();
         }
-        return;
-      }
-      if (e.key === 'Escape') {
-        setIsAddJobOpen(false);
-        setIsSidebarOpen(false);
-        return;
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [closeSidebar, isSidebarOpen]);
 
   const handleSeedFixtures = async () => {
     setIsSeeding(true);
@@ -122,15 +155,14 @@ export const App: React.FC = () => {
   };
 
   const handleCreateJob = async (jobData: Partial<JobPosting>) => {
-    try {
-      const created = await api.createJob(jobData);
-      showToast(`Job "${created.title}" added to workbench!`, 'success');
-      await loadJobs();
-      setSelectedJobId(created.id);
-      setCurrentView('opportunities');
-    } catch (err: unknown) {
-      showToast(err instanceof Error ? err.message : 'Failed to create job', 'error');
-    }
+    const created = await api.createJob(jobData);
+    showToast(`Job "${created.title}" added to workbench!`, 'success');
+    await loadJobs();
+    setJobs((current) => current.some((job) => job.id === created.id) ? current : [created, ...current]);
+    setSelectedJobId(created.id);
+    setSearchQuery('');
+    setLastIntakeId(created.id);
+    setCurrentView('opportunities');
   };
 
   const handleTrackJob = async (jobId: string) => {
@@ -155,25 +187,40 @@ export const App: React.FC = () => {
 
   return (
     <div className="app">
+      <a className="skip-link" href={`#${activeViewId}`} onClick={(event) => {
+        event.preventDefault();
+        focusActiveView();
+      }}>Skip to main content</a>
+
       <Sidebar
         currentView={currentView}
-        onSelectView={setCurrentView}
+        onSelectView={(view) => {
+          setIsSidebarOpen(false);
+          if (view === currentView && isSidebarOpen) {
+            if (mainContent.current) mainContent.current.inert = false;
+            focusActiveView();
+          }
+          setCurrentView(view);
+        }}
         isOpen={isSidebarOpen}
-        onClose={() => setIsSidebarOpen(false)}
-        opportunitiesCount={jobs.length}
+        onClose={closeSidebar}
+        opportunitiesCount={opportunitiesCount}
         pipelineCount={trackedApplications.length}
         evidenceCount={factsCount}
         profileScore={profileScore}
         answersCount={answersCount}
       />
 
-      <div className="main-content" id="main-content" tabIndex={-1}>
+      <div className="main-content" id="main-content" ref={mainContent}>
         <Topbar
-          onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
+          onToggleSidebar={() => setIsSidebarOpen(true)}
           isSidebarOpen={isSidebarOpen}
           searchQuery={searchQuery}
-          onSearchChange={setSearchQuery}
-          onSeedFixtures={handleSeedFixtures}
+          onSearchChange={(query) => {
+            setSearchQuery(query);
+            if (query.trim()) setCurrentView('opportunities');
+          }}
+          onSeedFixtures={demoAvailable ? handleSeedFixtures : undefined}
           onOpenAddJobModal={() => setIsAddJobOpen(true)}
           isSeeding={isSeeding}
         />
@@ -182,7 +229,7 @@ export const App: React.FC = () => {
         <div className="view-wrapper" style={{ display: currentView === 'overview' ? 'block' : 'none' }}>
           <OverviewView
             onNavigate={setCurrentView}
-            opportunitiesCount={jobs.length}
+            opportunitiesCount={opportunitiesCount}
             pipelineCount={trackedApplications.length}
             factsCount={factsCount}
             profileScore={profileScore}
@@ -190,8 +237,9 @@ export const App: React.FC = () => {
         </div>
 
         {/* View 2: Opportunities Workbench */}
-        <div className="view-wrapper" style={{ display: currentView === 'opportunities' ? 'flex' : 'none', flex: 1, minHeight: 0, overflow: 'hidden' }}>
+        <div className="view-wrapper" style={{ display: currentView === 'opportunities' ? 'flex' : 'none', flex: 1, minHeight: 0 }}>
           <OpportunitiesView
+            key={lastIntakeId}
             jobs={jobs}
             trackedApplications={trackedApplications}
             selectedJobId={selectedJobId}
@@ -220,6 +268,7 @@ export const App: React.FC = () => {
             jobs={jobs}
             selectedJobId={selectedJobId}
             onSelectJob={setSelectedJobId}
+            applications={trackedApplications}
           />
         </div>
 
@@ -235,17 +284,17 @@ export const App: React.FC = () => {
 
         {/* View 7: Answer Bank */}
         <div className="view-wrapper" style={{ display: currentView === 'answers' ? 'block' : 'none' }}>
-          <AnswersView onAnswersUpdated={setAnswersCount} />
+          <AnswersView isActive={currentView === 'answers'} onAnswersUpdated={setAnswersCount} />
         </div>
 
         {/* View 8: Source Registry */}
         <div className="view-wrapper" style={{ display: currentView === 'sources' ? 'block' : 'none' }}>
-          <SourcesView />
+          <SourcesView onDiscoveryChanged={loadJobs} />
         </div>
 
         {/* View 9: AI & Usage */}
         <div className="view-wrapper" style={{ display: currentView === 'ai' ? 'block' : 'none' }}>
-          <AiView />
+          <AiView isActive={currentView === 'ai'} />
         </div>
 
         {/* View 10: Settings & Policy */}
@@ -266,6 +315,19 @@ export const App: React.FC = () => {
         {/* View 13: System Health */}
         <div className="view-wrapper" style={{ display: currentView === 'system' ? 'block' : 'none' }}>
           <SystemView />
+        </div>
+
+        {/* View 14: Interview Preparation & Simulator */}
+        <div className="view-wrapper" style={{ display: currentView === 'interview' ? 'block' : 'none' }}>
+          <InterviewView
+            jobs={jobs}
+            selectedJobId={selectedJobId}
+            onSelectJob={setSelectedJobId}
+            onSaveToAnswerBank={async (item) => {
+              await api.createAnswer(item);
+              setAnswersCount((count) => count + 1);
+            }}
+          />
         </div>
       </div>
 

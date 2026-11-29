@@ -10,15 +10,12 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 def local_headers() -> dict[str, str]:
@@ -27,15 +24,7 @@ def local_headers() -> dict[str, str]:
 
 @pytest.fixture
 def api_client(tmp_path: Path):
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = Path(tempfile.gettempdir()) / "hire-steward-intake-tests" / uuid4().hex
@@ -229,6 +218,22 @@ def test_job_intake_validation_and_url_boundary_rejection(api_client: TestClient
     assert "INVALID_WORKPLACE_TYPE" in res_bad_wp.text
 
 
+@pytest.mark.parametrize("url", [
+    "http://localhost/jobs",
+    "https://127.0.0.1/jobs",
+    "https://[::1]/jobs",
+    "https://192.168.1.4/jobs",
+])
+def test_job_intake_rejects_local_reference_addresses(api_client: TestClient, url: str) -> None:
+    response = api_client.post(
+        "/api/v1/jobs/intake",
+        json={"title": "Backend Engineer", "description": "Develop and maintain database-backed applications.", "url": url},
+        headers=local_headers(),
+    )
+    assert response.status_code == 422
+    assert "LOCAL_REFERENCE_URL" in response.json()["detail"]
+
+
 def test_job_intake_strictly_offline_zero_sockets(api_client: TestClient) -> None:
     """Verify that job intake, listing, viewing, and drafting never make external network calls."""
     real_getaddrinfo = socket.getaddrinfo
@@ -318,8 +323,8 @@ def test_job_intake_transaction_rollback_on_failure(api_client: TestClient) -> N
 
     with patch("backend.app.api.routes.job_discovery.evaluate_job_posting_match", side_effect=RuntimeError("Simulated matching failure")):
         res = api_client.post("/api/v1/jobs/intake", json=payload, headers=local_headers())
-        assert res.status_code == 422
-        assert "Simulated matching failure" in res.text
+        assert res.status_code == 500
+        assert res.json() == {"detail": "JOB_INTAKE_FAILED"}
 
     # Verify that listing jobs does not return the failed posting
     list_res = api_client.get("/api/v1/jobs", headers=local_headers())

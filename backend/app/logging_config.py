@@ -9,9 +9,10 @@ Guarantees:
 from __future__ import annotations
 
 import contextvars
+from datetime import datetime, timezone
+import json
 import logging
 import re
-from typing import Any
 
 # Context variable for request correlation ID
 correlation_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -20,6 +21,8 @@ correlation_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar(
 
 # Regex patterns for sensitive credentials and contact PII
 SECRET_PATTERNS = [
+    re.compile(r"\b(?:gsk_|AIza)[a-zA-Z0-9_\-]{20,}", re.IGNORECASE),
+    re.compile(r"""\b(?:postgres(?:ql)?(?:\+[a-z0-9_]+)?|rediss?)://[^\s'"<>]+""", re.IGNORECASE),
     re.compile(r"sk-[a-zA-Z0-9_\-]{20,}", re.IGNORECASE),
     re.compile(r"Bearer\s+[a-zA-Z0-9_\-\.]{20,}", re.IGNORECASE),
     re.compile(r"HIRE_STEWARD_[A-Z0-9_]+=[^\s]+", re.IGNORECASE),
@@ -32,6 +35,14 @@ PII_PATTERNS = [
 ]
 
 
+def _redact_text(value: str) -> str:
+    for pattern in SECRET_PATTERNS:
+        value = pattern.sub("[REDACTED_SECRET]", value)
+    for pattern in PII_PATTERNS:
+        value = pattern.sub("[REDACTED_PII]", value)
+    return value
+
+
 class RedactingFormatter(logging.Formatter):
     """Custom formatter redacting secrets, API keys, and personal candidate contact info."""
 
@@ -41,27 +52,25 @@ class RedactingFormatter(logging.Formatter):
         if not hasattr(record, "correlation_id") or not record.correlation_id:
             record.correlation_id = cid or "-"
 
-        original_msg = super().format(record)
-        redacted = original_msg
+        return _redact_text(super().format(record))
 
-        # Redact secrets
-        for pattern in SECRET_PATTERNS:
-            redacted = pattern.sub("[REDACTED_SECRET]", redacted)
 
-        # Redact candidate contact PII
-        for pattern in PII_PATTERNS:
-            redacted = pattern.sub("[REDACTED_PII]", redacted)
-
-        return redacted
+class JsonLogFormatter(RedactingFormatter):
+    def format(self, record: logging.LogRecord) -> str:
+        message = super().format(record)
+        return json.dumps({
+            "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "correlation_id": _redact_text(str(record.correlation_id)),
+            "message": message,
+        })
 
 
 def configure_logging(level: int = logging.INFO) -> None:
     """Configure root logger with redacting formatter and correlation tracking."""
     handler = logging.StreamHandler()
-    formatter = RedactingFormatter(
-        "[%(asctime)s] [%(correlation_id)s] [%(levelname)s] [%(name)s]: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    formatter = JsonLogFormatter()
     handler.setFormatter(formatter)
 
     root_logger = logging.getLogger()

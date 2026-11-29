@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { flushSync } from 'react-dom';
 import { api } from '../api/client';
 import type {
   CandidateProfile,
@@ -35,103 +34,53 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   const [isSaving, setIsSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const calculateScore = (
-    n: string,
-    h: string,
-    s: string,
-    em: string,
-    ex: CandidateExperience[],
-    ed: CandidateEducation[],
-    sk: string
-  ): number => {
-    let score = 0;
-    if (n.trim()) score += 15;
-    if (h.trim()) score += 15;
-    if (s.trim()) score += 15;
-    if (em.trim()) score += 15;
-    if (ex.length > 0) score += 15;
-    if (ed.length > 0) score += 15;
-    if (sk.trim()) score += 10;
-    return Math.min(100, score);
-  };
+  const [loadedProfile, setLoadedProfile] = useState<CandidateProfile | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
-    api.getProfile()
-      .then((p) => {
-        if (p) {
-          const prof = (p as any).profile || p;
-          const contact = prof.contact_info || {};
-
-          const loadedName = prof.name || prof.full_name || p.full_name || '';
-          const loadedHeadline = prof.headline || p.headline || '';
-          const loadedSummary = prof.summary || p.summary || '';
-          const loadedEmail = contact.email || prof.contact_email || p.contact_email || prof.email || '';
-          const loadedPhone = contact.phone || prof.phone || p.phone || '';
-          const loadedLocation = contact.location || prof.location || p.location || '';
-          const loadedLinkedin = contact.linkedin || contact.linkedin_url || prof.linkedin_url || p.linkedin_url || '';
-          const loadedGithub = contact.github || contact.github_url || prof.github_url || p.github_url || '';
-          const loadedPortfolio = contact.portfolio || contact.portfolio_url || prof.portfolio_url || p.portfolio_url || '';
-
-          const rawSkills = prof.skills_flat || prof.skills || p.skills || [];
-          const skillsList: string[] = rawSkills.map((s: any) =>
-            typeof s === 'string' ? s : s?.name || ''
-          ).filter(Boolean);
-          const loadedSkills = skillsList.join(', ');
-
-          const rawLangs = contact.languages || prof.languages || p.languages || [];
-          const loadedLangs = Array.isArray(rawLangs) ? rawLangs.join(', ') : String(rawLangs || '');
-
-          const loadedExps: CandidateExperience[] = prof.employment || prof.experiences || p.experiences || [];
-          const loadedEdus: CandidateEducation[] = prof.education || prof.educations || p.educations || [];
-          const loadedProjs: CandidateProject[] = prof.projects || p.projects || [];
-          const loadedCerts: CandidateCertification[] = prof.certifications || p.certifications || [];
-
-          setName(loadedName);
-          setHeadline(loadedHeadline);
-          setSummary(loadedSummary);
-          setEmail(loadedEmail);
-          setPhone(loadedPhone);
-          setLocation(loadedLocation);
-          setLinkedin(loadedLinkedin);
-          setGithub(loadedGithub);
-          setPortfolio(loadedPortfolio);
-          setSkills(loadedSkills);
-          setLanguages(loadedLangs);
-          setExperiences(loadedExps);
-          setEducations(loadedEdus);
-          setProjects(loadedProjs);
-          setCertifications(loadedCerts);
-
-          const pct = p.completeness?.percentage ?? calculateScore(
-            loadedName,
-            loadedHeadline,
-            loadedSummary,
-            loadedEmail,
-            loadedExps,
-            loadedEdus,
-            loadedSkills
-          );
-          setCompletenessPct(pct);
-          onProfileUpdated(pct);
-        }
-      })
-      .catch(() => {});
-  }, [onProfileUpdated]);
+    let active = true;
+    setLoadError(false);
+    api.getProfile().then((profile) => {
+      if (!active) return;
+      const contact = profile.contact_info ?? {};
+      setName(profile.name ?? profile.full_name ?? '');
+      setHeadline(profile.headline ?? '');
+      setSummary(profile.summary ?? '');
+      setEmail(contact.email ?? profile.contact_email ?? profile.email ?? '');
+      setPhone(contact.phone ?? profile.phone ?? '');
+      setLocation(contact.location ?? profile.location ?? '');
+      setLinkedin(contact.linkedin ?? profile.linkedin_url ?? '');
+      setGithub(contact.github ?? profile.github_url ?? '');
+      setPortfolio(contact.portfolio ?? profile.portfolio_url ?? '');
+      setSkills((profile.skills ?? []).map((skill) => typeof skill === 'string' ? skill : skill.name).join(', '));
+      setLanguages((contact.languages ?? profile.languages ?? []).join(', '));
+      setExperiences(profile.employment ?? profile.experiences ?? []);
+      setEducations(profile.education ?? profile.educations ?? []);
+      setProjects(profile.projects ?? []);
+      setCertifications(profile.certifications ?? []);
+      const percentage = profile.completeness?.percentage ?? 0;
+      setCompletenessPct(percentage);
+      onProfileUpdated(percentage);
+      setLoadedProfile(profile);
+    }).catch(() => {
+      if (active) setLoadError(true);
+    });
+    return () => { active = false; };
+  }, [onProfileUpdated, loadAttempt]);
 
   const handleAddExp = () => {
-    flushSync(() => {
-      setExperiences((prev) => [
-        ...prev,
-        {
-          company: '',
-          role: '',
-          location: '',
-          start_date: '',
-          end_date: '',
-          description: '',
-        },
-      ]);
-    });
+    setExperiences((prev) => [
+      ...prev,
+      {
+        company: '',
+        role: '',
+        location: '',
+        start_date: '',
+        end_date: '',
+        description: '',
+      },
+    ]);
   };
 
   const handleUpdateExp = (index: number, field: keyof CandidateExperience, value: string) => {
@@ -147,18 +96,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   };
 
   const handleAddEdu = () => {
-    flushSync(() => {
-      setEducations((prev) => [
-        ...prev,
-        {
-          institution: '',
-          degree: '',
-          field_of_study: '',
-          start_year: '',
-          end_year: '',
-        },
-      ]);
-    });
+    setEducations((prev) => [
+      ...prev,
+      {
+        institution: '',
+        degree: '',
+        field_of_study: '',
+        start_year: '',
+        end_year: '',
+      },
+    ]);
   };
 
   const handleUpdateEdu = (index: number, field: keyof CandidateEducation, value: string) => {
@@ -174,17 +121,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   };
 
   const handleAddProj = () => {
-    flushSync(() => {
-      setProjects((prev) => [
-        ...prev,
-        {
-          title: '',
-          role: '',
-          url: '',
-          description: '',
-        },
-      ]);
-    });
+    setProjects((prev) => [
+      ...prev,
+      {
+        title: '',
+        role: '',
+        url: '',
+        description: '',
+      },
+    ]);
   };
 
   const handleUpdateProj = (index: number, field: keyof CandidateProject, value: string) => {
@@ -200,16 +145,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   };
 
   const handleAddCert = () => {
-    flushSync(() => {
-      setCertifications((prev) => [
-        ...prev,
-        {
-          name: '',
-          issuer: '',
-          issue_date: '',
-        },
-      ]);
-    });
+    setCertifications((prev) => [
+      ...prev,
+      {
+        name: '',
+        issuer: '',
+        issue_date: '',
+      },
+    ]);
   };
 
   const handleUpdateCert = (index: number, field: keyof CandidateCertification, value: string) => {
@@ -226,139 +169,33 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!loadedProfile || isSaving) return;
     setIsSaving(true);
     setStatusMessage(null);
     try {
-      // Capture DOM values directly as fallback for test harnesses
-      const nameVal = (document.getElementById('prof-name') as HTMLInputElement)?.value ?? name;
-      const headlineVal = (document.getElementById('prof-headline') as HTMLInputElement)?.value ?? headline;
-      const summaryVal = (document.getElementById('prof-summary') as HTMLTextAreaElement)?.value ?? summary;
-      const emailVal = (document.getElementById('prof-email') as HTMLInputElement)?.value ?? email;
-      const phoneVal = (document.getElementById('prof-phone') as HTMLInputElement)?.value ?? phone;
-      const locationVal = (document.getElementById('prof-location') as HTMLInputElement)?.value ?? location;
-      const linkedinVal = (document.getElementById('prof-linkedin') as HTMLInputElement)?.value ?? linkedin;
-      const githubVal = (document.getElementById('prof-github') as HTMLInputElement)?.value ?? github;
-      const portfolioVal = (document.getElementById('prof-portfolio') as HTMLInputElement)?.value ?? portfolio;
-      const skillsStr = (document.getElementById('prof-skills') as HTMLInputElement)?.value ?? skills;
-      const languagesStr = (document.getElementById('prof-languages') as HTMLInputElement)?.value ?? languages;
-
-      // Extract experiences from DOM items if rendered, else state
-      const domExpItems = Array.from(document.querySelectorAll('.prof-exp-item'));
-      const expItems: CandidateExperience[] = domExpItems.length > 0
-        ? domExpItems.map((item) => ({
-            company: (item.querySelector('.prof-exp-company') as HTMLInputElement)?.value || '',
-            role: (item.querySelector('.prof-exp-role') as HTMLInputElement)?.value || '',
-            location: (item.querySelector('.prof-exp-loc') as HTMLInputElement)?.value || '',
-            start_date: (item.querySelector('.prof-exp-start') as HTMLInputElement)?.value || '',
-            end_date: (item.querySelector('.prof-exp-end') as HTMLInputElement)?.value || '',
-            description: (item.querySelector('.prof-exp-desc') as HTMLTextAreaElement)?.value || '',
-          }))
-        : experiences;
-
-      // Extract educations from DOM items if rendered, else state
-      const domEduItems = Array.from(document.querySelectorAll('.prof-edu-item'));
-      const eduItems: CandidateEducation[] = domEduItems.length > 0
-        ? domEduItems.map((item) => ({
-            institution: (item.querySelector('.prof-edu-inst') as HTMLInputElement)?.value || '',
-            degree: (item.querySelector('.prof-edu-deg') as HTMLInputElement)?.value || '',
-            field_of_study: (item.querySelector('.prof-edu-field') as HTMLInputElement)?.value || '',
-            start_year: (item.querySelector('.prof-edu-start') as HTMLInputElement)?.value || '',
-            end_year: (item.querySelector('.prof-edu-end') as HTMLInputElement)?.value || '',
-          }))
-        : educations;
-
-      // Extract projects from DOM items if rendered, else state
-      const domProjItems = Array.from(document.querySelectorAll('.prof-proj-item'));
-      const projItems: CandidateProject[] = domProjItems.length > 0
-        ? domProjItems.map((item) => ({
-            title: (item.querySelector('.prof-proj-title') as HTMLInputElement)?.value || '',
-            role: (item.querySelector('.prof-proj-role') as HTMLInputElement)?.value || '',
-            url: (item.querySelector('.prof-proj-url') as HTMLInputElement)?.value || '',
-            description: (item.querySelector('.prof-proj-desc') as HTMLTextAreaElement)?.value || '',
-          }))
-        : projects;
-
-      // Extract certifications from DOM items if rendered, else state
-      const domCertItems = Array.from(document.querySelectorAll('.prof-cert-item'));
-      const certItems: CandidateCertification[] = domCertItems.length > 0
-        ? domCertItems.map((item) => ({
-            name: (item.querySelector('.prof-cert-name') as HTMLInputElement)?.value || '',
-            issuer: (item.querySelector('.prof-cert-issuer') as HTMLInputElement)?.value || '',
-            issue_date: (item.querySelector('.prof-cert-date') as HTMLInputElement)?.value || '',
-          }))
-        : certifications;
-
-      const skillsArray = skillsStr.split(',').map((s) => s.trim()).filter(Boolean);
-      const languagesArray = languagesStr.split(',').map((l) => l.trim()).filter(Boolean);
-
-      const score = calculateScore(nameVal, headlineVal, summaryVal, emailVal, expItems, eduItems, skillsStr);
-
-      const profilePayload: Partial<CandidateProfile> = {
-        name: nameVal,
-        full_name: nameVal,
-        headline: headlineVal,
-        summary: summaryVal,
+      const existingSkills = loadedProfile.skills ?? [];
+      const skillNames = existingSkills.map((skill) => typeof skill === 'string' ? skill : skill.name);
+      const updated = await api.updateProfile({
+        name, headline, summary,
         contact_info: {
-          email: emailVal,
-          phone: phoneVal,
-          location: locationVal,
-          linkedin: linkedinVal,
-          github: githubVal,
-          portfolio: portfolioVal,
-          languages: languagesArray,
+          ...loadedProfile.contact_info,
+          email, phone, location, linkedin, github, portfolio,
+          languages: languages.split(',').map((value) => value.trim()).filter(Boolean),
         },
-        contact_email: emailVal,
-        email: emailVal,
-        phone: phoneVal,
-        location: locationVal,
-        linkedin_url: linkedinVal,
-        github_url: githubVal,
-        portfolio_url: portfolioVal,
-        skills: skillsArray.map((s) => ({ name: s })),
-        languages: languagesArray,
-        employment: expItems,
-        experiences: expItems,
-        education: eduItems,
-        educations: eduItems,
-        projects: projItems,
-        certifications: certItems,
-        completeness: {
-          score,
-          percentage: score,
-          is_complete: score >= 80,
-        },
-      };
-
-      const updated = await api.updateProfile(profilePayload);
-      const updatedPct = updated?.completeness?.percentage ?? score;
-
-      setName(nameVal);
-      setHeadline(headlineVal);
-      setSummary(summaryVal);
-      setEmail(emailVal);
-      setPhone(phoneVal);
-      setLocation(locationVal);
-      setLinkedin(linkedinVal);
-      setGithub(githubVal);
-      setPortfolio(portfolioVal);
-      setSkills(skillsStr);
-      setLanguages(languagesStr);
-      setExperiences(expItems);
-      setEducations(eduItems);
-      setProjects(projItems);
-      setCertifications(certItems);
-      setCompletenessPct(updatedPct);
-      onProfileUpdated(updatedPct);
-
-      const badge = document.getElementById('profile-completeness-badge');
-      if (badge) badge.textContent = `${updatedPct}% Complete`;
-      const fill = document.getElementById('profile-completeness-fill');
-      if (fill) fill.style.width = `${updatedPct}%`;
-
-      setStatusMessage({
-        type: 'success',
-        text: 'Candidate profile saved and verified successfully.',
+        employment: experiences, education: educations, projects, certifications,
+        ...(skills === skillNames.join(', ') ? {} : {
+          skills: skills.split(',').map((value) => value.trim()).filter(Boolean).map((value) => {
+            const match = existingSkills.find((skill) => typeof skill !== 'string' && skill.name === value);
+            return typeof match === 'object' ? match : { name: value };
+          }),
+        }),
       });
+      setLoadedProfile(updated);
+      if (updated.completeness?.percentage !== undefined) {
+        setCompletenessPct(updated.completeness.percentage);
+        onProfileUpdated(updated.completeness.percentage);
+      }
+      setStatusMessage({ type: 'success', text: 'Candidate profile saved.' });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Unknown error';
       setStatusMessage({
@@ -396,6 +233,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
 
         {statusMessage && (
           <div
+            role={statusMessage.type === 'error' ? 'alert' : 'status'}
             id="profile-status-alert"
             className={`alert ${statusMessage.type === 'success' ? 'alert-info' : 'alert-danger'}`}
             style={{
@@ -412,7 +250,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
           </div>
         )}
 
-        <form id="candidate-profile-form" onSubmit={handleSubmit}>
+        {loadError && <div role="alert" className="alert alert-danger">
+          Could not load your profile. <button type="button" className="btn-secondary" onClick={() => setLoadAttempt((value) => value + 1)}>Retry</button>
+        </div>}
+        {!loadedProfile && !loadError && <p role="status">Loading profile…</p>}
+        {loadedProfile && <form id="candidate-profile-form" onSubmit={handleSubmit}>
           <div className="form-section-title">Identity &amp; Summary</div>
           <div className="form-row" style={{ display: 'flex', gap: '16px' }}>
             <div className="form-group" style={{ flex: 1 }}>
@@ -788,10 +630,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
               disabled={isSaving}
               style={{ minWidth: '160px' }}
             >
-              {isSaving ? 'Saving Profile...' : 'Save & Verify Profile'}
+              {isSaving ? 'Saving Profile...' : 'Save profile'}
             </button>
           </div>
-        </form>
+        </form>}
       </div>
     </main>
   );

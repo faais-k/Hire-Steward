@@ -44,8 +44,14 @@ def require_local_same_origin(request: Request) -> None:
     if (
         host.hostname is None
         or host.hostname.lower() not in local_names
+        or host.username is not None
+        or host.password is not None
+        or host.path
+        or host.query
+        or host.fragment
         or origin.hostname is None
         or origin.hostname.lower() != host.hostname.lower()
+        or origin.scheme != request.url.scheme
         or origin.scheme not in {"http", "https"}
         or origin.username
         or origin.password
@@ -58,5 +64,7 @@ def require_local_same_origin(request: Request) -> None:
             raise HTTPException(status_code=403, detail="LOCAL_SAME_ORIGIN_REQUIRED")
 
     default_port = 443 if origin.scheme == "https" else 80
-    if (host_port or default_port) != (origin_port or default_port):
+    if (host_port if host_port is not None else default_port) != (
+        origin_port if origin_port is not None else default_port
+    ):
         raise HTTPException(status_code=403, detail="LOCAL_SAME_ORIGIN_REQUIRED")

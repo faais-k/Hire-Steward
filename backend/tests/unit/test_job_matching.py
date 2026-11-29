@@ -6,9 +6,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.db.models import (
     Base,
@@ -43,24 +41,13 @@ from backend.app.services.job_matching import (
     evaluate_job_posting_match,
     load_candidate_evidence,
 )
-
-
-from alembic import command
-from alembic.config import Config
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 @pytest.fixture
 def sqlite_session() -> Session:
     """In-memory SQLite session with full schema upgraded via Alembic migrations."""
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    engine = create_migrated_sqlite_engine()
 
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     session = session_factory()

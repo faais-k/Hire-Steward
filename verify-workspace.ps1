@@ -2,7 +2,7 @@
 .SYNOPSIS
     Performs comprehensive verification of the Hire-Steward personal workspace.
 .DESCRIPTION
-    Audits Docker container health, PostgreSQL database reachability, Alembic
+    Audits Docker health and uses the running app to verify PostgreSQL reachability, Alembic
     revision head, dedicated evidence storage accessibility, loopback binding,
     application health, and zero-spend AI provider configurations.
 #>
@@ -12,6 +12,13 @@ param(
     [string]$BaseUrl = "http://127.0.0.1:8000"
 )
 
+$target = $null
+if (-not [Uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$target) -or
+    $target.Scheme -ne "http" -or $target.Host -ne "127.0.0.1" -or
+    $target.UserInfo -or $target.AbsolutePath -ne "/" -or $target.Query -or $target.Fragment) {
+    throw "BaseUrl must be an HTTP origin on 127.0.0.1."
+}
+$BaseUrl = $target.GetLeftPart([UriPartial]::Authority)
 $ErrorActionPreference = "Continue"
 
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -52,68 +59,11 @@ try {
 } catch {}
 Report-Check "PostgreSQL container healthy" $containerHealthy "Container: autonomous-job-search-agent-db-1"
 
-# 3. Workspace Database Reachability & Migration
-$dbPassed = $false
-$dbDetail = ""
-try {
-    $checkCmd = @"
-import psycopg
-url = 'postgresql://jobpilot:local_dev_only@127.0.0.1:5432/jobpilot_workspace'
-try:
-    with psycopg.connect(url) as conn:
-        with conn.cursor() as cur:
-            cur.execute('SELECT version_num FROM alembic_version;')
-            v = cur.fetchone()[0]
-            print(f'VERSION:{v}')
-except Exception as e:
-    print(f'ERROR:{e}')
-"@
-    $res = uv run python -c $checkCmd 2>&1
-    if ($res -match "VERSION:(.*)") {
-        $ver = $matches[1].Trim()
-        if ($ver -eq "0010_background_tasks") {
-            $dbPassed = $true
-            $dbDetail = "Head version: $ver"
-        } else {
-            $dbDetail = "Unexpected migration version: $ver"
-        }
-    } else {
-        $dbDetail = $res
-    }
-} catch {
-    $dbDetail = $_.ToString()
-}
-Report-Check "Database 'jobpilot_workspace' migration head" $dbPassed $dbDetail
-
-# 4. Evidence Storage Configuration & Permissions
-$storagePassed = $false
-$storageDetail = ""
-$evidencePath = Join-Path $env:LOCALAPPDATA "HireSteward\workspace\evidence"
-try {
-    if (Test-Path $evidencePath) {
-        $probeFile = Join-Path $evidencePath "probe.tmp"
-        Set-Content -Path $probeFile -Value "storage-probe" -Force
-        $readContent = Get-Content -Path $probeFile -Raw
-        Remove-Item -Path $probeFile -Force
-        if ($readContent.Trim() -eq "storage-probe") {
-            $storagePassed = $true
-            $storageDetail = "Path: $evidencePath (Writable)"
-        } else {
-            $storageDetail = "Read/Write mismatch"
-        }
-    } else {
-        $storageDetail = "Directory does not exist: $evidencePath"
-    }
-} catch {
-    $storageDetail = $_.ToString()
-}
-Report-Check "Evidence Storage isolation & permissions" $storagePassed $storageDetail
-
 # 5. Application Liveness (/health)
 $livenessPassed = $false
 $livenessDetail = ""
 try {
-    $healthResp = Invoke-RestMethod -Uri "$BaseUrl/health" -TimeoutSec 3 -ErrorAction SilentlyContinue
+    $healthResp = Invoke-RestMethod -Uri "$BaseUrl/health" -TimeoutSec 3 -MaximumRedirection 0 -ErrorAction Stop
     if ($healthResp.status -eq "ok") {
         $livenessPassed = $true
         $livenessDetail = "Liveness: ok"
@@ -129,7 +79,7 @@ Report-Check "Application Liveness (/health)" $livenessPassed $livenessDetail
 $readinessPassed = $false
 $readinessDetail = ""
 try {
-    $readyResp = Invoke-RestMethod -Uri "$BaseUrl/ready" -TimeoutSec 3 -ErrorAction SilentlyContinue
+    $readyResp = Invoke-RestMethod -Uri "$BaseUrl/ready" -TimeoutSec 3 -MaximumRedirection 0 -ErrorAction Stop
     if ($readyResp.status -eq "ready") {
         $readinessPassed = $true
         $readinessDetail = "Status: ready (Schema and migrations verified)"
@@ -145,7 +95,7 @@ Report-Check "Application Readiness (/ready)" $readinessPassed $readinessDetail
 $sysPassed = $false
 $sysDetail = ""
 try {
-    $sysResp = Invoke-RestMethod -Uri "$BaseUrl/api/v1/system/status" -TimeoutSec 3 -ErrorAction SilentlyContinue
+    $sysResp = Invoke-RestMethod -Uri "$BaseUrl/api/v1/system/status" -TimeoutSec 3 -MaximumRedirection 0 -ErrorAction Stop
     if ($sysResp.status -eq "healthy" -and $sysResp.loopback_enforced -eq $true) {
         $sysPassed = $true
         $sysDetail = "Status: healthy, Loopback: enforced, Storage: writable"
@@ -161,7 +111,7 @@ Report-Check "System Diagnostics & Loopback Enforcement" $sysPassed $sysDetail
 $aiPassed = $false
 $aiDetail = ""
 try {
-    $aiResp = Invoke-RestMethod -Uri "$BaseUrl/api/v1/ai/status" -TimeoutSec 3 -ErrorAction SilentlyContinue
+    $aiResp = Invoke-RestMethod -Uri "$BaseUrl/api/v1/ai/status" -TimeoutSec 3 -MaximumRedirection 0 -ErrorAction Stop
     if ($aiResp.paid_ai_enabled -eq $false -and ($aiResp.active_mode -eq "OFFLINE_MOCK" -or $aiResp.provider_mode -eq "OFFLINE_MOCK") -and $aiResp.committed_spend_usd -eq 0.0) {
         $aiPassed = $true
         $aiDetail = "Mode: OFFLINE_MOCK, Paid AI: False, Committed Spend: `$0.00"

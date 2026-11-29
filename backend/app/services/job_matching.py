@@ -10,16 +10,19 @@ from backend.app.db.models import (
     CandidateFact,
     CandidateFactEvidence,
     CandidateProfile,
+    EmployerSubscription,
     JobPosting,
     JobPostingSnapshot,
 )
 from backend.app.domain.candidate_evidence import FactVerificationState
+from backend.app.domain.hybrid_search import HybridSearchEngine
 from backend.app.domain.job_matching import (
     CandidateEvidenceItem,
     JobMatchAssessment,
     ProvenanceReference,
     assess_job_match,
 )
+from backend.app.services.job_search import job_search_document, job_vector_scores
 
 
 class JobMatchingServiceError(Exception):
@@ -34,6 +37,8 @@ class JobMatchingServiceError(Exception):
 def load_candidate_evidence(
     session: Session,
     fact_ids: list[str] | None = None,
+    *,
+    include_profile: bool = True,
 ) -> list[CandidateEvidenceItem]:
     """Load active candidate facts and their provenance from the database."""
     query = select(CandidateFact).where(
@@ -78,11 +83,12 @@ def load_candidate_evidence(
                 is_active=True,
                 is_conflicted=is_conflicted,
                 provenance=evidence_by_fact.get(f.id, []),
+                value_hash=f.value_hash,
             )
         )
 
     # When querying broad candidate evidence, also incorporate user-verified items from CandidateProfile
-    if fact_ids is None:
+    if include_profile and fact_ids is None:
         profile = session.scalar(select(CandidateProfile).limit(1))
         if profile is not None:
             existing_skill_names = {
@@ -227,12 +233,14 @@ def evaluate_job_posting_match(
         workplace_type=snapshot.workplace_type,
         location=snapshot.location,
         candidate_evidence=candidate_evidence,
+        title=snapshot.title,
     )
 
 
 def evaluate_snapshot_match(
     snapshot: JobPostingSnapshot,
     candidate_evidence: list[CandidateEvidenceItem],
+    target_roles: list[str] | None = None,
 ) -> JobMatchAssessment:
     """Evaluate match directly against an in-memory or loaded snapshot instance."""
     return assess_job_match(
@@ -243,4 +251,109 @@ def evaluate_snapshot_match(
         workplace_type=snapshot.workplace_type,
         location=snapshot.location,
         candidate_evidence=candidate_evidence,
+        title=snapshot.title,
+        target_roles=target_roles,
     )
+
+
+def rank_job_corpus(
+    query: str,
+    corpus: dict[str, str],
+    candidate_evidence: list[CandidateEvidenceItem],
+    *,
+    limit: int,
+    k_rrf: int = 60,
+    snapshot_ids: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Rank a caller-selected corpus using local embeddings and candidate skills."""
+    candidate_skills = []
+    for item in candidate_evidence:
+        if item.fact_type == "SKILL" and isinstance(item.value, dict):
+            name = str(item.value.get("name") or item.value.get("skill") or "").strip()
+            if name:
+                candidate_skills.append(name)
+
+    return HybridSearchEngine(k_rrf=k_rrf).search(
+        query=query,
+        corpus=corpus,
+        candidate_skills=candidate_skills,
+        dense_scores=job_vector_scores(query, corpus, snapshot_ids),
+        top_k=limit,
+    )
+
+
+def hybrid_search_and_rank_postings(
+    session: Session,
+    query: str,
+    candidate_id: str | None = None,
+    fact_ids: list[str] | None = None,
+    limit: int = 50,
+    k_rrf: int = 60,
+    target_roles: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Perform hybrid search (BM25 + vector similarity + skill overlap via RRF) and assess top postings.
+
+    1. Gathers postings and their latest snapshots.
+    2. Builds the search corpus and computes local embeddings.
+    3. Executes HybridSearchEngine.search combining lexical, semantic, and skill channels.
+    4. Evaluates deterministic 100-point match rubric on top ranked results.
+    """
+    candidate_evidence = load_candidate_evidence(session, fact_ids=fact_ids)
+
+    # Load all job postings with latest snapshots
+    snapshots = session.execute(
+        select(JobPostingSnapshot, EmployerSubscription.employer_handle)
+        .join(EmployerSubscription, JobPostingSnapshot.subscription_id == EmployerSubscription.id)
+        .order_by(JobPostingSnapshot.captured_at.desc(), JobPostingSnapshot.id)
+    )
+    # Deduplicate by posting_id to only consider latest snapshot
+    latest_snapshots: dict[str, JobPostingSnapshot] = {}
+    employer_names: dict[str, str] = {}
+    for snap, employer_name in snapshots:
+        if snap.posting_id not in latest_snapshots:
+            latest_snapshots[snap.posting_id] = snap
+            employer_names[snap.posting_id] = employer_name
+
+    if not latest_snapshots:
+        return []
+
+    corpus = {
+        posting_id: job_search_document(snapshot, employer_names[posting_id])
+        for posting_id, snapshot in latest_snapshots.items()
+    }
+    ranked_results = rank_job_corpus(
+        query, corpus, candidate_evidence, limit=limit, k_rrf=k_rrf,
+        snapshot_ids={key: snapshot.id for key, snapshot in latest_snapshots.items()},
+    )
+
+    evaluated_postings: list[dict[str, Any]] = []
+    for rank_item in ranked_results:
+        pid = rank_item["doc_id"]
+        snap = latest_snapshots[pid]
+
+        assessment = assess_job_match(
+            posting_id=pid,
+            snapshot_id=snap.id,
+            lists_json=snap.lists_json,
+            description_plain=snap.description_plain,
+            workplace_type=snap.workplace_type,
+            location=snap.location,
+            candidate_evidence=candidate_evidence,
+            title=snap.title,
+            target_roles=target_roles,
+        )
+
+        evaluated_postings.append({
+            "posting_id": pid,
+            "title": snap.title,
+            "company_name": employer_names[pid],
+            "location": snap.location,
+            "workplace_type": snap.workplace_type,
+            "rrf_score": rank_item["rrf_score"],
+            "bm25_score": rank_item["bm25_score"],
+            "dense_score": rank_item["dense_score"],
+            "skill_overlap_ratio": rank_item["skill_overlap_ratio"],
+            "assessment": assessment,
+        })
+
+    return evaluated_postings
