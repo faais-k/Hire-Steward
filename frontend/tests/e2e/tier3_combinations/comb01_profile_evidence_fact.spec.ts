@@ -114,7 +114,7 @@ test.describe('Tier 3: Combination 01 - Profile, Evidence Ingestion, Provenance 
       skills: ['Python', 'PyTorch', 'Transformers', 'FastAPI'],
       employment: [
         {
-          title: 'Staff AI Engineer',
+          role: 'Staff AI Engineer',
           company: 'Neuromancer Corp',
           start_date: '2021-01',
           end_date: '2026-01',

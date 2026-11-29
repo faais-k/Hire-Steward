@@ -381,19 +381,23 @@ test.describe('Tier 1: Feature 47 - Master 26-Step Chrome CDP E2E', () => {
 test.describe('Tier 1: Feature 48 - Failure & Recovery Testing', () => {
   test('T1.48.1: Inject database query timeout / error; assert API returns safe HTTP 503 without process crash', () => {
     const out = runPython(`
-from fastapi import HTTPException
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy.exc import TimeoutError as SATimeoutError
-from backend.app.api.routes.health import ready
+from backend.app.api.dependencies import get_session
+from backend.app.api.routes.health import router
 from unittest.mock import MagicMock
 
 mock_session = MagicMock()
 mock_session.execute.side_effect = SATimeoutError("Simulated query timeout")
-try:
-    ready(session=mock_session)
-    assert False, "Should have raised 503"
-except HTTPException as exc:
-    assert exc.status_code == 503
-    assert exc.detail == "DATABASE_NOT_READY"
+app = FastAPI()
+app.include_router(router)
+app.dependency_overrides[get_session] = lambda: mock_session
+with TestClient(app) as client:
+    response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "DATABASE_NOT_READY"}
+    assert client.get("/health").json() == {"status": "ok"}
     print("503_TIMEOUT_HANDLED_SAFELY")
 `);
     expect(out).toContain('503_TIMEOUT_HANDLED_SAFELY');

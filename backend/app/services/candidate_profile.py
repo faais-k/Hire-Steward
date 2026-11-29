@@ -37,11 +37,12 @@ def _profile_fields(profile: CandidateProfile) -> dict[str, Any]:
 
 
 def update_profile(
-    session: Session, profile_data: dict[str, Any] | ProfileUpdateRequest, profile_id: str = "default"
+    session: Session, profile_data: dict[str, Any] | ProfileUpdateRequest, profile_id: str = "default",
+    *, preserve_skill_strings: bool = False,
 ) -> CandidateProfile:
     """Flush the current state and its corresponding snapshot in the caller's transaction."""
     payload = ProfileUpdateRequest.model_validate(profile_data)
-    changes = normalized_profile_fields(payload)
+    changes = normalized_profile_fields(payload, preserve_skill_strings=preserve_skill_strings)
     profile = get_or_create_profile(session, profile_id, for_update=True)
     if payload.contact_info is None and "contact_info" in changes:
         # A flat alias updates one contact field. An explicit contact object replaces the section.

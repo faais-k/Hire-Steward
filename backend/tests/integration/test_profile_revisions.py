@@ -10,10 +10,12 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from backend.app.db.models import CandidateProfileRevision
+from backend.app.db.models import CandidateProfile, CandidateProfileRevision
 from backend.app.domain.data_portability import compute_bundle_checksum
 from backend.app.main import create_app
 from backend.app.services.candidate_profile import update_profile
+from backend.app.services.data_portability import commit_import_dataset, export_dataset, preview_import_dataset
+from backend.app.services.job_matching import load_candidate_evidence
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
@@ -103,9 +105,54 @@ def test_portability_preview_rejects_invalid_profile_without_disclosing_input(pr
     client, _ = profile_db
     bundle = client.post("/api/v1/data/export").json()
     bundle["candidate_profile"]["skills"] = [{"name": {"private": "fixture-value"}}]
+    bundle["candidate_profile"]["contact_info"]["hire-steward-legacy-profile"] = {"skills": {"0": "untrusted"}}
     bundle["manifest"]["checksum_sha256"] = compute_bundle_checksum(bundle)
     preview = client.post("/api/v1/data/import/preview", json=bundle)
     assert preview.status_code == 200
     assert preview.json()["is_valid"] is False
     assert "Candidate profile contains an invalid field." in preview.json()["warnings"]
     assert "fixture-value" not in preview.text
+
+
+def test_logical_export_of_legacy_profile_imports_into_clean_workspace():
+    source = create_migrated_sqlite_engine()
+    destination = create_migrated_sqlite_engine()
+    legacy_key = "hire-steward-legacy-profile"
+    old_contact = {"location": "Local", "email": {"legacy": "value"}, legacy_key: "custom metadata"}
+    old_project = {"legacy_title": "Fixture", "source": {"local": True}}
+    current_project = {"title": "Current", "source": {"local": True}}
+    legacy_skill = {"name": {"legacy": "Not evidence"}, "verification_state": "USER_VERIFIED"}
+    current_skill = {"name": "SQL", "metadata": {"retained": True}}
+    try:
+        with Session(source) as session, session.begin():
+            profile = CandidateProfile(id="default", name="Fixture", contact_info=old_contact,
+                                       projects=[old_project, current_project], skills=["Python", legacy_skill, current_skill])
+            session.add(profile)
+            session.flush()
+            bundle = export_dataset(session)
+            assert profile.contact_info == old_contact
+            assert profile.projects == [old_project, current_project]
+        with Session(destination) as session:
+            preview = preview_import_dataset(session, bundle)
+            assert preview["is_valid"], preview["warnings"]
+            assert any("legacy profile" in warning.lower() for warning in preview["warnings"])
+            commit_import_dataset(session, bundle, preview_token=preview["preview_token"])
+            session.commit()
+        with Session(destination) as session:
+            restored = session.get_one(CandidateProfile, "default")
+            archived = restored.contact_info[legacy_key + "-2"]
+            assert archived["contact_info"] == {"email": {"legacy": "value"}}
+            assert archived["projects"] == {"0": old_project}
+            assert archived["skills"] == {"1": legacy_skill}
+            assert restored.contact_info[legacy_key] == "custom metadata"
+            assert restored.contact_info["location"] == "Local"
+            assert "email" not in restored.contact_info
+            assert restored.projects == [current_project]
+            assert restored.skills == ["Python", current_skill]
+            assert "Not evidence" not in str(load_candidate_evidence(session))
+            exported_again = export_dataset(session)["candidate_profile"]
+            for section in ("contact_info", "projects", "skills"):
+                assert exported_again[section] == bundle["candidate_profile"][section]
+    finally:
+        source.dispose()
+        destination.dispose()

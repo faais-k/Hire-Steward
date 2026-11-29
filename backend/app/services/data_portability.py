@@ -69,7 +69,7 @@ from backend.app.db.models import (
     UserSettingsModel,
 )
 from backend.app.domain.application_tracking import ApplicationStatus
-from backend.app.domain.candidate_profile import ProfileUpdateRequest
+from backend.app.domain.candidate_profile import ProfileUpdateRequest, calculate_profile_completeness
 from backend.app.domain.candidate_evidence import (
     CandidateEvidenceError,
     FactVerificationState,
@@ -232,6 +232,60 @@ def _validated_blobs(bundle: dict[str, Any]) -> dict[str, tuple[dict[str, Any], 
             _check_blob_bytes(data, content_hash, byte_size)
         validated_blobs[content_hash] = (blob, data)
     return validated_blobs
+
+
+_LEGACY_PROFILE_KEY = "hire-steward-legacy-profile"
+
+
+def _portable_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    """Move incompatible stored values out of active fields in the sanitized export copy."""
+    try:
+        ProfileUpdateRequest.model_validate(profile)
+        return profile
+    except ValidationError as exc:
+        invalid_sections = {error["loc"][0] for error in exc.errors(include_input=False)}
+
+    archived: dict[str, Any] = {}
+    for key in sorted(invalid_sections):
+        value = profile[key]
+        if key == "contact_info" and isinstance(value, dict):
+            contact = value.copy()
+            for field, entry in value.items():
+                try:
+                    ProfileUpdateRequest.model_validate({key: {field: entry}})
+                except ValidationError:
+                    archived.setdefault(key, {})[field] = contact.pop(field)
+            profile[key] = contact
+        elif key in {"education", "employment", "projects", "skills", "certifications"} and isinstance(value, list):
+            valid_entries = []
+            for index, entry in enumerate(value):
+                try:
+                    ProfileUpdateRequest.model_validate({key: [entry]})
+                except ValidationError:
+                    archived.setdefault(key, {})[str(index)] = entry
+                else:
+                    valid_entries.append(entry)
+            profile[key] = valid_entries
+        else:
+            archived[key] = value
+            if key == "contact_info":
+                profile[key] = {}
+            elif key in {"name", "headline", "summary"}:
+                profile[key] = ""
+            else:
+                profile[key] = []
+    contact = profile["contact_info"]
+    if not isinstance(contact, dict):
+        archived["contact_info"] = contact
+        profile["contact_info"] = contact = {}
+    extension_key = _LEGACY_PROFILE_KEY
+    suffix = 1
+    while extension_key in contact:
+        suffix += 1
+        extension_key = f"{_LEGACY_PROFILE_KEY}-{suffix}"
+    contact[extension_key] = archived
+    profile["completeness_score"] = calculate_profile_completeness(profile).score
+    return profile
 
 
 def export_dataset(session: Session, storage_root: Path | None = None) -> dict[str, Any]:
@@ -680,6 +734,8 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
 
     # Scrub any secrets
     cleaned_body = sanitize_bundle_dictionary(bundle_body)
+    if cleaned_body["candidate_profile"] is not None:
+        cleaned_body["candidate_profile"] = _portable_profile(cleaned_body["candidate_profile"])
 
     # Compute checksum
     checksum = compute_bundle_checksum(cleaned_body)
@@ -867,11 +923,16 @@ def _preview_import_dataset(
             capture(collection, model, primary_key)
 
     validation_warnings: list[str] = []
+    profile_notices: list[str] = []
     if isinstance(bundle.get("candidate_profile"), dict):
         try:
-            ProfileUpdateRequest.model_validate(bundle["candidate_profile"])
+            profile = ProfileUpdateRequest.model_validate(bundle["candidate_profile"])
         except ValidationError:
             validation_warnings.append("Candidate profile contains an invalid field.")
+        else:
+            extras = profile.contact_info.model_extra if profile.contact_info else {}
+            if any(key.startswith(_LEGACY_PROFILE_KEY) and isinstance(value, dict) for key, value in (extras or {}).items()):
+                profile_notices.append("Legacy profile values are retained as inactive contact metadata.")
     snapshots = bundle.get("job_posting_snapshots")
     if isinstance(snapshots, list):
         for index, snapshot in enumerate(snapshots):
@@ -964,7 +1025,7 @@ def _preview_import_dataset(
         "checksum_verified": preview.checksum_verified,
         "new_counts": preview.new_counts,
         "collision_counts": collisions,
-        "warnings": preview.warnings + validation_warnings + protected_conflicts,
+        "warnings": preview.warnings + validation_warnings + profile_notices + protected_conflicts,
         "preview_token": preview_token,
     }, destination_rows
 
@@ -1648,10 +1709,10 @@ def commit_import_dataset(
                         # concurrent profile creation that was absent at preview.
                         session.add(CandidateProfile(id="default"))
                         session.flush()
-                        profile_service.update_profile(session, prof_data)
+                        profile_service.update_profile(session, prof_data, preserve_skill_strings=True)
                         restored_counts["candidate_profile"] = 1
                     elif overwrite_existing:
-                        profile_service.update_profile(session, prof_data)
+                        profile_service.update_profile(session, prof_data, preserve_skill_strings=True)
                         restored_counts["candidate_profile"] = 1
                     else:
                         # Destination has profile and overwrite_existing is False: do not mutate!

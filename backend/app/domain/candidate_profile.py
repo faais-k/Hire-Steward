@@ -97,7 +97,7 @@ class ProfileUpdateRequest(BaseModel):
     certifications: list[CertificationEntry] | None = None
 
 
-def normalized_profile_fields(payload: ProfileUpdateRequest) -> dict[str, Any]:
+def normalized_profile_fields(payload: ProfileUpdateRequest, *, preserve_skill_strings: bool = False) -> dict[str, Any]:
     raw = payload.model_dump(exclude_unset=True)
     data: dict[str, Any] = {}
 
@@ -146,13 +146,10 @@ def normalized_profile_fields(payload: ProfileUpdateRequest) -> dict[str, Any]:
 
     skills_raw = raw.get("skills")
     if skills_raw is not None:
-        normalized_skills: list[dict[str, Any]] = []
-        for s in skills_raw:
-            if isinstance(s, str):
-                normalized_skills.append({"name": s.strip()})
-            elif isinstance(s, dict):
-                normalized_skills.append(s)
-        data["skills"] = normalized_skills
+        data["skills"] = [
+            {"name": skill.strip()} if isinstance(skill, str) and not preserve_skill_strings else skill
+            for skill in skills_raw
+        ]
 
     return data
 

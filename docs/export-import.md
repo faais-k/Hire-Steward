@@ -90,6 +90,10 @@ Sensitive personal data (for example, national identity numbers, complete addres
 
 The JSON import preview stays valid for the current API process and the destination records it reviewed. If those records change or the API restarts, generate a fresh preview and confirm it before committing. When a bundle overlaps existing Answer Bank entries, import preserves local withdrawals and archived entries. A bundle alone cannot reactivate consent.
 
+When a stored profile predates structured validation, export keeps compatible fields and entries in their original form. It preserves incompatible contact fields and whole incompatible list entries under `candidate_profile.contact_info["hire-steward-legacy-profile"]`. Archived list entries retain their zero-based source positions. An occupied extension name is preserved and the exporter selects the next available numeric suffix starting at `-2`. The usual secret exclusions apply before this conversion. The source profile stays intact.
+
+Preview identifies archived profile metadata. Import keeps it available for re-export. Matching, completeness scoring and application preparation use active profile fields. Editable JSON still has to pass current validation for every active field. The operator database backup preserves the original stored shape and revision history.
+
 JSON import carries forward reported compensation and its source reference as an unverified observation. The destination requires verification before that observation can affect eligibility. An overlapping compensation assessment already verified in the destination keeps its local values and verification.
 
 Logical preview accepts up to 50 MiB of JSON. Commit permits the same bundle size plus up to 1 KiB for the preview token and options. Oversized requests return HTTP 413 before JSON parsing or blob validation.
