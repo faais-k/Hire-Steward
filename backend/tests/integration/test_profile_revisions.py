@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.db.models import CandidateProfileRevision
+from backend.app.domain.data_portability import compute_bundle_checksum
 from backend.app.main import create_app
 from backend.app.services.candidate_profile import update_profile
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
@@ -96,3 +97,15 @@ def test_migration_snapshots_preexisting_profile_without_rewriting_legacy_sectio
             assert changed.contact_info == old_contact
     finally:
         engine.dispose()
+
+
+def test_portability_preview_rejects_invalid_profile_without_disclosing_input(profile_db):
+    client, _ = profile_db
+    bundle = client.post("/api/v1/data/export").json()
+    bundle["candidate_profile"]["skills"] = [{"name": {"private": "fixture-value"}}]
+    bundle["manifest"]["checksum_sha256"] = compute_bundle_checksum(bundle)
+    preview = client.post("/api/v1/data/import/preview", json=bundle)
+    assert preview.status_code == 200
+    assert preview.json()["is_valid"] is False
+    assert "Candidate profile contains an invalid field." in preview.json()["warnings"]
+    assert "fixture-value" not in preview.text

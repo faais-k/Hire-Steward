@@ -20,8 +20,28 @@ it('protects the existing profile after a failed read and preserves rich section
   fireEvent.change(await screen.findByLabelText(/Professional Headline/), { target: { value: 'Lead engineer' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save profile' }));
   await screen.findByText('Candidate profile saved.');
-  expect(save.mock.calls[0][0]).toMatchObject({ headline: 'Lead engineer', employment: [job], contact_info: profile.contact_info });
-  expect(save.mock.calls[0][0]).not.toHaveProperty('skills');
+  expect(save).toHaveBeenCalledWith({ headline: 'Lead engineer' });
+});
+
+it.each([{}, { languages: { legacy: 'value' } }])('edits a migrated profile without resubmitting legacy fields', async (contactExtra) => {
+  // The 0019 -> 0020 migration fixture contains an object-valued email and an untitled project.
+  const profile = JSON.parse(JSON.stringify({
+    name: 'Fixture', projects: [{ legacy_title: 'Fixture', source: { local: true } }],
+    contact_info: { location: 'Local', email: { legacy: 'value' }, ...contactExtra },
+  }));
+  vi.spyOn(api, 'getProfile').mockResolvedValue(profile);
+  const save = vi.spyOn(api, 'updateProfile').mockImplementation(async (changes) => ({ ...profile, ...changes }));
+  render(<ProfileView onProfileUpdated={vi.fn()} />);
+  const headline = await screen.findByLabelText(/Professional Headline/);
+  expect(screen.getByLabelText('Email')).toHaveValue('');
+  expect(screen.getByLabelText(/Languages \(/)).toHaveValue('');
+  fireEvent.change(headline, { target: { value: 'Local edit' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save profile' }));
+  await screen.findByText('Candidate profile saved.');
+  expect(save).toHaveBeenLastCalledWith({ headline: 'Local edit' });
+  fireEvent.change(screen.getByLabelText('Phone'), { target: { value: '555-0100' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save profile' }));
+  await waitFor(() => expect(save).toHaveBeenLastCalledWith({ phone: '555-0100' }));
 });
 
 it('saves the selected words using UTF-8 byte offsets within the immutable source version', async () => {

@@ -552,6 +552,16 @@ def test_only_real_header_cells_are_citable() -> None:
     assert [c["coordinate"] for c in parse_xlsx(workbook).metadata["provenance_cells"]] == ["C1"]
 
 
+def test_sparse_xlsx_implicit_column_follows_last_explicit_cell() -> None:
+    workbook = _build_synthetic_xlsx(sheets={"Work": [
+        [("Skill", "inlineStr", "C1"), ("Level", "inlineStr", None)],
+        [("Python", "inlineStr", "C2"), ("Expert", "inlineStr", None)],
+    ]})
+    assert [c["coordinate"] for c in parse_xlsx(workbook).metadata["provenance_cells"]] == [
+        "C1", "D1", "C2", "D2",
+    ]
+
+
 def test_parse_xlsx_corrupted_zip() -> None:
     bad_bytes = b"PK\x03\x04corrupted non-zip payload"
     with pytest.raises(DocumentParserError) as exc_info:

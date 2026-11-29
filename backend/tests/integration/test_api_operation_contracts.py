@@ -162,7 +162,7 @@ def assert_operation_input_validation(contract_app):
                     method, path, parameter["name"],
                 )
                 exercised["query"] += 1
-    assert exercised == {"body": 38, "query": 10}
+    assert exercised == {"body": 38, "query": 11}
 
 
 def test_validation_error_openapi_matches_the_redacted_wire_response(contract_app):

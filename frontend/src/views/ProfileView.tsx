@@ -12,23 +12,45 @@ interface ProfileViewProps {
   onProfileUpdated: (pct: number) => void;
 }
 
-export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) => {
-  const [name, setName] = useState('');
-  const [headline, setHeadline] = useState('');
-  const [summary, setSummary] = useState('');
-  const [email, setEmail] = useState('');
-  const [phone, setPhone] = useState('');
-  const [location, setLocation] = useState('');
-  const [linkedin, setLinkedin] = useState('');
-  const [github, setGithub] = useState('');
-  const [portfolio, setPortfolio] = useState('');
-  const [skills, setSkills] = useState('');
-  const [languages, setLanguages] = useState('');
+const textValue = (value: unknown) => typeof value === 'string' ? value : '';
+const splitList = (value: string) => value.split(',').map((item) => item.trim()).filter(Boolean);
 
-  const [experiences, setExperiences] = useState<CandidateExperience[]>([]);
-  const [educations, setEducations] = useState<CandidateEducation[]>([]);
-  const [projects, setProjects] = useState<CandidateProject[]>([]);
-  const [certifications, setCertifications] = useState<CandidateCertification[]>([]);
+function profileFields(profile: CandidateProfile) {
+  const contact = profile.contact_info ?? {};
+  const skills = Array.isArray(profile.skills) ? profile.skills : [];
+  const languages = contact.languages ?? profile.languages;
+  const employment = profile.employment ?? profile.experiences;
+  const education = profile.education ?? profile.educations;
+  return {
+    name: textValue(profile.name ?? profile.full_name),
+    headline: textValue(profile.headline),
+    summary: textValue(profile.summary),
+    email: textValue(contact.email ?? profile.contact_email ?? profile.email),
+    phone: textValue(contact.phone ?? profile.phone),
+    location: textValue(contact.location ?? profile.location),
+    linkedin_url: textValue(contact.linkedin ?? profile.linkedin_url),
+    github_url: textValue(contact.github ?? profile.github_url),
+    portfolio_url: textValue(contact.portfolio ?? profile.portfolio_url),
+    skills: skills.map((item) => textValue(typeof item === 'string' ? item : item?.name)).filter(Boolean).join(', '),
+    languages: Array.isArray(languages) ? languages.filter((item) => typeof item === 'string').join(', ') : '',
+    employment: Array.isArray(employment) ? employment : [],
+    education: Array.isArray(education) ? education : [],
+    projects: Array.isArray(profile.projects) ? profile.projects : [],
+    certifications: Array.isArray(profile.certifications) ? profile.certifications : [],
+  };
+}
+
+type ProfileFields = ReturnType<typeof profileFields>;
+
+export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) => {
+  const [draft, setDraft] = useState(() => profileFields({}));
+  const [baseline, setBaseline] = useState(draft);
+  const { name, headline, summary, email, phone, location, linkedin_url: linkedin, github_url: github,
+    portfolio_url: portfolio, skills, languages, employment: experiences, education: educations, projects, certifications } = draft;
+
+  function editField<K extends keyof ProfileFields>(key: K, value: ProfileFields[K]) {
+    setDraft((current) => ({ ...current, [key]: value }));
+  }
 
   const [completenessPct, setCompletenessPct] = useState<number>(0);
   const [isSaving, setIsSaving] = useState(false);
@@ -43,22 +65,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
     setLoadError(false);
     api.getProfile().then((profile) => {
       if (!active) return;
-      const contact = profile.contact_info ?? {};
-      setName(profile.name ?? profile.full_name ?? '');
-      setHeadline(profile.headline ?? '');
-      setSummary(profile.summary ?? '');
-      setEmail(contact.email ?? profile.contact_email ?? profile.email ?? '');
-      setPhone(contact.phone ?? profile.phone ?? '');
-      setLocation(contact.location ?? profile.location ?? '');
-      setLinkedin(contact.linkedin ?? profile.linkedin_url ?? '');
-      setGithub(contact.github ?? profile.github_url ?? '');
-      setPortfolio(contact.portfolio ?? profile.portfolio_url ?? '');
-      setSkills((profile.skills ?? []).map((skill) => typeof skill === 'string' ? skill : skill.name).join(', '));
-      setLanguages((contact.languages ?? profile.languages ?? []).join(', '));
-      setExperiences(profile.employment ?? profile.experiences ?? []);
-      setEducations(profile.education ?? profile.educations ?? []);
-      setProjects(profile.projects ?? []);
-      setCertifications(profile.certifications ?? []);
+      const fields = profileFields(profile);
+      setDraft(fields);
+      setBaseline(fields);
       const percentage = profile.completeness?.percentage ?? 0;
       setCompletenessPct(percentage);
       onProfileUpdated(percentage);
@@ -70,8 +79,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   }, [onProfileUpdated, loadAttempt]);
 
   const handleAddExp = () => {
-    setExperiences((prev) => [
-      ...prev,
+    editField('employment', [
+      ...experiences,
       {
         company: '',
         role: '',
@@ -84,20 +93,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   };
 
   const handleUpdateExp = (index: number, field: keyof CandidateExperience, value: string) => {
-    setExperiences((prev) => {
-      const next = [...prev];
-      next[index] = { ...next[index], [field]: value };
-      return next;
-    });
+    editField('employment', experiences.map((entry, i) => i === index ? { ...entry, [field]: value } : entry));
   };
 
   const handleRemoveExp = (index: number) => {
-    setExperiences((prev) => prev.filter((_, i) => i !== index));
+    editField('employment', experiences.filter((_, i) => i !== index));
   };
 
   const handleAddEdu = () => {
-    setEducations((prev) => [
-      ...prev,
+    editField('education', [
+      ...educations,
       {
         institution: '',
         degree: '',
@@ -109,20 +114,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   };
 
   const handleUpdateEdu = (index: number, field: keyof CandidateEducation, value: string) => {
-    setEducations((prev) => {
-      const next = [...prev];
-      next[index] = { ...next[index], [field]: value };
-      return next;
-    });
+    editField('education', educations.map((entry, i) => i === index ? { ...entry, [field]: value } : entry));
   };
 
   const handleRemoveEdu = (index: number) => {
-    setEducations((prev) => prev.filter((_, i) => i !== index));
+    editField('education', educations.filter((_, i) => i !== index));
   };
 
   const handleAddProj = () => {
-    setProjects((prev) => [
-      ...prev,
+    editField('projects', [
+      ...projects,
       {
         title: '',
         role: '',
@@ -133,20 +134,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   };
 
   const handleUpdateProj = (index: number, field: keyof CandidateProject, value: string) => {
-    setProjects((prev) => {
-      const next = [...prev];
-      next[index] = { ...next[index], [field]: value };
-      return next;
-    });
+    editField('projects', projects.map((entry, i) => i === index ? { ...entry, [field]: value } : entry));
   };
 
   const handleRemoveProj = (index: number) => {
-    setProjects((prev) => prev.filter((_, i) => i !== index));
+    editField('projects', projects.filter((_, i) => i !== index));
   };
 
   const handleAddCert = () => {
-    setCertifications((prev) => [
-      ...prev,
+    editField('certifications', [
+      ...certifications,
       {
         name: '',
         issuer: '',
@@ -156,15 +153,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   };
 
   const handleUpdateCert = (index: number, field: keyof CandidateCertification, value: string) => {
-    setCertifications((prev) => {
-      const next = [...prev];
-      next[index] = { ...next[index], [field]: value };
-      return next;
-    });
+    editField('certifications', certifications.map((entry, i) => i === index ? { ...entry, [field]: value } : entry));
   };
 
   const handleRemoveCert = (index: number) => {
-    setCertifications((prev) => prev.filter((_, i) => i !== index));
+    editField('certifications', certifications.filter((_, i) => i !== index));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -173,23 +166,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
     setIsSaving(true);
     setStatusMessage(null);
     try {
-      const existingSkills = loadedProfile.skills ?? [];
-      const skillNames = existingSkills.map((skill) => typeof skill === 'string' ? skill : skill.name);
-      const updated = await api.updateProfile({
-        name, headline, summary,
-        contact_info: {
-          ...loadedProfile.contact_info,
-          email, phone, location, linkedin, github, portfolio,
-          languages: languages.split(',').map((value) => value.trim()).filter(Boolean),
-        },
-        employment: experiences, education: educations, projects, certifications,
-        ...(skills === skillNames.join(', ') ? {} : {
-          skills: skills.split(',').map((value) => value.trim()).filter(Boolean).map((value) => {
-            const match = existingSkills.find((skill) => typeof skill !== 'string' && skill.name === value);
-            return typeof match === 'object' ? match : { name: value };
-          }),
-        }),
-      });
+      const changes: Partial<CandidateProfile> = {};
+      for (const key of ['name', 'headline', 'summary', 'email', 'phone', 'location', 'linkedin_url', 'github_url', 'portfolio_url'] as const) {
+        if (draft[key] !== baseline[key]) changes[key] = draft[key];
+      }
+      if (experiences !== baseline.employment) changes.employment = experiences;
+      if (educations !== baseline.education) changes.education = educations;
+      if (projects !== baseline.projects) changes.projects = projects;
+      if (certifications !== baseline.certifications) changes.certifications = certifications;
+      if (languages !== baseline.languages) changes.languages = splitList(languages);
+      if (skills !== baseline.skills) {
+        const existing = Array.isArray(loadedProfile.skills) ? loadedProfile.skills : [];
+        changes.skills = splitList(skills).map((name) => {
+          const match = existing.find((entry) => typeof entry === 'object' && entry?.name === name);
+          return typeof match === 'object' && match !== null ? match : { name };
+        });
+      }
+      const updated = await api.updateProfile(changes);
+      setBaseline(draft);
       setLoadedProfile(updated);
       if (updated.completeness?.percentage !== undefined) {
         setCompletenessPct(updated.completeness.percentage);
@@ -263,7 +257,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                 id="prof-name"
                 className="form-input"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => editField('name', e.target.value)}
                 placeholder="Jane Doe"
               />
             </div>
@@ -273,7 +267,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                 id="prof-headline"
                 className="form-input"
                 value={headline}
-                onChange={(e) => setHeadline(e.target.value)}
+                onChange={(e) => editField('headline', e.target.value)}
                 placeholder="Principal Software Architect &amp; Distributed Systems Lead"
               />
             </div>
@@ -286,7 +280,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
               className="form-input form-textarea"
               rows={3}
               value={summary}
-              onChange={(e) => setSummary(e.target.value)}
+              onChange={(e) => editField('summary', e.target.value)}
               placeholder="Over 10 years of experience designing high-scale backends..."
             />
           </div>
@@ -300,7 +294,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                 type="email"
                 className="form-input"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => editField('email', e.target.value)}
                 placeholder="user@example.com"
               />
             </div>
@@ -310,7 +304,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                 id="prof-phone"
                 className="form-input"
                 value={phone}
-                onChange={(e) => setPhone(e.target.value)}
+                onChange={(e) => editField('phone', e.target.value)}
                 placeholder="+1-555-0100"
               />
             </div>
@@ -320,7 +314,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                 id="prof-location"
                 className="form-input"
                 value={location}
-                onChange={(e) => setLocation(e.target.value)}
+                onChange={(e) => editField('location', e.target.value)}
                 placeholder="San Francisco, CA / Remote"
               />
             </div>
@@ -333,7 +327,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                 id="prof-linkedin"
                 className="form-input"
                 value={linkedin}
-                onChange={(e) => setLinkedin(e.target.value)}
+                onChange={(e) => editField('linkedin_url', e.target.value)}
                 placeholder="https://linkedin.com/in/..."
               />
             </div>
@@ -343,7 +337,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                 id="prof-github"
                 className="form-input"
                 value={github}
-                onChange={(e) => setGithub(e.target.value)}
+                onChange={(e) => editField('github_url', e.target.value)}
                 placeholder="https://github.com/..."
               />
             </div>
@@ -353,7 +347,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                 id="prof-portfolio"
                 className="form-input"
                 value={portfolio}
-                onChange={(e) => setPortfolio(e.target.value)}
+                onChange={(e) => editField('portfolio_url', e.target.value)}
                 placeholder="https://portfolio.example.com"
               />
             </div>
@@ -379,19 +373,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   <input
                     className="form-input prof-exp-company"
                     placeholder="Company *"
-                    value={exp.company}
+                    value={textValue(exp?.company)}
                     onChange={(e) => handleUpdateExp(idx, 'company', e.target.value)}
                   />
                   <input
                     className="form-input prof-exp-role"
                     placeholder="Role *"
-                    value={exp.role}
+                    value={textValue(exp?.role)}
                     onChange={(e) => handleUpdateExp(idx, 'role', e.target.value)}
                   />
                   <input
                     className="form-input prof-exp-loc"
                     placeholder="Location"
-                    value={exp.location || ''}
+                    value={textValue(exp?.location)}
                     onChange={(e) => handleUpdateExp(idx, 'location', e.target.value)}
                   />
                 </div>
@@ -399,13 +393,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   <input
                     className="form-input prof-exp-start"
                     placeholder="Start Date (e.g. 2020-01)"
-                    value={exp.start_date}
+                    value={textValue(exp?.start_date)}
                     onChange={(e) => handleUpdateExp(idx, 'start_date', e.target.value)}
                   />
                   <input
                     className="form-input prof-exp-end"
                     placeholder="End Date (e.g. Present)"
-                    value={exp.end_date}
+                    value={textValue(exp?.end_date)}
                     onChange={(e) => handleUpdateExp(idx, 'end_date', e.target.value)}
                   />
                   <button
@@ -423,7 +417,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   rows={2}
                   style={{ marginTop: '6px' }}
                   placeholder="Key achievements and technologies..."
-                  value={exp.description}
+                  value={textValue(exp?.description)}
                   onChange={(e) => handleUpdateExp(idx, 'description', e.target.value)}
                 />
               </div>
@@ -450,19 +444,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   <input
                     className="form-input prof-edu-inst"
                     placeholder="Institution *"
-                    value={edu.institution}
+                    value={textValue(edu?.institution)}
                     onChange={(e) => handleUpdateEdu(idx, 'institution', e.target.value)}
                   />
                   <input
                     className="form-input prof-edu-deg"
                     placeholder="Degree *"
-                    value={edu.degree}
+                    value={textValue(edu?.degree)}
                     onChange={(e) => handleUpdateEdu(idx, 'degree', e.target.value)}
                   />
                   <input
                     className="form-input prof-edu-field"
                     placeholder="Field of Study"
-                    value={edu.field_of_study}
+                    value={textValue(edu?.field_of_study)}
                     onChange={(e) => handleUpdateEdu(idx, 'field_of_study', e.target.value)}
                   />
                 </div>
@@ -470,13 +464,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   <input
                     className="form-input prof-edu-start"
                     placeholder="Start Year"
-                    value={edu.start_year}
+                    value={textValue(edu?.start_year)}
                     onChange={(e) => handleUpdateEdu(idx, 'start_year', e.target.value)}
                   />
                   <input
                     className="form-input prof-edu-end"
                     placeholder="End Year"
-                    value={edu.end_year}
+                    value={textValue(edu?.end_year)}
                     onChange={(e) => handleUpdateEdu(idx, 'end_year', e.target.value)}
                   />
                   <button
@@ -513,19 +507,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   <input
                     className="form-input prof-proj-title"
                     placeholder="Project Title *"
-                    value={proj.title}
+                    value={textValue(proj?.title)}
                     onChange={(e) => handleUpdateProj(idx, 'title', e.target.value)}
                   />
                   <input
                     className="form-input prof-proj-role"
                     placeholder="Your Role"
-                    value={proj.role}
+                    value={textValue(proj?.role)}
                     onChange={(e) => handleUpdateProj(idx, 'role', e.target.value)}
                   />
                   <input
                     className="form-input prof-proj-url"
                     placeholder="Project URL"
-                    value={proj.url || ''}
+                    value={textValue(proj?.url)}
                     onChange={(e) => handleUpdateProj(idx, 'url', e.target.value)}
                   />
                   <button
@@ -543,7 +537,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   rows={2}
                   style={{ marginTop: '6px' }}
                   placeholder="Project description..."
-                  value={proj.description}
+                  value={textValue(proj?.description)}
                   onChange={(e) => handleUpdateProj(idx, 'description', e.target.value)}
                 />
               </div>
@@ -570,19 +564,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   <input
                     className="form-input prof-cert-name"
                     placeholder="Certification Name *"
-                    value={cert.name}
+                    value={textValue(cert?.name)}
                     onChange={(e) => handleUpdateCert(idx, 'name', e.target.value)}
                   />
                   <input
                     className="form-input prof-cert-issuer"
                     placeholder="Issuer"
-                    value={cert.issuer}
+                    value={textValue(cert?.issuer)}
                     onChange={(e) => handleUpdateCert(idx, 'issuer', e.target.value)}
                   />
                   <input
                     className="form-input prof-cert-date"
                     placeholder="Issue Date"
-                    value={cert.issue_date}
+                    value={textValue(cert?.issue_date)}
                     onChange={(e) => handleUpdateCert(idx, 'issue_date', e.target.value)}
                   />
                   <button
@@ -607,7 +601,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
               id="prof-skills"
               className="form-input"
               value={skills}
-              onChange={(e) => setSkills(e.target.value)}
+              onChange={(e) => editField('skills', e.target.value)}
               placeholder="Python, PostgreSQL, FastAPI, Docker, Distributed Systems"
             />
           </div>
@@ -617,7 +611,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
               id="prof-languages"
               className="form-input"
               value={languages}
-              onChange={(e) => setLanguages(e.target.value)}
+              onChange={(e) => editField('languages', e.target.value)}
               placeholder="English (Fluent), Spanish (Conversational)"
             />
           </div>

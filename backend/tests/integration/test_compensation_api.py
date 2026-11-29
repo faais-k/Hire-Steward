@@ -6,7 +6,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, select, text
+from sqlalchemy import create_engine, event, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -63,7 +63,11 @@ def test_readiness_tracks_required_local_worker_and_actual_heartbeat(tmp_path, m
             assert client.get("/ready").status_code == 200
             stale = datetime.now(timezone.utc) - timedelta(hours=1)
             with factory.begin() as session:
-                session.get(WorkerRow, worker.worker_id).last_heartbeat_at = stale
+                result = session.execute(
+                    update(WorkerRow).where(WorkerRow.worker_id == worker.worker_id)
+                    .values(last_heartbeat_at=stale)
+                )
+                assert result.rowcount == 1
             response = client.get("/ready")
             assert response.status_code == 503
             assert response.json() == {"detail": "BACKGROUND_WORKER_NOT_READY"}

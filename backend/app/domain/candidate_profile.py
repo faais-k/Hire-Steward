@@ -165,6 +165,11 @@ class CompletenessReport:
     strengths: list[str]
 
 
+def _has_text(value: Any) -> bool:
+    """Only recognized text contributes to the score of a legacy free-form section."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def calculate_profile_completeness(profile_dict: dict[str, Any]) -> CompletenessReport:
     """Calculate deterministic completeness score (0.0 to 1.0) and missing requirements."""
     score = 0.0
@@ -181,9 +186,9 @@ def calculate_profile_completeness(profile_dict: dict[str, Any]) -> Completeness
 
     # 2. Contact info (20%)
     contact = profile_dict.get("contact_info") or {}
-    email = (contact.get("email") or profile_dict.get("contact_email") or profile_dict.get("email") or "").strip()
-    phone = (contact.get("phone") or profile_dict.get("phone") or "").strip()
-    location = (contact.get("location") or profile_dict.get("location") or "").strip()
+    email = _has_text(contact.get("email") or profile_dict.get("contact_email") or profile_dict.get("email"))
+    phone = _has_text(contact.get("phone") or profile_dict.get("phone"))
+    location = _has_text(contact.get("location") or profile_dict.get("location"))
     if email and (phone or location):
         score += 0.20
         strengths.append("Verified contact information present")
@@ -209,7 +214,7 @@ def calculate_profile_completeness(profile_dict: dict[str, Any]) -> Completeness
     employment = profile_dict.get("employment") or profile_dict.get("experiences") or []
     valid_jobs = [
         j for j in employment
-        if isinstance(j, dict) and (j.get("company") and j.get("role"))
+        if isinstance(j, dict) and _has_text(j.get("company")) and _has_text(j.get("role"))
     ]
     if len(valid_jobs) >= 2:
         score += 0.25
@@ -224,7 +229,7 @@ def calculate_profile_completeness(profile_dict: dict[str, Any]) -> Completeness
     education = profile_dict.get("education") or profile_dict.get("educations") or []
     valid_edu = [
         e for e in education
-        if isinstance(e, dict) and (e.get("institution") and e.get("degree"))
+        if isinstance(e, dict) and _has_text(e.get("institution")) and _has_text(e.get("degree"))
     ]
     if valid_edu:
         score += 0.15
@@ -236,7 +241,7 @@ def calculate_profile_completeness(profile_dict: dict[str, Any]) -> Completeness
     skills = profile_dict.get("skills") or []
     valid_skills = [
         s for s in skills
-        if (isinstance(s, str) and s.strip()) or (isinstance(s, dict) and (s.get("name") or "").strip())
+        if _has_text(s.get("name") if isinstance(s, dict) else s)
     ]
     if len(valid_skills) >= 5:
         score += 0.20
@@ -255,7 +260,7 @@ def calculate_profile_completeness(profile_dict: dict[str, Any]) -> Completeness
     if certs:
         strengths.append(f"{len(certs)} certification(s) listed")
     langs = contact.get("languages") or profile_dict.get("languages") or []
-    if langs:
+    if isinstance(langs, list) and langs:
         strengths.append(f"{len(langs)} language(s) recorded")
 
     normalized_score = round(min(score, 1.0), 2)

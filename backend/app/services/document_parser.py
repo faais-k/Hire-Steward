@@ -609,6 +609,7 @@ def parse_csv(content_bytes: bytes, filename: str = "document.csv") -> ParsedDoc
 
         data_row_text = " | ".join(f"{h}: {v}" for _, h, v in row_items)
         row_start_char = len(full_text) + 2  # account for "\n\n" separator
+        row_byte_start = sections[-1].byte_end + 2
         full_text += "\n\n" + data_row_text
         row_end_char = len(full_text)
 
@@ -622,12 +623,13 @@ def parse_csv(content_bytes: bytes, filename: str = "document.csv") -> ParsedDoc
                 text=data_row_text,
                 start_char=row_start_char,
                 end_char=row_end_char,
-                byte_start=len(full_text[:row_start_char].encode("utf-8")),
-                byte_end=len(full_text[:row_end_char].encode("utf-8")),
+                byte_start=row_byte_start,
+                byte_end=row_byte_start + len(data_row_text.encode("utf-8")),
             )
         )
 
         current_offset_in_row = 0
+        cell_byte_end = row_byte_start
         for m, (col_idx, col_header, val) in enumerate(row_items):
             prefix = f"{col_header}: "
             if m > 0:
@@ -639,8 +641,9 @@ def parse_csv(content_bytes: bytes, filename: str = "document.csv") -> ParsedDoc
             current_offset_in_row += len(prefix) + len(val)
             col_letter = _col_idx_to_letters(col_idx)
             coord = f"{col_letter}{row_idx}"
-            b_start = len(full_text[:c_start].encode("utf-8"))
-            b_end = len(full_text[:c_end].encode("utf-8"))
+            b_start = cell_byte_end + (3 if m else 0) + len(prefix.encode("utf-8"))
+            b_end = b_start + len(val.encode("utf-8"))
+            cell_byte_end = b_end
 
             provenance_cells.append({
                 "row": row_idx,
@@ -823,6 +826,8 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
 
         if not sheet_targets:
             raise DocumentParserError("No worksheets found in XLSX archive", code="INVALID_XLSX")
+        if len({name.casefold() for name, _ in sheet_targets}) != len(sheet_targets):
+            raise DocumentParserError("Worksheet names are ambiguous", code="INVALID_XLSX")
 
         # 3. Process worksheets and rows
         raw_sections_data: list[tuple[str, str, str | None, dict[str, Any]]] = []
@@ -847,6 +852,7 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
 
             sheet_headers: list[str] = []
             sheet_row_idx = 0
+            current_row_num = 0
 
             for elem in ws_root.iter():
                 tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
@@ -859,35 +865,35 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
                 total_rows_count += 1
 
                 row_attr_r = elem.attrib.get("r", "")
-                current_row_num = int(row_attr_r) if row_attr_r.isdigit() else sheet_row_idx
+                if row_attr_r and not re.fullmatch(r"[1-9][0-9]{0,6}", row_attr_r):
+                    raise DocumentParserError("Invalid worksheet row", code="INVALID_XLSX")
+                row_number = int(row_attr_r) if row_attr_r else current_row_num + 1
+                if not current_row_num < row_number <= 1_048_576:
+                    raise DocumentParserError("Invalid worksheet row order", code="INVALID_XLSX")
+                current_row_num = row_number
 
                 cells_in_row: list[dict[str, Any]] = []
-                col_counter = 0
+                next_col_idx = 0
 
                 for cell_elem in elem.iter():
                     ctag = cell_elem.tag.split("}")[-1] if "}" in cell_elem.tag else cell_elem.tag
                     if ctag != "c":
                         continue
 
-                    col_counter += 1
-                    if col_counter > MAX_XLSX_COLUMNS:
-                        break
-
                     coord = cell_elem.attrib.get("r", "")
                     if coord:
-                        m = re.match(r"^([A-Z]+)(\d+)$", coord.upper())
-                        if m:
-                            col_letter = m.group(1)
-                            row_num = int(m.group(2))
-                            col_idx = _col_letters_to_idx(col_letter)
-                        else:
-                            col_letter = _col_idx_to_letters(col_counter - 1)
-                            row_num = current_row_num
-                            col_idx = col_counter - 1
+                        m = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]{0,6})", coord.upper())
+                        if m is None or int(m.group(2)) != current_row_num:
+                            raise DocumentParserError("Invalid worksheet cell reference", code="INVALID_XLSX")
+                        col_idx = _col_letters_to_idx(m.group(1))
+                        if col_idx < next_col_idx or col_idx >= 16_384:
+                            raise DocumentParserError("Invalid worksheet column", code="INVALID_XLSX")
                     else:
-                        col_letter = _col_idx_to_letters(col_counter - 1)
-                        row_num = current_row_num
-                        col_idx = col_counter - 1
+                        col_idx = next_col_idx
+                    next_col_idx = col_idx + 1
+                    if col_idx >= MAX_XLSX_COLUMNS:
+                        break
+                    col_letter = _col_idx_to_letters(col_idx)
 
                     cell_type = cell_elem.attrib.get("t", "")
                     val = _extract_cell_value(cell_elem, cell_type, shared_strings)
@@ -895,8 +901,8 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
                         cells_in_row.append({
                             "col_idx": col_idx,
                             "col_letter": col_letter,
-                            "row": row_num,
-                            "coordinate": f"{col_letter}{row_num}",
+                            "row": current_row_num,
+                            "coordinate": f"{col_letter}{current_row_num}",
                             "value": val[:MAX_CELL_LENGTH],
                         })
 
@@ -998,8 +1004,8 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
             start_char = len(full_text) + 2
             full_text += "\n\n" + text
         end_char = len(full_text)
-        byte_start = len(full_text[:start_char].encode("utf-8"))
-        byte_end = len(full_text[:end_char].encode("utf-8"))
+        byte_start = sections[-1].byte_end + 2 if sections else 0
+        byte_end = byte_start + len(text.encode("utf-8"))
 
         sections.append(
             ExtractedSection(
@@ -1014,11 +1020,14 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
         )
 
         if "cell_placements" in meta:
+            previous_end = 0
+            previous_byte_end = byte_start
             for c_info, val_start_in_row, val_end_in_row in meta["cell_placements"]:
                 c_char_start = start_char + val_start_in_row
                 c_char_end = start_char + val_end_in_row
-                c_byte_start = len(full_text[:c_char_start].encode("utf-8"))
-                c_byte_end = len(full_text[:c_char_end].encode("utf-8"))
+                c_byte_start = previous_byte_end + len(text[previous_end:val_start_in_row].encode("utf-8"))
+                c_byte_end = c_byte_start + len(text[val_start_in_row:val_end_in_row].encode("utf-8"))
+                previous_end, previous_byte_end = val_end_in_row, c_byte_end
                 provenance_cells.append({
                     "sheet": meta["sheet"],
                     "row": c_info["row"],

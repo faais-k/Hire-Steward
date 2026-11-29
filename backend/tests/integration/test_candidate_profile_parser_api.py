@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.evidence_config import EvidenceSettings
+from backend.app.domain.candidate_evidence import storage_key_for_hash
 from backend.app.main import create_app
 from backend.tests.unit.test_document_parser import _build_synthetic_xlsx
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
@@ -266,6 +267,11 @@ def test_csv_upload_dual_blob_storage_and_fact_mapping_unreviewed(client: TestCl
 
     # Verify fact transitions to USER_VERIFIED only upon deliberate user action
     fact_id = fact_data["fact_id"]
+    sources = client.get(f"/api/v1/facts/{fact_id}/provenance?include_source=true")
+    assert sources.status_code == 200, sources.text
+    source = sources.json()[0]
+    assert source["snippet"] == skill_sec["text"]
+    assert [cell["cell_reference"] for cell in source["cells"]] == ["A2", "B2", "C2", "D2"]
     verify_resp = client.post(f"/api/v1/facts/{fact_id}/verify", headers=local_headers())
     assert verify_resp.status_code == 200
     assert verify_resp.json()["verification_state"] == "USER_VERIFIED"
@@ -361,6 +367,11 @@ def test_reopen_fact_source_returns_exact_snippet_and_cells(client: TestClient, 
         "xlsx": [{"sheet_name": "History", "row_index": 2, "column_index": 2, "cell_reference": "B2"}],
         "txt": [],
     }[extension])
+    blob_path = client.app.state.evidence_settings.storage_root / storage_key_for_hash(version["original_sha256"])
+    blob_path.write_bytes(b"changed synthetic fixture")
+    unavailable = client.get(f"/api/v1/facts/{mapped.json()['fact_id']}/provenance?include_source=true")
+    assert unavailable.status_code == 503
+    assert unavailable.json()["detail"] == "EVIDENCE_STORAGE_INTEGRITY_ERROR"
 
 
 def test_generated_csv_row_label_cannot_be_cited_as_a_source_cell(client: TestClient):
