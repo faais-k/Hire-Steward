@@ -56,14 +56,17 @@ jobs:
         run: uv run --locked python -m compileall -q backend/app backend/migrations
 
       - name: Select matching PostgreSQL backup tools
+        env:
+          CI_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
-          if [ ! -x /usr/lib/postgresql/17/bin/pg_dump ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y postgresql-client-17
-          fi
-          /usr/lib/postgresql/17/bin/pg_dump --version
-          /usr/lib/postgresql/17/bin/pg_restore --version
-          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+          tools_dir="$RUNNER_TEMP/postgres-tools"
+          mkdir -p "$tools_dir"
+          for tool in pg_dump pg_restore; do
+            printf '#!/bin/sh\nexec docker exec -i "%s" "%s" "$@"\n' "$CI_POSTGRES_CONTAINER" "$tool" > "$tools_dir/$tool"
+            chmod 700 "$tools_dir/$tool"
+            "$tools_dir/$tool" --version
+          done
+          echo "$tools_dir" >> "$GITHUB_PATH"
 
       - name: Run unit, SQLite, and PostgreSQL tests
         run: uv run --locked pytest -q

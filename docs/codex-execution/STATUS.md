@@ -2,6 +2,8 @@
 
 ## Nov 30 verification
 
+GitHub confirmed `ce4df89816de43daa763b33e422f078cf5b04618` on the candidate branch. [Hosted run 46323660070](https://github.com/faais-k/Hire-Steward/actions/runs/46323660070) passed lock, install and compilation, then exited 100 during PostgreSQL client package setup. The CI follow-up uses the two matching client executables in the already running postgres:17.11 service. The production code is unchanged. Promotion requires a successful new hosted run.
+
 **Local RC3 gates passed.** Complete Chromium finished 570/570 in 5.1 minutes, exit 0. Clean installation, startup, independent code review and both timing gates passed. Whole-database restore remains outside scope by explicit owner decision. Remote candidate publication and CI are recorded separately.
 
 The local candidate commit is `50652a0ce209510c901f07107615325d23a020f9`. Both FR-46 timing gates passed (6.504 s and 184.848 s wall). Read-only Git verification found only `bb285bc038f178eb829c08c2257fc9e1c40f46ad` on remote main and no remote candidate ref. Candidate install evidence lives under `test-results/rc3-install-59615885`. The first final Chromium attempt stopped before accessing a database because Docker Desktop was offline. The retry starts the dedicated E2E fixture and checks its database identity before running. Its output is `test-results/codex-ee577584289b-chromium.log`. A fresh independent reviewer accepted the seven-file RC3 change after verifying legacy field preservation, strict import validation, the mounted readiness contract and the profile fixture. Final release acceptance also requires the outstanding external gates.
