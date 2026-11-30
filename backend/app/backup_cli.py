@@ -138,11 +138,18 @@ def cmd_restore_drill(args: argparse.Namespace) -> int:
 
 
 def cmd_restore_target(args: argparse.Namespace) -> int:
-    try:
-        restore_to_target_database(Path(args.backup_dir or "."), args.target_database)
-    except (PermissionError, ValueError) as error:
-        print(f"[FAIL] Restore unavailable. {error}", file=sys.stderr)
-        return 1
+    passphrase = _resolve_passphrase(
+        args.passphrase_env,
+        prompt_if_missing=True,
+        prompt_text="Enter the synthetic backup passphrase (hidden): ",
+    )
+    report = restore_to_target_database(
+        args.backup_dir,
+        args.target_database,
+        passphrase=passphrase,
+        evidence_dir=args.evidence_dir,
+    )
+    print(json.dumps(report, indent=2))
     return 0
 
 
@@ -163,9 +170,10 @@ def main() -> None:
     p_drill.add_argument("--backup-dir", required=True, help="Path to the archive to verify")
     p_drill.add_argument("--passphrase-env", default=None, help="Environment variable name holding passphrase")
 
-    p_restore = subparsers.add_parser("restore", help="Report full database recovery authorization status")
-    p_restore.add_argument("--target-database", required=True, help="Requested restore target")
-    p_restore.add_argument("--backup-dir", default=None, help="Path to backup directory (defaults to latest)")
+    p_restore = subparsers.add_parser("restore", help="Restore an authenticated synthetic backup into a new recovery database")
+    p_restore.add_argument("--target-database", required=True, help="Explicit disposable recovery database name")
+    p_restore.add_argument("--backup-dir", type=Path, required=True, help="Path to the authenticated synthetic archive")
+    p_restore.add_argument("--evidence-dir", type=Path, required=True, help="New directory for restored evidence")
     p_restore.add_argument("--passphrase-env", default=None, help="Environment variable name holding passphrase")
 
     args = parser.parse_args()

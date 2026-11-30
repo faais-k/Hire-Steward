@@ -1,5 +1,7 @@
 # Execution constraints and blockers
 
+The latest owner decision supersedes the earlier whole-database exclusion below. Whole-database recovery is authorized only in a new isolated disposable environment with synthetic fixtures. Promotion to main is on hold. Hosted drafting remains disabled pending provider privacy, credentials and spend approval. The Nov 30 Ollama preflight found no executable on PATH or at the two standard Windows install paths, service, running process, model manifest directory, cached Docker image, or Ollama container. The default loopback model-list request returned connection refused. No configured alternative local runtime was found. Real installed-model inference is blocked.
+
 On Nov 30 the owner explicitly kept whole-database restore out of scope. No additional recovery database was created. The supported recovery check restores into an isolated schema and verifies the encrypted archive, files and canonical data. The operator's full-database restore entry point remains disabled.
 
 **Nov 30.** Both FR-46 gates now pass. RC3 is local at `50652a0`; publication and hosted CI remain open. Independent review accepted RC3's portability and Chromium fixture repairs. The owner deployment, installed Ollama, paid services and whole-database recovery have separate verification boundaries.

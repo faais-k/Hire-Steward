@@ -5,7 +5,8 @@
     Safely validates a backup package, its cryptographic manifest, and restores
     into a disposable schema within the configured jobpilot_test database.
     Supports secure hidden interactive passphrase input for encrypted backups.
-    Full database recovery requires separately authorized operator procedures.
+    With -TargetDatabase and -EvidenceDir, restores a synthetic test archive
+    into a new isolated recovery database identified by JOBPILOT_RECOVERY_DATABASE_URL.
 #>
 
 [CmdletBinding()]
@@ -14,13 +15,17 @@ param(
     [string]$TargetDatabase = "",
     [switch]$Drill = $false,
     [string]$PassphraseEnv = "",
-    [switch]$PromptPassphrase = $false
+    [switch]$PromptPassphrase = $false,
+    [string]$EvidenceDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 
-if (-not [string]::IsNullOrWhiteSpace($TargetDatabase)) {
-    throw "Full database restore is not authorized. Use a schema-scoped recovery drill."
+if ($TargetDatabase -and ($Drill -or -not $EvidenceDir)) {
+    throw "Supply -EvidenceDir and omit -Drill when restoring into a new recovery database."
+}
+if ($EvidenceDir -and -not $TargetDatabase) {
+    throw "-EvidenceDir requires an explicit -TargetDatabase."
 }
 if ([string]::IsNullOrWhiteSpace($BackupDir)) {
     throw "Supply -BackupDir with the archive to verify."
@@ -46,7 +51,13 @@ if ($PromptPassphrase -and [string]::IsNullOrWhiteSpace($env:HIRE_STEWARD_BACKUP
 }
 
 try {
-    $cmdArgs = @("run", "--locked", "python", "-m", "backend.app.backup_cli", "drill", "--backup-dir", $BackupDir)
+    $cmdArgs = @("run", "--locked", "python", "-m", "backend.app.backup_cli")
+    if ($TargetDatabase) {
+        $cmdArgs += @("restore", "--target-database", $TargetDatabase, "--evidence-dir", $EvidenceDir)
+    } else {
+        $cmdArgs += "drill"
+    }
+    $cmdArgs += @("--backup-dir", $BackupDir)
     if (-not [string]::IsNullOrWhiteSpace($PassphraseEnv)) {
         $cmdArgs += @("--passphrase-env", $PassphraseEnv)
     }

@@ -1,5 +1,11 @@
 # Hire-Steward execution checkpoint
 
+## Nov 30 isolated full-recovery work
+
+Two new source/target pairs completed persistent recovery and restart. The second run includes the POSIX evidence-directory permission repair. Both source inventories matched the recovered databases and files; eight HTTP responses matched and the next generated application history ID was correct. All four volumes belonged to the drills and were removed after identity verification. [Measurements](EVIDENCE.md#persistent-whole-workspace-recovery-after-postgresql-restart).
+
+The verified candidate is preserved at `53cac2e04fa76472341bd949e82c4dd1e65a6761` on `origin/codex/release-candidate-20261128`. [Hosted CI](https://github.com/faais-k/Hire-Steward/actions/runs/46323875454) passed 1,406 Python tests with one skip, 82 Vitest tests and 570 Chromium tests. The owner withheld promotion and authorized a fresh isolated PostgreSQL recovery drill with synthetic data. Follow-up branch: `codex/isolated-recovery-1130`. All existing databases and volumes remain protected.
+
 ## Nov 30 verification
 
 GitHub confirmed `ce4df89816de43daa763b33e422f078cf5b04618` on the candidate branch. [Hosted run 46323660070](https://github.com/faais-k/Hire-Steward/actions/runs/46323660070) passed lock, install and compilation, then exited 100 during PostgreSQL client package setup. The CI follow-up uses the two matching client executables in the already running postgres:17.11 service. The production code is unchanged. Promotion requires a successful new hosted run.

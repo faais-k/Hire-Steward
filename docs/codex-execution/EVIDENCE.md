@@ -1,5 +1,26 @@
 # Execution evidence
 
+## Persistent whole-workspace recovery after PostgreSQL restart
+
+The final repeat on fingerprint `1267a92206ac` used two more fresh clusters and passed with exit 0. It followed an independent review finding that POSIX directory metadata could change the published evidence root's permissions. The final implementation keeps that root private and includes a POSIX-specific regression. After restart, the second run reproduced the complete source inventory SHA-256 `9e03db9a7cd5e8de6a9ca76bb08a82d9959063bdc71bb0494478410c0d519a0c`, eight HTTP responses and the next generated history ID 104. Both new containers and volumes passed identity-checked cleanup. [Final local drill record](../../test-results/recovery-lab-1130/1175e6dad738456d8dee79719d073959/report.json).
+
+The Windows operator harness executed the production `backup` and `restore` CLI commands against two new PostgreSQL 17.11 clusters with separate, newly labelled volumes. It confirmed the role, database, container ID, volume mount, loopback binding and server system identifier inside the container and from the host. The synthetic source was `jobpilot_test` on cluster `7713894669634220071`. The empty target was `hire_steward_recovery_d56519a7c2ae4694abcdc63f32da1b8a` on cluster `7713894694845620263`. The archive used authenticated encryption. Wrong passphrase, mismatched target and a second restore onto populated storage each exited 1. The correct restore exited 0.
+
+| Independently measured | After restarting the target |
+| --- | --- |
+| 32 application tables, 33 synthetic rows, 24 foreign keys, 4 sequences, and 2 stored evidence files | The complete inventory matched the source, including FK flags, sequence values and file hashes. Aggregate SHA-256 `3b0f6b50e8aac5ab97f2bc07edfad64b5bfbddeb677665b261b92ca81ebd71ed`. |
+| Reviewed frozen packet, simulated attempt, status history, profile revisions, verified source fact and consent | A fresh loopback application returned ready and reproduced all eight sampled HTTP responses, including frozen handoff and both original and extracted document bytes. The frozen packet SHA-256 was `00074b84d0c2e5af98670c2602e5bb21ddc537e6419b477266f34d60afb36a9b`. |
+| Sequence intentionally advanced beyond the highest history ID | The next application status transition allocated ID 104, as predicted before backup. |
+| Cleanup | Rechecked both drill resource identities before removing their containers and volumes. Source inventory stayed unchanged through verification. Harness exit 0. |
+
+The scope is the application's PostgreSQL schema and evidence storage. Cluster users, server configuration and unrelated databases are outside the application archive. Derived Chroma indexes are rebuildable. [Local machine-readable report](../../test-results/recovery-lab-1130/d56519a7c2ae4694abcdc63f32da1b8a/report.json) · [Operator procedure](../operations-deployment.md#restore-a-synthetic-workspace-to-a-new-database).
+
+## Nov 30 preserved candidate and local Ollama preflight
+
+The remote candidate SHA `53cac2e04fa76472341bd949e82c4dd1e65a6761` passed [GitHub Actions run 46323875454](https://github.com/faais-k/Hire-Steward/actions/runs/46323875454). Linux ran 1,406 Python tests successfully with one skip in 137.82 seconds, all 82 Vitest tests, and all 570 Chromium cases in 2.4 minutes. The preceding failed workflow could not locate `postgresql-client-17`; the repaired workflow executed the 17.11 clients from its pinned service container. Main remains at `bb285bc`.
+
+The Windows host returned connection refused for `GET http://127.0.0.1:11434/api/tags`. PATH, standard Windows installation paths, process/service inventory, the default model-manifest directory, the configured local endpoint variables and Docker image/container inventory yielded no available Ollama runtime and model. No inference or download was performed.
+
 ## Nov 30 final portability repair
 
 The final production build and complete Chromium suite passed 570/570 in 5.1 minutes, exit 0, on fingerprint `ee577584289b79ef1240798b12ce14eaf2df783ea5cbcd34fd30bc78e6e087a4`. It exercised approval and manual handoff, migration and restore, interview practice, profile persistence and failure responses. [Chromium transcript](../../test-results/codex-ee577584289b-chromium.log).

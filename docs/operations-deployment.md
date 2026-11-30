@@ -1,6 +1,6 @@
 # Hire-steward — Operations and Deployment Runbook
 
-**Release-candidate operating scope (2026-11-29).** The Windows host runs one FastAPI process with persistent Chroma storage. Compose provides PostgreSQL and Redis. The isolated test environments exercise migrations, durable work and recovery. Greenhouse, Lever and Ashby each have a recorded public read. Installed Ollama inference, paid hosted inference, owner deployment and destructive whole-database recovery remain unverified. Consult the [release ledger](codex-execution/EVIDENCE.md) for the source revision and results of each check.
+**Release-candidate operating scope (2026-11-29).** The Windows host runs one FastAPI process with persistent Chroma storage. Compose provides PostgreSQL and Redis. The isolated test environments exercise migrations, durable work and recovery. Greenhouse, Lever and Ashby each have a recorded public read. Persistent recovery was verified in a new isolated pair of PostgreSQL clusters with synthetic fixtures. Installed Ollama inference, paid hosted inference and recovery of an owner workspace remain unverified. Consult the [release ledger](codex-execution/EVIDENCE.md) for the source revision and results of each check.
 
 ## 1. Deployment stages
 
@@ -175,6 +175,23 @@ For an operator-initiated workspace backup, pause workspace writes so the eviden
 To rehearse a selected archive, configure `JOBPILOT_TEST_DATABASE_URL` for a dedicated loopback `jobpilot_test` database and run `./restore-data.ps1 -Drill -BackupDir <archive-path> -PromptPassphrase`. The drill authenticates a local copy of the archive before decrypting it. It restores native archive rows into a transaction-scoped schema, validates file hashes, table counts, recorded row-content hashes, foreign keys and upgrade to the current Alembic head, then rolls back the schema. Older schema-compatible archives without row fingerprints report that check as unavailable. Legacy encrypted archives without authenticated encryption require a separate migration or recovery procedure.
 
 Use matching PostgreSQL client tools on the host when the test endpoint uses a non-default port. Test backup commands require explicit evidence and output directories. The recovery drill leaves the archive and source database untouched. Full database restoration requires separate authorization and an approved recovery environment.
+
+### Restore a synthetic workspace to a new database
+
+Use a newly provisioned, isolated PostgreSQL cluster, with new storage and a loopback-only binding. Identify its container ID, volume, published port and PostgreSQL role before creating any database. Give the synthetic source the dedicated name `jobpilot_test`. Give the empty destination a unique name such as the value generated below. Keep a record of the exact names and IDs so that restart and cleanup apply only to the resources created for this drill.
+
+```powershell
+$recoveryName = 'hire_steward_recovery_' + [guid]::NewGuid().ToString('N')
+```
+
+Point `JOBPILOT_TEST_DATABASE_URL` at the synthetic source and `JOBPILOT_RECOVERY_DATABASE_URL` at the new destination. Both URLs use `postgresql+psycopg://` with an explicit loopback host, port, role and database name. Supply credentials through a private process environment. Before the backup, check `current_database()` and `current_user` on each connection and confirm the destination has no application tables. Supply an existing backup output directory and a synthetic evidence root. Choose a new, absent directory for recovered evidence under an existing private parent.
+
+```powershell
+./backup-data.ps1 -Database jobpilot_test -EvidenceDir $sourceEvidence -BackupRoot $backupRoot -Encrypt
+./restore-data.ps1 -BackupDir $selectedArchive -TargetDatabase $recoveryName -EvidenceDir $recoveredEvidence -PromptPassphrase
+```
+
+Select the exact timestamped archive printed by the backup command. Stop further writes, restart only the new PostgreSQL instance, then reconnect to the recovery database. Compare row counts and canonical hashes, revision history, frozen packet hashes, application events, sequences, foreign-key definitions and stored evidence bytes with the source fixture. Start a separate loopback API using the **recovery** database and evidence path, a fresh Chroma root and disabled live discovery. Verify readiness and retrieve the recovered records through the API before closing the drill. Preserve an uncertain result for inspection; use a fresh empty target for another attempt.
 
 ## 7. Health and failure response
 

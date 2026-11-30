@@ -56,6 +56,8 @@ PBKDF2_ITERATIONS = 600_000
 SALT_BYTES = 32
 IV_BYTES = 16
 PROTECTED_DATABASES = frozenset({"jobpilot", "jobpilot_test", "jobpilot_e2e", "jobpilot_workspace"})
+RECOVERY_DATABASE_URL_ENV = "JOBPILOT_RECOVERY_DATABASE_URL"
+_DISPOSABLE_RECOVERY_DATABASE = re.compile(r"hire_steward_recovery_[a-f0-9]{32}")
 _SOURCE_SCHEMA = re.compile(r"public|(?:jobpilot_test|jobpilot_e2e|hire_steward_e2e)_[a-f0-9]{32}")
 _SQL_IDENTIFIER = rb'"?([a-z_][a-z0-9_]*)"?'
 _COPY_START = re.compile(rb'COPY ' + _SQL_IDENTIFIER + rb'\.' + _SQL_IDENTIFIER + rb' \(([^()]+)\) FROM stdin;')
@@ -69,7 +71,7 @@ def _run_postgres_cmd(
     tool: str,
     args: list[str],
     *,
-    container_name: str,
+    container_name: str | None,
     url: URL | None = None,
     stdin: Any = None,
     stdout: Any,
@@ -105,6 +107,8 @@ def _run_postgres_cmd(
     else:
         if url is not None:
             raise RuntimeError("Install pg_dump locally to back up the verified PostgreSQL endpoint.")
+        if container_name is None:
+            raise RuntimeError("Install pg_restore locally to restore a disposable recovery database.")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container_name):
             raise ValueError("Invalid PostgreSQL CLI container name.")
         docker_args = ["docker", "exec"]
@@ -721,6 +725,7 @@ def _load_archive_rows(
     sequences = set(inspector.get_sequence_names(schema=drill_schema))
     seen_tables: set[str] = set()
     seen_sequences: set[str] = set()
+    temporarily_deferred: list[tuple[str, str]] = []
 
     with connection.connection.driver_connection.cursor() as cursor, payload.open("rb") as archive:
         relations = [sql.Identifier(drill_schema, table) for table in columns]
@@ -730,11 +735,13 @@ def _load_archive_rows(
             for key in inspector.get_foreign_keys(table, schema=drill_schema):
                 if key["referred_schema"] not in (None, drill_schema):
                     raise ValueError("Recovery schema contains a cross-schema foreign key.")
-                cursor.execute(
-                    sql.SQL("ALTER TABLE {} ALTER CONSTRAINT {} DEFERRABLE").format(
-                        sql.Identifier(drill_schema, table), sql.Identifier(key["name"])
+                if not key["options"].get("deferrable", False):
+                    cursor.execute(
+                        sql.SQL("ALTER TABLE {} ALTER CONSTRAINT {} DEFERRABLE").format(
+                            sql.Identifier(drill_schema, table), sql.Identifier(key["name"])
+                        )
                     )
-                )
+                    temporarily_deferred.append((table, key["name"]))
         cursor.execute("SET CONSTRAINTS ALL DEFERRED")
 
         for line in archive:
@@ -765,20 +772,32 @@ def _load_archive_rows(
                     raise ValueError("Archive sequence does not match the migrated recovery schema.")
                 seen_sequences.add(sequence)
                 # A generated schema and an introspected sequence are the only possible target.
+                last_value, is_called = int(value), used == b"true"
                 cursor.execute(
                     "SELECT pg_catalog.setval(%s::regclass, %s, %s)",
-                    (f"{drill_schema}.{sequence}", int(value), used == b"true"),
+                    (f"{drill_schema}.{sequence}", last_value, is_called),
                 )
+                cursor.execute(
+                    sql.SQL("SELECT last_value, is_called FROM {}").format(sql.Identifier(drill_schema, sequence))
+                )
+                if cursor.fetchone() != (last_value, is_called):
+                    raise ValueError("Restored sequence state does not match the archive.")
             elif line.startswith((b"COPY ", b"INSERT ", b"SELECT pg_catalog.setval")):
                 raise ValueError("Unsupported data record in database archive.")
         if seen_tables != columns.keys() or seen_sequences != sequences:
             raise ValueError("Missing table or sequence data in database archive.")
-        # Force all deferred PostgreSQL foreign-key checks before rolling back.
+        # Check restored relationships before returning constraints to their migrated definitions.
         cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        for table, constraint in temporarily_deferred:
+            cursor.execute(
+                sql.SQL("ALTER TABLE {} ALTER CONSTRAINT {} NOT DEFERRABLE").format(
+                    sql.Identifier(drill_schema, table), sql.Identifier(constraint)
+                )
+            )
 
 
-def _verify_database_recovery(
-    url: URL, payload: Path, *, dump_info: dict[str, Any], drill_schema: str, recovered_evidence: Path,
+def _restore_application_data(
+    connection: Connection, payload: Path, *, dump_info: dict[str, Any], schema: str, recovered_evidence: Path,
 ) -> dict[str, Any]:
     source_schema = dump_info.get("source_schema", "public")
     if not _SOURCE_SCHEMA.fullmatch(source_schema):
@@ -791,54 +810,40 @@ def _verify_database_recovery(
     if archive_revision not in known_revisions:
         raise ValueError("Alembic version mismatch. The archive revision is unavailable.")
 
-    engine = create_engine(url, connect_args=postgres_connect_args(url), hide_parameters=True)
-    try:
-        with engine.connect() as connection:
-            with connection.begin() as transaction:
-                confirm_postgres_database(connection, POSTGRES_TEST_DATABASE)
-                connection.exec_driver_sql(f'CREATE SCHEMA "{drill_schema}"')
-                connection.exec_driver_sql(f'SET LOCAL search_path TO "{drill_schema}"')
-                connection.exec_driver_sql("SET LOCAL client_encoding TO 'UTF8'")
-                connection.exec_driver_sql("SET LOCAL DateStyle TO 'ISO, MDY'")
-                connection.exec_driver_sql("SET LOCAL IntervalStyle TO 'postgres'")
-                connection.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
-                config.attributes["connection"] = connection
-                command.upgrade(config, archive_revision)
-                _load_archive_rows(connection, payload, source_schema=source_schema, drill_schema=drill_schema)
+    connection.exec_driver_sql(f'SET LOCAL search_path TO "{schema}"')
+    connection.exec_driver_sql("SET LOCAL client_encoding TO 'UTF8'")
+    connection.exec_driver_sql("SET LOCAL DateStyle TO 'ISO, MDY'")
+    connection.exec_driver_sql("SET LOCAL IntervalStyle TO 'postgres'")
+    connection.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
+    config.attributes["connection"] = connection
+    command.upgrade(config, archive_revision)
+    _load_archive_rows(connection, payload, source_schema=source_schema, drill_schema=schema)
 
-                restored_revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-                if restored_revision != archive_revision:
-                    raise ValueError("Alembic version mismatch after archive rows were restored.")
-                expected_hashes = dump_info.get("table_content_sha256")
-                if expected_hashes is None:
-                    counts = _table_counts(connection, drill_schema)
-                else:
-                    counts, hashes = _table_fingerprints(connection, drill_schema)
-                if counts != dump_info["table_counts"]:
-                    raise ValueError("Table count mismatch between restored rows and archive manifest.")
-                if expected_hashes is not None and hashes != expected_hashes:
-                    raise ValueError("Table content hash mismatch between restored rows and archive manifest.")
-                blob_references_verified = "candidate_document_blobs" in counts
-                if blob_references_verified:
-                    records = connection.exec_driver_sql(
-                        "SELECT storage_key, content_hash, byte_size FROM candidate_document_blobs",
-                        execution_options={"stream_results": True},
-                    ).yield_per(512)
-                    with records:
-                        _verify_evidence_blobs(records, recovered_evidence)
+    restored_revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+    if restored_revision != archive_revision:
+        raise ValueError("Alembic version mismatch after archive rows were restored.")
+    expected_hashes = dump_info.get("table_content_sha256")
+    if expected_hashes is None:
+        counts = _table_counts(connection, schema)
+    else:
+        counts, hashes = _table_fingerprints(connection, schema)
+    if counts != dump_info["table_counts"]:
+        raise ValueError("Table count mismatch between restored rows and archive manifest.")
+    if expected_hashes is not None and hashes != expected_hashes:
+        raise ValueError("Table content hash mismatch between restored rows and archive manifest.")
+    blob_references_verified = "candidate_document_blobs" in counts
+    if blob_references_verified:
+        records = connection.exec_driver_sql(
+            "SELECT storage_key, content_hash, byte_size FROM candidate_document_blobs",
+            execution_options={"stream_results": True},
+        ).yield_per(512)
+        with records:
+            _verify_evidence_blobs(records, recovered_evidence)
 
-                command.upgrade(config, "head")
-                restored_head = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-                if restored_head != head:
-                    raise ValueError("Alembic head mismatch after validating the restored schema.")
-                transaction.rollback()
-            remaining = connection.exec_driver_sql(
-                "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s", (drill_schema,)
-            ).scalar()
-            if remaining is not None:
-                raise RuntimeError("Disposable recovery schema persisted after rollback.")
-    finally:
-        engine.dispose()
+    command.upgrade(config, "head")
+    restored_head = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+    if restored_head != head:
+        raise ValueError("Alembic head mismatch after validating the restored schema.")
 
     return {
         "database_restored": True,
@@ -851,9 +856,52 @@ def _verify_database_recovery(
         "row_content_hashes_verified": expected_hashes is not None,
         "referential_integrity_verified": True,
         "evidence_blob_references_verified": blob_references_verified,
-        "drill_schema_cleaned": True,
-        "drill_db_cleaned": True,  # Compatibility alias for earlier drill report consumers.
     }
+
+
+def _verify_database_recovery(
+    url: URL, payload: Path, *, dump_info: dict[str, Any], drill_schema: str, recovered_evidence: Path,
+) -> dict[str, Any]:
+    engine = create_engine(url, connect_args=postgres_connect_args(url), hide_parameters=True)
+    try:
+        with engine.connect() as connection:
+            with connection.begin() as transaction:
+                confirm_postgres_database(connection, POSTGRES_TEST_DATABASE)
+                connection.exec_driver_sql(f'CREATE SCHEMA "{drill_schema}"')
+                verified = _restore_application_data(
+                    connection, payload, dump_info=dump_info, schema=drill_schema, recovered_evidence=recovered_evidence,
+                )
+                transaction.rollback()
+            remaining = connection.exec_driver_sql(
+                "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s", (drill_schema,)
+            ).scalar()
+            if remaining is not None:
+                raise RuntimeError("Disposable recovery schema persisted after rollback.")
+    finally:
+        engine.dispose()
+    return {**verified, "drill_schema_cleaned": True, "drill_db_cleaned": True}
+
+
+def _read_backup_manifest(backup_dir: Path) -> dict[str, Any]:
+    manifest_path = _archive_path(backup_dir, "backup_manifest.json")
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing backup_manifest.json in {backup_dir}")
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _decode_archive(
+    restore_dump_path: Path, payload_path: Path, source_schema: str, container_name: str | None,
+) -> None:
+    with restore_dump_path.open("rb") as archive, payload_path.open("wb") as payload:
+        result = _run_postgres_cmd(
+            "pg_restore",
+            ["--data-only", "--strict-names", f"--schema={source_schema}", "--file=-"],
+            container_name=container_name,
+            stdin=archive,
+            stdout=payload,
+        )
+    if result.returncode:
+        raise RuntimeError(f"pg_restore archive decoding failed (exit {result.returncode}).")
 
 
 def execute_restore_drill(
@@ -864,10 +912,7 @@ def execute_restore_drill(
 ) -> dict[str, Any]:
     """Verify an archive and restore it into a transaction-scoped schema in jobpilot_test."""
     started = time.monotonic()
-    manifest_path = _archive_path(backup_dir, "backup_manifest.json")
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"Missing backup_manifest.json in {backup_dir}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = _read_backup_manifest(backup_dir)
     encryption_status = manifest.get("encryption", {}).get("status", "UNENCRYPTED")
     dump_info = manifest["database_dump"]
     source_schema = dump_info.get("source_schema", "public")
@@ -888,16 +933,7 @@ def execute_restore_drill(
             raise ValueError("Recovery database user must match the configured test database connection.")
         restore_dump_path = _restore_archive_files(staged_archive, temporary_dir, manifest, enc_key)
         payload_path = temporary_dir / "rows.sql"
-        with restore_dump_path.open("rb") as archive, payload_path.open("wb") as payload:
-            result = _run_postgres_cmd(
-                "pg_restore",
-                ["--data-only", "--strict-names", f"--schema={source_schema}", "--file=-"],
-                container_name=container_name,
-                stdin=archive,
-                stdout=payload,
-            )
-        if result.returncode:
-            raise RuntimeError(f"pg_restore archive decoding failed (exit {result.returncode}).")
+        _decode_archive(restore_dump_path, payload_path, source_schema, container_name)
         verified = _verify_database_recovery(
             url, payload_path, dump_info=dump_info, drill_schema=drill_schema, recovered_evidence=temporary_dir / "evidence",
         )
@@ -920,14 +956,118 @@ def execute_restore_drill(
     }
 
 
+def _require_empty_recovery_database(connection: Connection, target_database: str) -> None:
+    confirm_postgres_database(connection, target_database)
+    if not connection.exec_driver_sql("SELECT pg_catalog.pg_try_advisory_xact_lock(3812650124708001956)").scalar_one():
+        raise RuntimeError("Another restore is already active for this recovery database.")
+    empty = connection.exec_driver_sql(
+        """
+        WITH user_schemas AS (
+            SELECT oid, nspname FROM pg_catalog.pg_namespace
+            WHERE left(nspname, 3) <> 'pg_' AND nspname <> 'information_schema'
+        )
+        SELECT EXISTS (SELECT 1 FROM user_schemas WHERE nspname = 'public')
+          AND NOT EXISTS (SELECT 1 FROM user_schemas WHERE nspname <> 'public')
+          AND NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_depend d JOIN user_schemas s ON d.refobjid = s.oid
+            WHERE d.refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass
+          )
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql')
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_largeobject_metadata)
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_publication)
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger)
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_foreign_server)
+        """
+    ).scalar_one()
+    if not empty:
+        raise ValueError("Restore target must be a new, empty disposable recovery database.")
+
+
+def _publish_recovered_evidence(staged: Path, destination: Path) -> None:
+    # copytree applies the staging directory's permissions to the destination root.
+    if os.name == "posix":
+        staged.chmod(0o700)
+    destination.mkdir(mode=0o700, exist_ok=False)
+    owned_directory = destination.stat()
+    try:
+        shutil.copytree(staged, destination, dirs_exist_ok=True)
+    except BaseException:
+        if destination.resolve() == destination and os.path.samestat(destination.stat(), owned_directory):
+            shutil.rmtree(destination)
+        raise
+
+
 def restore_to_target_database(
     backup_dir: Path,
     target_database: str,
-    container_name: str = DEFAULT_DOCKER_CONTAINER,
+    container_name: str | None = None,
     db_user: str | None = None,
     passphrase: str | None = None,
+    *,
+    evidence_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Fail closed while a full-database restore environment lacks authorization."""
+    """Restore a synthetic archive into an explicitly provisioned, empty recovery database."""
     if target_database.strip().lower() in PROTECTED_DATABASES:
         raise ValueError("Safety violation: Cannot restore over protected database.")
-    raise PermissionError("Full database restore is not authorized. Use a schema-scoped recovery drill.")
+    if not _DISPOSABLE_RECOVERY_DATABASE.fullmatch(target_database):
+        raise PermissionError("Full database restore is not authorized for this target name.")
+    if container_name is not None:
+        raise ValueError("Full database restore uses the host pg_restore executable.")
+    url = parse_local_postgres_url(
+        os.getenv(RECOVERY_DATABASE_URL_ENV), database=target_database, label=RECOVERY_DATABASE_URL_ENV,
+    )
+    if db_user is not None and db_user != url.username:
+        raise ValueError("Recovery database user must match the configured disposable connection.")
+    if evidence_dir is None:
+        raise ValueError("Restore requires an explicit, absent evidence directory.")
+    if evidence_dir.exists() or evidence_dir.is_symlink():
+        raise FileExistsError("Restore requires a new evidence directory.")
+    destination = evidence_dir.resolve()
+    backup_dir = backup_dir.resolve()
+    if destination.is_relative_to(backup_dir) or backup_dir.is_relative_to(destination):
+        raise ValueError("Recovered evidence must be stored separately from the input archive.")
+    if not destination.parent.is_dir():
+        raise ValueError("The parent of the recovery evidence directory must already exist.")
+
+    manifest = _read_backup_manifest(backup_dir)
+    if manifest.get("source_database") not in TEST_DATABASE_ENV:
+        raise PermissionError("Full database restore is authorized only for synthetic test archives.")
+    if manifest.get("format_version") != BACKUP_FORMAT_VERSION_V2_ETM:
+        raise ValueError("Full database restore requires an authenticated encrypted archive.")
+    dump_info = manifest["database_dump"]
+    source_schema = dump_info.get("source_schema", "public")
+    if not _SOURCE_SCHEMA.fullmatch(source_schema) or not dump_info.get("table_content_sha256"):
+        raise ValueError("Full database restore requires a supported archive schema and row fingerprints.")
+
+    with TemporaryDirectory(prefix="hire-steward-full-recovery-") as temp_directory:
+        temporary_dir = Path(temp_directory)
+        staged_archive = temporary_dir / "input"
+        _stage_archive_files(backup_dir, staged_archive, manifest)
+        enc_key, _ = verify_backup_authenticity(staged_archive, manifest, passphrase)
+        if enc_key is None:
+            raise ValueError("Full database restore requires an authenticated encrypted archive.")
+        restored_evidence = temporary_dir / "evidence"
+        restored_evidence.mkdir(mode=0o700)
+        restore_dump_path = _restore_archive_files(staged_archive, temporary_dir, manifest, enc_key)
+        payload_path = temporary_dir / "rows.sql"
+        # Full recovery always decodes locally, independent of any configured backup container.
+        _decode_archive(restore_dump_path, payload_path, source_schema, container_name=None)
+        engine = create_engine(url, connect_args=postgres_connect_args(url), hide_parameters=True)
+        try:
+            with engine.begin() as connection:
+                _require_empty_recovery_database(connection, target_database)
+                verified = _restore_application_data(
+                    connection, payload_path, dump_info=dump_info, schema="public", recovered_evidence=restored_evidence,
+                )
+                # Preserve published evidence if the subsequent commit has an uncertain outcome.
+                _publish_recovered_evidence(restored_evidence, destination)
+        finally:
+            engine.dispose()
+
+    return {
+        **verified,
+        "target_database": target_database,
+        "evidence_directory": str(destination),
+        "evidence_restored_and_verified": True,
+        "manifest_authenticated": True,
+    }

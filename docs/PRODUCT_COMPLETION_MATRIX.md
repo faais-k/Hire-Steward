@@ -1,5 +1,7 @@
 # Product Completion Matrix: Hire-Steward
 
+**Persistent recovery follow-up.** FR-12/FR-48 passed the newly authorized encrypted recovery drill into a fresh synthetic database. Restarted application reads, historical packets, evidence bytes, FK properties and next-ID behavior matched source observations. See the [recovery evidence](codex-execution/EVIDENCE.md#persistent-whole-workspace-recovery-after-postgresql-restart).
+
 FR-02 now preserves legacy imported nested fields during unrelated edits in the workbench. Its focused UI and migration coverage exercise an object-valued contact email and a historical project structure. Full private profile revision history is retained in database backups. Portable profile export carries current profile state.
 
 **2026-11-29 release update.** The FR-46 amendment is approved. Public ATS verification has one live GET per provider. The Ashby response establishes source identity and an unsupported-currency rejection. Positive INR approval has local integration coverage. Current candidate fixes require final regression. [Evidence](codex-execution/EVIDENCE.md).
@@ -113,7 +115,7 @@ Local test, PostgreSQL and browser entries describe the verified scope or identi
 | FR-45 | Structured logs | Yes | Yes | JSON, redaction, HTTP headers and durable UUID propagation through successor tasks | Worker restart verified in task recovery | Response correlation headers | — | Non-UUID HTTP labels are scoped to that request |
 | FR-46 | Test pyramid | Yes | Yes | PASS. 44 feedback tests in 6.504 s wall and 1,309 offline passes in 184.848 s wall. The two offline Redis skips ran against the dedicated service. | 96 PostgreSQL and seven real Redis passed | 82 Vitest and 570 Chromium passed. | CI pending publication | [API evidence](codex-execution/API-CONTRACTS.md) and [timing results](codex-execution/EVIDENCE.md). |
 | FR-47 | Master journey | Yes | Yes | Backend workflow tests | Isolated browser schema | 26-step focused run passed | Fenced | Mixed DOM and API checks |
-| FR-48 | Fault recovery | Partial | Yes | Tamper, Redis outage, worker termination | Schema recovery, worker crash and terminated connection recovery | Browser portability journey | — | Full database recovery outside authorization |
+| FR-48 | Fault recovery | Partial | Yes | Tamper, Redis outage, worker termination | Schema recovery, worker crash and terminated connection recovery | Browser portability journey | — | Full synthetic application database recovery passed after restart; owner workspace recovery unverified |
 | DF-01 | Compensation singleton | Yes | Yes | Policy and API | Singleton and concurrency | HTTP contract | — | Trusted preference source |
 | DF-02 | Spreadsheet provenance | Yes | Yes | Spreadsheet parser and coordinates | Evidence persistence | Not separately verified | — | Scoped parser and source review |
 | DF-03 | Atomic claim and leases | Yes | Yes | Worker and queue tests | Concurrent fencing | System status | — | Lease ownership checked at commit |
