@@ -1,5 +1,9 @@
 # Hire-Steward execution checkpoint
 
+### Recovery branch hosted readiness repair
+
+GitHub verified recovery commit `9931f99` on `codex/isolated-recovery-1130`. Its [first hosted run](https://github.com/faais-k/Hire-Steward/actions/runs/46392764535) returned 503 immediately after pausing the worker. A deterministic SQLite WAL regression reproduced loss of the durable status change when another connection committed between the control transaction's read and write. The control transition now updates status and heartbeat with one UPDATE. The reproduction failed on the previous code and all 46 tests in the affected module passed after repair. The original candidate and main are preserved.
+
 ## Nov 30 isolated full-recovery work
 
 Two new source/target pairs completed persistent recovery and restart. The second run includes the POSIX evidence-directory permission repair. Both source inventories matched the recovered databases and files; eight HTTP responses matched and the next generated application history ID was correct. All four volumes belonged to the drills and were removed after identity verification. [Measurements](EVIDENCE.md#persistent-whole-workspace-recovery-after-postgresql-restart).

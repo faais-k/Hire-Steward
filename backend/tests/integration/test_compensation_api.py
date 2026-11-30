@@ -83,6 +83,36 @@ def test_readiness_tracks_required_local_worker_and_actual_heartbeat(tmp_path, m
         engine.dispose()
 
 
+def test_worker_control_persists_when_another_writer_commits_before_update(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from backend.app.services.background_worker import BackgroundWorker
+
+    path = tmp_path / "worker-control.sqlite"
+    engine = create_migrated_sqlite_file_engine(path)
+    factory = sessionmaker(bind=engine)
+    worker = BackgroundWorker(factory)
+    try:
+        with closing(sqlite3.connect(path)) as other:
+            assert other.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            with factory.begin() as session:
+                worker._record_heartbeat(session, None)
+
+            def competing_commit(conn, cursor, statement, parameters, context, executemany):
+                if statement.startswith("UPDATE background_workers"):
+                    with other:
+                        other.execute("UPDATE background_workers SET hostname='concurrent-host' WHERE worker_id=?",
+                                      (worker.worker_id,))
+
+            event.listen(engine, "before_cursor_execute", competing_commit)
+            worker._update_worker_row_status("PAUSED")
+            with factory() as session:
+                assert session.get(WorkerRow, worker.worker_id).status == "PAUSED"
+    finally:
+        engine.dispose()
+
+
 def test_readiness_rejects_failed_background_startup(migrated_factory, monkeypatch):
     from backend.app.services.background_worker import BackgroundWorker
 

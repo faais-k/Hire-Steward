@@ -1,5 +1,7 @@
 # Execution evidence
 
+The published recovery commit `9931f99` passed a clean offline Windows install, application startup and shutdown, 1,315 offline cases in 165.176 s wall and 91 isolated PostgreSQL cases (five real-Redis cases skipped in that PostgreSQL-only run). Independent full-recovery drills are recorded below. Hosted CI subsequently exposed a worker readiness race. The added WAL regression produced a stale durable status before repair and passed with the single-write transition. [Hosted failure](https://github.com/faais-k/Hire-Steward/actions/runs/46392764535).
+
 ## Persistent whole-workspace recovery after PostgreSQL restart
 
 The final repeat on fingerprint `1267a92206ac` used two more fresh clusters and passed with exit 0. It followed an independent review finding that POSIX directory metadata could change the published evidence root's permissions. The final implementation keeps that root private and includes a POSIX-specific regression. After restart, the second run reproduced the complete source inventory SHA-256 `9e03db9a7cd5e8de6a9ca76bb08a82d9959063bdc71bb0494478410c0d519a0c`, eight HTTP responses and the next generated history ID 104. Both new containers and volumes passed identity-checked cleanup. [Final local drill record](../../test-results/recovery-lab-1130/1175e6dad738456d8dee79719d073959/report.json).

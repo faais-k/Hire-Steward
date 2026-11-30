@@ -1140,10 +1140,11 @@ class BackgroundWorker:
         try:
             with self.session_factory() as session:
                 now = _get_db_wall_clock(session)
-                w_row = session.get(BackgroundWorkerModel, self.worker_id)
-                if w_row:
-                    w_row.status = status
-                    w_row.last_heartbeat_at = now
-                    session.commit()
+                session.execute(
+                    update(BackgroundWorkerModel)
+                    .where(BackgroundWorkerModel.worker_id == self.worker_id)
+                    .values(status=status, last_heartbeat_at=now)
+                )
+                session.commit()
         except Exception as exc:
             logger.debug("Could not update worker row status (%s)", type(exc).__name__)
