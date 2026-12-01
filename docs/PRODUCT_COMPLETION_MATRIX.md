@@ -2,6 +2,8 @@
 
 **December 1 Windows acceptance.** The isolated PostgreSQL and Chromium rerun passed all 154 selected checks, including the full candidate journey, after fixing FR-37 approval across PostgreSQL time zones. FR-06 evidence verification and FR-42 workbench startup passed with Ollama unavailable and hosted AI keys absent. An explicit optional Ollama model tag is supported. Installed-model inference on the reference T480s remains unverified. [First-use evidence](codex-execution/EVIDENCE.md#december-1-windows-first-use).
 
+**FR-46 final timing.** `cfc01ff` passed the Windows fast-feedback limit with 14.121 seconds wall and the complete offline limit with 212.292 seconds wall. The test selection and approved limits are unchanged. [Timing and service evidence](codex-execution/EVIDENCE.md#december-1-windows-first-use).
+
 **Persistent recovery follow-up.** FR-12/FR-48 passed the newly authorized encrypted recovery drill into a fresh synthetic database. Restarted application reads, historical packets, evidence bytes, FK properties and next-ID behavior matched source observations. See the [recovery evidence](codex-execution/EVIDENCE.md#persistent-whole-workspace-recovery-after-postgresql-restart).
 
 FR-02 now preserves legacy imported nested fields during unrelated edits in the workbench. Its focused UI and migration coverage exercise an object-valued contact email and a historical project structure. Full private profile revision history is retained in database backups. Portable profile export carries current profile state.
