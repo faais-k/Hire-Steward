@@ -23,7 +23,12 @@ test.describe('Tier 1: Feature 3 - Candidate Evidence Ingestion', () => {
     await expect(row).toContainText('UNREVIEWED');
     await row.getByRole('button', { name: 'View sources' }).click();
     await expect(row).toContainText(`bytes ${Buffer.byteLength(prefix)}–${Buffer.byteLength(prefix + label)}`);
-    await row.getByRole('button', { name: 'Verify', exact: true }).click();
+    // The first verification can also open the persistent Chroma index.
+    const [verification] = await Promise.all([
+      page.waitForResponse((response) => response.request().method() === 'POST' && /\/api\/v1\/facts\/[^/]+\/verify$/.test(response.url())),
+      row.getByRole('button', { name: 'Verify', exact: true }).click(),
+    ]);
+    expect(verification.status()).toBe(200);
     await expect(row).toContainText('USER_VERIFIED');
   });
 

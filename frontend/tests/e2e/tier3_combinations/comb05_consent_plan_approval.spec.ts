@@ -3,17 +3,18 @@ import { LOOPBACK_AUTH_HEADERS } from '../helpers/auth_headers';
 import { reviewFrozenPlan, seedTrustedPostingCompensation } from '../helpers/approval';
 
 test.describe('Tier 3: Combination 05 - Answer Bank Consent, Submission Plan Freeze & Decoupled Approval', () => {
+  test.describe.configure({ mode: 'serial' });
   let samplePostingId = '';
   let frozenPlanId = '';
   let frozenPlanHash = '';
 
-  test.beforeAll(async ({ request }) => {
+  test.beforeAll(async ({ request }, workerInfo) => {
     // 1. Ingest target job posting
     const intakeRes = await request.post('/api/v1/jobs/intake', {
       headers: LOOPBACK_AUTH_HEADERS,
       data: {
         title: `Principal SRE - Zero-Trust Systems ${Date.now()}`,
-        company: 'Apex Resilience Systems',
+        company: `Apex Resilience Systems ${workerInfo.workerIndex}`,
         location: 'Remote',
         description: 'Leading zero-trust architecture, automated failover drills, and state machine verification.',
       },

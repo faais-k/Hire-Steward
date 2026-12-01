@@ -1,5 +1,13 @@
 # Hire-Steward Engineering Handover
 
+## December 1 first-use acceptance
+
+The Windows candidate `af020c0d29708e118ec2fe4a2d240819cc9f54ed` passed hosted lock, build, PostgreSQL and Redis integration checks, with 1,424 Python passes and one skip, 82 Vitest passes, and 570 Chromium passes. The independent review of its change from `ff14c94` found no blocking defect in wiring, dependencies, or the local Ollama privacy boundary. The [current checkpoint](codex-execution/STATUS.md) tracks release promotion. [Candidate CI](https://github.com/faais-k/Hire-Steward/actions/runs/46705452105).
+
+Windows installed the candidate from its Git archive using the locked dependency caches. The fresh synthetic PostgreSQL 18.4 cluster reached migration `0020_profile_revisions`. Uvicorn served the compiled workbench and its assets, the Chroma status endpoint reported the expected storage engine, and the worker and scheduler started and shut down with Ollama unavailable and hosted credentials absent. This Windows lifecycle used PostgreSQL; real Redis integration and restart evidence are in the [execution ledger](codex-execution/EVIDENCE.md). The owner workspace and its upgrade remain outside the executed tests. [Windows installation and operator runbook](operations-deployment.md).
+
+Deterministic mode is suitable for routine operation on the T480s. Ollama supports an explicit lightweight tag, but the missing runtime and low measured memory prevented an installed-model smoke. Hosted drafting remains fenced pending privacy, credential and cost authorization. Public ATS read-only tests have separate evidence. The dated reports below record earlier milestones.
+
 **Recovery follow-up.** The verified candidate remains at `53cac2e` with [passing hosted CI](https://github.com/faais-k/Hire-Steward/actions/runs/46323875454). The owner subsequently authorized persistent recovery in a new synthetic environment. The follow-up restored all 32 application tables and both evidence blobs, restarted the target database, and retrieved eight matching application responses. Installed Ollama inference is blocked by the absent runtime and model. Promotion remains on hold. [Recovery evidence](codex-execution/EVIDENCE.md#persistent-whole-workspace-recovery-after-postgresql-restart).
 
 **November 30 release candidate.** The application code and browser contracts are frozen at commit `50652a0ce209510c901f07107615325d23a020f9`, on `codex/release-candidate-20261128`. The verified destination is the public `faais-k/Hire-Steward` repository. See the [current checkpoint](codex-execution/STATUS.md) for publication and CI status.

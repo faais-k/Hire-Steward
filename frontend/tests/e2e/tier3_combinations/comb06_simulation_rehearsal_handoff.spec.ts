@@ -3,18 +3,19 @@ import { LOOPBACK_AUTH_HEADERS } from '../helpers/auth_headers';
 import { reviewFrozenPlan, seedTrustedPostingCompensation } from '../helpers/approval';
 
 test.describe('Tier 3: Combination 06 - 4-Gate Simulation Replay Invalidation, Simulated ATS Rehearsal & Manual Handoff Packet', () => {
+  test.describe.configure({ mode: 'serial' });
   let samplePostingId = '';
   let sampleAppId = '';
   let frozenPlanId = '';
   let frozenPlanHash = '';
 
-  test.beforeAll(async ({ request }) => {
+  test.beforeAll(async ({ request }, workerInfo) => {
     // 1. Ingest target job posting
     const intakeRes = await request.post('/api/v1/jobs/intake', {
       headers: LOOPBACK_AUTH_HEADERS,
       data: {
         title: `Lead Systems Reliability Architect ${Date.now()}`,
-        company: 'HyperScale Distributed Systems',
+        company: `HyperScale Distributed Systems ${workerInfo.workerIndex}`,
         location: 'Remote',
         description: 'Verify 4-gate safety boundaries, ATS simulation rehearsals, and zero-egress manual handoff packets.',
       },
@@ -148,7 +149,7 @@ test.describe('Tier 3: Combination 06 - 4-Gate Simulation Replay Invalidation, S
       headers: LOOPBACK_AUTH_HEADERS,
       data: {
         title: `Error Simulation Test Job ${Date.now()}`,
-        company: 'ErrorSim Systems',
+        company: `ErrorSim Systems ${test.info().workerIndex}`,
         location: 'Remote',
         description: 'Testing error simulation modes without previous successful dispatch records.',
       },

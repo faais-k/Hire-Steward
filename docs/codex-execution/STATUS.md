@@ -2,6 +2,8 @@
 
 ## December 1 Windows first-use candidate
 
+The first-use run found that a non-UTC PostgreSQL session could reject a correctly recorded packet review. A focused test reproduced `USER_REVIEW_REQUIRED` for the same instant returned at `+05:30`. Approval now normalizes the database timestamp to UTC before comparing it with the frozen UTC review record. The regression also rejects a one-microsecond change. All 54 focused approval and replay tests passed. Browser rerun and final timing remain pending. [First-use evidence](EVIDENCE.md#december-1-windows-first-use).
+
 The published recovery baseline is `ff14c943ca0f179d262c03377ffb7756d0343dfe` with [passing hosted CI](https://github.com/faais-k/Hire-Steward/actions/runs/46442736768). The first-use branch adds an explicitly selectable optional model, defaults the Ollama adapter to `llama3.2:1b` and checks that the loopback daemon reports cloud disabled before sending a prompt. The affected adapter, preparation and contract selection passed 97 tests locally. The T480s preflight found no Ollama runtime or installed model and 0.56–0.60 GiB available physical memory. Deterministic drafting remains the daily-use setting. The next release checks are the clean Windows installation and synthetic workflow, final performance rerun, and hosted CI before fast-forwarding main.
 
 ### Recovery branch hosted readiness repair

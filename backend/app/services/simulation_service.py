@@ -1278,7 +1278,7 @@ def verify_recorded_review(plan: SubmissionPlanModel, app: TrackedApplication, p
     if (
         plan.review_state != "USER_REVIEWED"
         or not reviewed_at or not isinstance(evidence, dict)
-        or reviewed_at.isoformat() != evidence.get("reviewed_at")
+        or reviewed_at.astimezone(timezone.utc).isoformat() != evidence.get("reviewed_at")
         or evidence.get("packet_sha256") != plan.packet_sha256
         or app.reviewed_resume_sha256 != plan.resume_sha256
         or app.reviewed_cover_letter_sha256 != plan.cover_letter_sha256

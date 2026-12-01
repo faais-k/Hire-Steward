@@ -64,6 +64,7 @@ from backend.app.services.simulation_service import (
     execute_simulation,
     review_frozen_plan,
     verify_plan_integrity,
+    verify_recorded_review,
 )
 from backend.app.services.submission_eligibility import (
     EligibilityDecision,
@@ -274,6 +275,22 @@ def test_fr37_unreviewed_plan_fails_closed_with_user_review_required(db_session,
     assert track_data["outcome"] == "FAILED"
     assert track_data["status"] == "SIMULATED_FAILURE"
     assert track_data["error_code"] == "USER_REVIEW_REQUIRED"
+
+
+def test_fr37_recorded_review_matches_postgres_local_time_at_the_same_instant(db_session):
+    posting, app, plan = _seed_basic_pipeline(db_session)
+    plan.review_evidence = {"posting_hash": posting.current_raw_hash}
+    db_session.commit()
+    review_frozen_plan(db_session, plan.id, plan.packet_sha256)
+
+    recorded_at = datetime.fromisoformat(plan.review_evidence["reviewed_at"])
+    local_zone = timezone(timedelta(hours=5, minutes=30))
+    app.reviewed_at = recorded_at.astimezone(local_zone)
+    verify_recorded_review(plan, app, posting)
+
+    app.reviewed_at += timedelta(microseconds=1)
+    with pytest.raises(SimulationPolicyError, match="Review the exact frozen packet"):
+        verify_recorded_review(plan, app, posting)
 
 
 def test_fr37_approval_prerequisites_fail_on_tampered_integrity(db_session):
