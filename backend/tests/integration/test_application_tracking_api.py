@@ -8,8 +8,6 @@ import tempfile
 from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -17,6 +15,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
 
 
@@ -31,10 +30,7 @@ def api_client(tmp_path: Path):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = Path(tempfile.gettempdir()) / "hire-steward-tracking-tests" / uuid4().hex

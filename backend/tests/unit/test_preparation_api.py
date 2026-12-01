@@ -18,8 +18,6 @@ import tempfile
 from uuid import uuid4
 import pytest
 import httpx
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -39,6 +37,7 @@ from backend.app.db.models import (
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.evaluation.ollama_adapter import OllamaProviderAdapter
 from backend.app.main import create_app
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
 from backend.app.services import application_preparation
 from backend.app.services.ai_service import AIGatewayService
@@ -55,10 +54,7 @@ def prep_client():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
 
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = Path(tempfile.gettempdir()) / "hire-steward-prep-tests" / uuid4().hex

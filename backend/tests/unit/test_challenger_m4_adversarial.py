@@ -17,8 +17,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -71,6 +69,7 @@ from backend.app.services.submission_eligibility import (
     evaluate_same_company_cooldown,
     evaluate_submission_eligibility,
 )
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 from backend.tests.trusted_compensation_fixtures import seed_trusted_compensation
 
 
@@ -82,10 +81,7 @@ def session_factory():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     yield factory

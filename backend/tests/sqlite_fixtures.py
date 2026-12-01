@@ -38,17 +38,22 @@ def _migrated_image() -> bytes:
         engine.dispose()
 
 
+def load_migrated_sqlite_schema(engine: Engine) -> None:
+    """Populate a fresh in-memory engine without changing its transaction mode or pool."""
+    # Python may be built with an SQLite library that omits serialization.
+    if hasattr(sqlite3.Connection, "serialize"):
+        image = _migrated_image()
+        with engine.connect() as connection:
+            connection.connection.driver_connection.deserialize(image)
+    else:
+        _upgrade_to_head(engine)
+
+
 def create_migrated_sqlite_engine() -> Engine:
     """Copy the migration-built schema and seeds into a new database per caller."""
     engine = _new_engine()
     try:
-        # Python may be built with an SQLite library that omits serialization.
-        if hasattr(sqlite3.Connection, "serialize"):
-            image = _migrated_image()
-            with engine.connect() as connection:
-                connection.connection.driver_connection.deserialize(image)
-        else:
-            _upgrade_to_head(engine)
+        load_migrated_sqlite_schema(engine)
     except BaseException:
         engine.dispose()
         raise

@@ -4,6 +4,8 @@
 
 The Windows first-use candidate builds on `ff14c94`. Optional Ollama accepts an explicit local model tag and checks for cloud-disabled mode before sending a prompt. The T480s had 0.56–0.60 GiB of available RAM at preflight. The runtime and lightweight model were absent, so deterministic drafting is the daily-use configuration. See the [execution checkpoint](codex-execution/STATUS.md) for current release status.
 
+Windows approval testing found a comparison between UTC review evidence and a database timestamp in the local time zone. `f70a6d1` compares both in the recorded UTC representation and continues to enforce all packet and policy prerequisites. The isolated `Asia/Calcutta` PostgreSQL rerun passed all 154 Windows Chromium cases, and the same candidate passed 570 hosted Chromium cases. [Verification record](codex-execution/EVIDENCE.md#december-1-windows-first-use).
+
 The owner withheld main promotion and authorized a separate synthetic full-database recovery drill. It passed after PostgreSQL restart, including packet history, evidence, foreign keys and sequence behavior. The protected remote candidate is `53cac2e`. Recovery work is isolated on `codex/isolated-recovery-1130`. See [the latest evidence](codex-execution/EVIDENCE.md).
 
 RC3 at `50652a0` passed its complete local verification. The latest evidence includes the 570-case Chromium run, clean installation from committed source and independent acceptance of the legacy-portability repair. The owner kept whole-database recovery out of scope. See the top of the [execution checkpoint](codex-execution/STATUS.md) for remote release status.

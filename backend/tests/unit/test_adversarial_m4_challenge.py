@@ -33,8 +33,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
-from alembic.config import Config
-from alembic import command
 
 from backend.app.api.dependencies import get_session
 from backend.app.db.models import (
@@ -89,6 +87,7 @@ from backend.app.services.simulation_service import (
     sha256_hex,
     verify_plan_integrity,
 )
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 
 
 # ==============================================================================
@@ -102,10 +101,7 @@ def sqlite_engine():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
     yield engine
     engine.dispose()
 
