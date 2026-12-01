@@ -119,7 +119,8 @@ def test_blinded_evaluation_bounds_requests_and_keeps_transport_errors_private(
 
 @pytest.mark.parametrize(("done", "reason"), [(False, "stop"), (True, "length")])
 def test_blinded_ollama_rejects_incomplete_evaluations(done: bool, reason: str) -> None:
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"cloud": {"disabled": True}} if request.method == "GET" else {
+        "model": json.loads(request.content)["model"],
         "done": done,
         "done_reason": reason,
         "message": {"content": json.dumps(SAMPLE_EVAL_RESPONSE_JSON)},

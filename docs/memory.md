@@ -1,6 +1,8 @@
 # Hire-steward — Project Memory and Current Status
 
-**Last updated:** 2026-11-30
+**Last updated:** 2026-12-01
+
+The Windows first-use candidate builds on `ff14c94`. Optional Ollama accepts an explicit local model tag and checks for cloud-disabled mode before sending a prompt. The T480s had 0.56–0.60 GiB of available RAM at preflight. The runtime and lightweight model were absent, so deterministic drafting is the daily-use configuration. See the [execution checkpoint](codex-execution/STATUS.md) for current release status.
 
 The owner withheld main promotion and authorized a separate synthetic full-database recovery drill. It passed after PostgreSQL restart, including packet history, evidence, foreign keys and sequence behavior. The protected remote candidate is `53cac2e`. Recovery work is isolated on `codex/isolated-recovery-1130`. See [the latest evidence](codex-execution/EVIDENCE.md).
 

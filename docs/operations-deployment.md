@@ -49,13 +49,16 @@ The manual and scheduled discovery paths use the same persisted provider caps an
 | `VECTOR_STORAGE_ROOT` | Absolute private directory for the derived Chroma collections. Defaults to the HireSteward workspace vector directory under platform application data. Use a separate root for each workspace and a single application process per root. |
 | `ENABLE_BACKGROUND_SERVICES`, `LIVE_DISCOVERY_ENABLED` | Explicit background and external-discovery switches. Keep live discovery disabled during verification. |
 | `HIRE_STEWARD_OLLAMA_BASE_URL` | Optional literal HTTP loopback base URL for Ollama. |
+| `HIRE_STEWARD_OLLAMA_MODEL` | Model tag for optional local inference. Use `llama3.2:1b` for the lightweight configuration. |
 | `HIRE_STEWARD_GROQ_API_KEY`, `HIRE_STEWARD_GEMINI_API_KEY`, `HIRE_STEWARD_OPENAI_API_KEY`, `HIRE_STEWARD_ANTHROPIC_API_KEY` | Hosted credential slots for configured adapters. Hosted workbench inference remains fenced. |
 
 The committed `.env.example` must contain placeholders only. Start-up should fail with a clear safe message when critical configuration is missing. Do not print secret-bearing settings as part of diagnostic output.
 
 Provider credentials belong in private process environment variables or the ignored local environment file. The AI diagnostics view reports configured providers and the current dispatch boundary. Hosted drafting remains fenced even when a key is configured.
 
-For Ollama-assisted drafting, run the locally installed Ollama daemon with the `llama3.2` model available. The default address is `http://127.0.0.1:11434`. To use another port, set `HIRE_STEWARD_OLLAMA_BASE_URL` to a literal HTTP loopback address before starting the app. Select **Ollama (Local evidence selection)** in Settings, verify facts in Evidence, and generate a draft in Preparation. If the daemon or model is unavailable, start it and retry, or select deterministic drafting in Settings. Ollama selects relevant fact IDs. The app renders the draft and still requires review and approval. See [ADR-0029](decisions/ADR-0029-ollama-evidence-selection.md).
+Use deterministic drafting for daily operation on this T480s. It works without model weights, an Ollama daemon or hosted AI keys. The December 1 preflight measured 0.56–0.60 GiB of available physical memory out of 15.88 GiB. The optional 1B model download alone is 1.3 GB, before inference buffers and the rest of the application. The operator left the model uninstalled. Real inference latency, model memory use and output quality on this laptop remain unmeasured. [Official Ollama model listing](https://ollama.com/library/llama3.2:1b).
+
+For optional local inference on a host with sufficient memory, install Ollama separately, choose the model tag in `HIRE_STEWARD_OLLAMA_MODEL`, and confirm that exact tag is installed with `ollama list`. The default tag is `llama3.2:1b` and the default endpoint is `http://127.0.0.1:11434`. Set `OLLAMA_NO_CLOUD=1` in the Ollama daemon's environment and restart the daemon. Hire-Steward requires a daemon that reports cloud disabled through `/api/status` before sending a prompt. Select **Ollama (Local evidence selection)** in Settings, verify facts in Evidence, and generate a draft in Preparation. Ollama selects relevant fact IDs. The app renders the draft and still requires review and approval. If the daemon or model is unavailable, select deterministic drafting in Settings. See [ADR-0029](decisions/ADR-0029-ollama-evidence-selection.md).
 
 `DATABASE_URL` is the single SQLAlchemy/Alembic URL. `backend/alembic.ini` does not contain a second fallback URL; Alembic receives the URL through the runtime environment. Keep the URL host port, database, username, and password aligned with the corresponding Compose `POSTGRES_*` values. Never commit `.env` or use its development password outside a local environment.
 
@@ -83,6 +86,8 @@ try { $randomSource.GetBytes($secretBytes) } finally { $randomSource.Dispose() }
 ```
 
 The Compose configuration check validates the file without printing secrets.
+
+**Existing personal installation:** Keep the existing environment file, evidence paths, credentials, Compose project name and volumes together. Before an authorized migration, stop workspace writes, take an encrypted backup with the **currently installed** version, record the archive location and verify its recovery drill in a separate test database. The backup procedure is in section 6. Proceed with the upgrade only after that check succeeds. A fresh installation uses new private storage and a unique Compose project. Keep personal onboarding in the intended workspace and synthetic onboarding in its own test database.
 
 ```powershell
 docker compose --env-file .env config --quiet

@@ -228,12 +228,15 @@ def test_ollama_preparation_selects_only_verified_facts(
 
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "127.0.0.1"
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
         calls.append(json.loads(request.content))
         if revoke_during_selection:
             with prep_client.app.state.session_factory() as session:
                 session.get(CandidateFact, "fact_py_01").verification_state = "REJECTED"
                 session.commit()
         return httpx.Response(200, json={
+            "model": calls[-1]["model"],
             "done": True,
             "done_reason": "stop",
             "message": {"content": json.dumps({"fact_ids": selected})},

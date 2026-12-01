@@ -69,6 +69,65 @@ def test_invalid_ollama_environment_configuration_is_not_exposed(monkeypatch: py
         OllamaProviderAdapter()
 
 
+@pytest.mark.parametrize(("configured", "expected"), [(None, "llama3.2:1b"), ("qwen2.5:0.5b", "qwen2.5:0.5b")])
+def test_ollama_model_selection_matches_requests_and_diagnostics(monkeypatch, configured, expected) -> None:
+    monkeypatch.delenv("HIRE_STEWARD_OLLAMA_MODEL", raising=False)
+    if configured:
+        monkeypatch.setenv("HIRE_STEWARD_OLLAMA_MODEL", configured)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path == "/api/status"
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
+        assert json.loads(request.content)["model"] == expected
+        return httpx.Response(503)
+
+    adapter = OllamaProviderAdapter(transport=httpx.MockTransport(handler))
+    result = adapter.execute_inference(BlindedEvaluationSerializer().serialize({"case_id": "fixture"}))
+    assert result.http_status == 503
+    assert result.resolved_checkpoint_id == expected
+    assert expected in AIGatewayService().get_status()["supported_models"]
+
+
+def test_cloud_model_disables_only_local_ollama(monkeypatch) -> None:
+    monkeypatch.setenv("HIRE_STEWARD_OLLAMA_MODEL", "gpt-oss:120b-cloud")
+    providers = {item["provider_id"]: item for item in AIGatewayService().list_providers()}
+    assert providers["ollama"]["status"] == "NEEDS_CONFIGURATION"
+    assert providers["offline_mock"]["is_available"] is True
+    with pytest.raises(ValueError, match="local model"):
+        OllamaProviderAdapter()
+
+
+@pytest.mark.parametrize("status", [
+    httpx.Response(404),
+    httpx.Response(200, text="bad JSON"),
+    httpx.Response(200, json={"cloud": {"disabled": "true"}}),
+    httpx.Response(200, json={"cloud": {"disabled": False}}),
+])
+def test_ollama_withholds_prompt_unless_daemon_disables_cloud(status: httpx.Response) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/api/status"
+        assert not request.content
+        return status
+
+    adapter = OllamaProviderAdapter(transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError, match="must report cloud disabled"):
+        adapter.generate_structured("evaluation", "Synthetic fixture.")
+
+
+@pytest.mark.parametrize("identity", [{}, {"model": "other"}, {"model": "llama3.2:1b", "remote_host": "remote"}])
+def test_ollama_rejects_unexpected_response_identity(identity: dict) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
+        return httpx.Response(200, json={**identity, "done": True, "message": {"content": '{"answer":true}'}})
+
+    adapter = OllamaProviderAdapter(config=OllamaAdapterConfig(), transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError, match="unexpected model identity"):
+        adapter.generate_structured("evaluation", "Synthetic fixture.")
+
+
 def test_provider_status_distinguishes_configuration_and_availability(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HIRE_STEWARD_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
     monkeypatch.setenv("HIRE_STEWARD_GROQ_API_KEY", "fixture-only")
@@ -93,6 +152,8 @@ def test_ollama_request_paths_bypass_proxy_and_redact_redirect_response(monkeypa
 
     def mock_handler(request: httpx.Request) -> httpx.Response:
         requests.append(str(request.url))
+        if request.method == "GET":
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
         return httpx.Response(307, headers={"Location": "http://example.invalid"}, text="private fixture content")
 
     monkeypatch.setattr(httpx, "Client", tracked_client)
@@ -107,7 +168,7 @@ def test_ollama_request_paths_bypass_proxy_and_redact_redirect_response(monkeypa
     assert result.http_status == 307
     assert result.error_message == "Ollama responded with HTTP 307."
     assert result.raw_response_body == ""
-    assert requests == ["http://[::1]:11434/fixture/api/chat"] * 2
+    assert requests == ["http://[::1]:11434/fixture/api/status", "http://[::1]:11434/fixture/api/chat"] * 2
     assert client_options == [(False, False)] * 2
 
 
@@ -124,8 +185,11 @@ def test_ollama_gateway_requires_completed_structured_output(
     content: str, done: bool, done_reason: str, accepted: bool
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
         assert json.loads(request.content)["stream"] is False
         return httpx.Response(200, json={
+            "model": json.loads(request.content)["model"],
             "done": done,
             "done_reason": done_reason,
             "message": {"content": content},

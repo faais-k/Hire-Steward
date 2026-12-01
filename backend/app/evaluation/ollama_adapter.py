@@ -22,7 +22,10 @@ from backend.app.evaluation.anthropic_adapter import format_evaluation_prompt
 from backend.app.evaluation.blinded_serializer import BlindedCasePayload
 from backend.app.evaluation.credentials import (
     DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_MODEL,
     get_ollama_base_url,
+    get_ollama_model,
+    is_local_ollama_model,
     normalize_ollama_base_url,
 )
 from backend.app.evaluation.schema import (
@@ -38,10 +41,10 @@ class OllamaAdapterConfig(BaseModel):
 
     candidate_id: str = "evaluator_ollama"
     provider_id: str = "ollama"
-    model_alias: str = "llama3.2"
-    resolved_checkpoint_id: str = "llama3.2"
-    resolved_family_id: str = "llama3"
-    resolved_creator_entity: str = "meta"
+    model_alias: str = DEFAULT_OLLAMA_MODEL
+    resolved_checkpoint_id: str = Field(default_factory=lambda fields: fields["model_alias"])
+    resolved_family_id: str = Field(default_factory=lambda fields: "llama3" if fields["model_alias"] == DEFAULT_OLLAMA_MODEL else "unknown")
+    resolved_creator_entity: str = Field(default_factory=lambda fields: "meta" if fields["model_alias"] == DEFAULT_OLLAMA_MODEL else "unknown")
     base_url: str = Field(default=DEFAULT_OLLAMA_BASE_URL, repr=False)
     timeout_seconds: float = 30.0
     temperature: float = 0.0
@@ -61,7 +64,10 @@ class OllamaProviderAdapter(BaseProviderAdapter):
         base_url = normalize_ollama_base_url(config.base_url) if config is not None else get_ollama_base_url()
         if base_url is None:
             raise ValueError("Ollama endpoint must use a literal HTTP loopback address.")
-        self.config = (config or OllamaAdapterConfig()).model_copy(update={"base_url": base_url})
+        model = config.model_alias if config else get_ollama_model()
+        if not model or not is_local_ollama_model(model):
+            raise ValueError("Ollama requires a local model name and optional tag.")
+        self.config = (config or OllamaAdapterConfig(model_alias=model)).model_copy(update={"base_url": base_url})
         self._chat_url = f"{base_url}/api/chat"
         self.transport = transport
 
@@ -72,6 +78,14 @@ class OllamaProviderAdapter(BaseProviderAdapter):
             trust_env=False,
             follow_redirects=False,
         ) as client:
+            # Loopback daemons can proxy cloud models, including local aliases.
+            status = client.get(f"{self.config.base_url}/api/status")
+            try:
+                cloud = status.json()["cloud"] if status.status_code == 200 else {}
+            except (ValueError, KeyError, TypeError):
+                cloud = {}
+            if not isinstance(cloud, dict) or cloud.get("disabled") is not True:
+                raise RuntimeError("Ollama must report cloud disabled before receiving a prompt.")
             return client.post(
                 self._chat_url,
                 headers={"Content-Type": "application/json", "X-No-Store": "true"},
@@ -279,7 +293,8 @@ class OllamaProviderAdapter(BaseProviderAdapter):
         except (AttributeError, TypeError, ValueError, OverflowError):
             raise RuntimeError("Failed to parse Ollama response JSON.") from None
 
-    @staticmethod
-    def _require_completed_response(response: Any) -> None:
+    def _require_completed_response(self, response: Any) -> None:
         if not isinstance(response, dict) or response.get("done") is not True or response.get("done_reason") not in (None, "stop"):
             raise RuntimeError("Ollama returned incomplete output.")
+        if response.get("model") != self.config.model_alias or response.get("remote_model") or response.get("remote_host"):
+            raise RuntimeError("Ollama returned an unexpected model identity.")

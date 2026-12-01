@@ -47,10 +47,10 @@ from backend.app.evaluation.budget import (
     calculate_actual_cost,
     estimate_call_cost,
 )
-from backend.app.evaluation.credentials import load_provider_credentials
+from backend.app.evaluation.credentials import get_ollama_model, load_provider_credentials
 from backend.app.evaluation.gemini_adapter import GeminiAdapterConfig, GeminiProviderAdapter
 from backend.app.evaluation.groq_adapter import GroqAdapterConfig, GroqProviderAdapter
-from backend.app.evaluation.ollama_adapter import OllamaAdapterConfig, OllamaProviderAdapter
+from backend.app.evaluation.ollama_adapter import OllamaProviderAdapter
 from backend.app.evaluation.openai_adapter import OpenAIAdapterConfig, OpenAIProviderAdapter
 from backend.app.services import ai_spend
 from backend.app.services.user_settings import get_user_settings
@@ -246,7 +246,7 @@ class AIGatewayService:
             "gemini": (self._gemini_adapter.config if self._gemini_adapter else GeminiAdapterConfig()).resolved_checkpoint_id,
             "anthropic": (self._anthropic_adapter.config if self._anthropic_adapter else AnthropicAdapterConfig()).resolved_checkpoint_id,
             "openai": (self._openai_adapter.config if self._openai_adapter else OpenAIAdapterConfig()).resolved_checkpoint_id,
-            "ollama": (self._ollama_adapter.config if self._ollama_adapter else OllamaAdapterConfig()).model_alias,
+            "ollama": self._ollama_adapter.config.model_alias if self._ollama_adapter else get_ollama_model() or "unconfigured",
             "offline_mock": "offline-mock-evaluator",
             LOCAL_EMBEDDING_PROVIDER: DEFAULT_EMBEDDING_MODEL,
         }
@@ -278,7 +278,7 @@ class AIGatewayService:
                 results.append({
                     "provider_id": "ollama",
                     "name": "Local Ollama",
-                    "status": "CONFIGURED_UNVERIFIED" if base_url else "NEEDS_CONFIGURATION",
+                    "status": "CONFIGURED_UNVERIFIED" if creds.has_ollama else "NEEDS_CONFIGURATION",
                     "circuit_state": state,
                     "is_available": False,
                     "requires_key": False,

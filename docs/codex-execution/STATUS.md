@@ -1,5 +1,9 @@
 # Hire-Steward execution checkpoint
 
+## December 1 Windows first-use candidate
+
+The published recovery baseline is `ff14c943ca0f179d262c03377ffb7756d0343dfe` with [passing hosted CI](https://github.com/faais-k/Hire-Steward/actions/runs/46442736768). The first-use branch adds an explicitly selectable optional model, defaults the Ollama adapter to `llama3.2:1b` and checks that the loopback daemon reports cloud disabled before sending a prompt. The affected adapter, preparation and contract selection passed 97 tests locally. The T480s preflight found no Ollama runtime or installed model and 0.56–0.60 GiB available physical memory. Deterministic drafting remains the daily-use setting. The next release checks are the clean Windows installation and synthetic workflow, final performance rerun, and hosted CI before fast-forwarding main.
+
 ### Recovery branch hosted readiness repair
 
 GitHub verified recovery commit `9931f99` on `codex/isolated-recovery-1130`. Its [first hosted run](https://github.com/faais-k/Hire-Steward/actions/runs/46392764535) returned 503 immediately after pausing the worker. A deterministic SQLite WAL regression reproduced loss of the durable status change when another connection committed between the control transaction's read and write. The control transition now updates status and heartbeat with one UPDATE. The reproduction failed on the previous code and all 46 tests in the affected module passed after repair. The original candidate and main are preserved.

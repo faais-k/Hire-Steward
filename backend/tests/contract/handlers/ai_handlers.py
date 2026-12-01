@@ -34,6 +34,8 @@ def handle_ai_request(
     server: Any,
 ) -> tuple[int, dict[str, str], bytes]:
     """Dispatch AI inference request according to provider URL and scenario."""
+    if method == "GET" and path.endswith("/api/status"):
+        return 200, {"Content-Type": "application/json"}, b'{"cloud":{"disabled":true}}'
     # 1. Error Scenarios
     if scenario == "rate_limit":
         retry_sec = server.get_retry_after(path) if hasattr(server, "get_retry_after") else 25

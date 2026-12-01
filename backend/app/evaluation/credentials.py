@@ -11,6 +11,7 @@ Guarantees:
 from __future__ import annotations
 
 import os
+import re
 from ipaddress import ip_address
 from typing import Mapping
 from urllib.parse import urlsplit
@@ -18,6 +19,18 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "llama3.2:1b"
+
+
+def is_local_ollama_model(name: str) -> bool:
+    """Accept local model names and tags, excluding explicit cloud inference."""
+    return bool(re.fullmatch(r"(?:[\w.-]+/)?[\w.-]+(?::[\w.-]+)?", name, re.ASCII)) and not name.lower().endswith((":cloud", "-cloud"))
+
+
+def get_ollama_model(env: Mapping[str, str] | None = None) -> str | None:
+    source = os.environ if env is None else env
+    model = source.get("HIRE_STEWARD_OLLAMA_MODEL", "").strip() or DEFAULT_OLLAMA_MODEL
+    return model if is_local_ollama_model(model) else None
 
 
 class ProviderCredentials(BaseModel):
@@ -30,6 +43,7 @@ class ProviderCredentials(BaseModel):
     groq_api_key: SecretStr | None = Field(default=None, repr=False)
     gemini_api_key: SecretStr | None = Field(default=None, repr=False)
     ollama_base_url: str | None = Field(default=DEFAULT_OLLAMA_BASE_URL, repr=False)
+    ollama_model: str | None = DEFAULT_OLLAMA_MODEL
 
     @property
     def has_anthropic(self) -> bool:
@@ -49,7 +63,7 @@ class ProviderCredentials(BaseModel):
 
     @property
     def has_ollama(self) -> bool:
-        return bool(self.ollama_base_url)
+        return bool(self.ollama_base_url and self.ollama_model)
 
 
 def get_anthropic_api_key(env: Mapping[str, str] | None = None) -> SecretStr | None:
@@ -124,4 +138,5 @@ def load_provider_credentials(env: Mapping[str, str] | None = None) -> ProviderC
         groq_api_key=get_groq_api_key(env),
         gemini_api_key=get_gemini_api_key(env),
         ollama_base_url=get_ollama_base_url(env),
+        ollama_model=get_ollama_model(env),
     )
