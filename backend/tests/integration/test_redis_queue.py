@@ -266,7 +266,12 @@ def test_scheduled_discovery_redelivers_due_cursor_from_postgres(
     upgrade(postgres_database)
     factory = postgres_database.session_factory
     monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
-    observed_at = datetime.now(timezone.utc).replace(hour=4, minute=30, second=0, microsecond=0)
+    # Subscription leases are issued by PostgreSQL using its real clock.
+    with factory() as session:
+        observed_at = job_discovery._get_db_wall_clock(session).astimezone(timezone.utc)
+    scheduled_slot = observed_at.replace(hour=4, minute=30, second=0, microsecond=0)
+    if scheduled_slot > observed_at:
+        scheduled_slot -= timedelta(days=1)
     current_time = observed_at
     for service in (background_worker, job_discovery, source_request_budget):
         monkeypatch.setattr(service, "_get_db_wall_clock", lambda _session: current_time)
@@ -301,7 +306,7 @@ def test_scheduled_discovery_redelivers_due_cursor_from_postgres(
     scheduler.unregister_job("checkpoint_maintenance")
     scheduler.unregister_job("task_run_cleanup")
     with factory() as session:
-        initial_id, = scheduler.tick(session, observed_at)
+        initial_id, = scheduler.tick(session, scheduled_slot)
 
     assert BackgroundWorker(factory, worker_id="initial", dispatch_queue=queue).run_once()
     with factory() as session:
