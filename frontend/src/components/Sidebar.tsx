@@ -285,8 +285,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <div className="sidebar-bottom">
           <div className="fixture-notice">
-            <strong>Local-First Mode</strong><br />
-            Loopback enforced. External scraping &amp; telemetry disabled.
+            <strong>Local workspace</strong><br />
+            Check Source Registry and AI &amp; Usage for integration status.
           </div>
         </div>
       </aside>

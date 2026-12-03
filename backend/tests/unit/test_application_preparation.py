@@ -237,8 +237,22 @@ def test_build_application_draft_tailoring_and_traceability():
     assert "Lead Python Developer" in draft.cover_letter_markdown
     assert "Tech Labs" in draft.cover_letter_markdown
     assert "Pipeline Orchestrator" in draft.cover_letter_markdown
+    assert "hands-on work with Kubernetes" not in draft.cover_letter_markdown
     # Honest gap mention in cover letter
     assert "Rust" in draft.cover_letter_markdown
+
+
+def test_resume_explicitly_marks_unreviewed_claims_and_omits_unknown_end_date():
+    employment = make_evidence_item(
+        "fixture-employment", FactType.EMPLOYMENT.value,
+        {"title": "Engineer", "employer": "Example Studio", "start_date": "2024-07"},
+        verification_state=FactVerificationState.UNREVIEWED.value,
+    )
+    resume, claims = generate_tailored_resume("Engineering role", "Example Lab", [employment], [])
+    assert "Engineer — Example Studio [UNREVIEWED]" in resume
+    assert "Started 2024-07" in resume
+    assert "Present" not in resume
+    assert "Present" not in claims[0].statement
 
 
 def test_build_application_draft_excludes_conflicted_and_rejected():
@@ -482,4 +496,5 @@ def test_resume_summary_no_ungrounded_title_default():
         candidate_evidence=[emp_without_title],
     )
     assert "Software Professional" not in draft.resume_markdown
-    assert "Professional with documented experience at Acme Inc" in draft.resume_markdown
+    assert "Professional with recorded experience at Acme Inc" in draft.resume_markdown
+    assert "Present" not in draft.resume_markdown

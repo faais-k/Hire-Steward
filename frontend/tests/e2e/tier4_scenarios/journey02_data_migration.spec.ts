@@ -175,9 +175,9 @@ test.describe('Tier 4: Journey 02 - Full Data Portability Round-Trip (Export, Pr
     // Verify Portability view elements
     const portView = page.locator('#portability-view');
     await expect(portView).toBeVisible();
-    await expect(page.locator('text=Data Export & Backup')).toBeVisible();
+    await expect(page.locator('text=Export workspace data')).toBeVisible();
 
-    const exportBtn = page.locator('#portability-view button:has-text("Export Complete Backup")');
+    const exportBtn = page.locator('#portability-view button:has-text("Export JSON bundle")');
     await expect(exportBtn).toBeVisible();
     await exportBtn.click();
 

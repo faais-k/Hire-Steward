@@ -165,7 +165,7 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
             <span style={{ fontWeight: 600 }}>
               Pre-Socket Budget Consumption: ${(committedSpend + activeRes).toFixed(4)} of ${budgetCap.toFixed(2)}
             </span>
-            <span style={{ color: spentPct > 80 ? '#ef4444' : '#10b981', fontWeight: 600 }}>
+            <span style={{ color: spentPct > 80 ? 'var(--negative-ink)' : 'var(--positive-ink)', fontWeight: 600 }}>
               ${Math.max(0, budgetCap - (committedSpend + activeRes)).toFixed(2)} Headroom Left ({spentPct.toFixed(1)}% spent)
             </span>
           </div>
@@ -193,7 +193,7 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
 
           <div className="kpi-card" style={{ padding: '14px', borderRadius: '6px', backgroundColor: 'var(--color-bg-subtle, #f8fafc)', border: '1px solid var(--color-border, #e2e8f0)' }}>
             <span className="kpi-label" style={{ fontSize: '11px', color: '#64748b', textTransform: 'uppercase' }}>Committed Spend</span>
-            <span className="kpi-val" style={{ display: 'block', fontSize: '18px', fontWeight: 700, margin: '4px 0', color: '#10b981' }}>
+            <span className="kpi-val" style={{ display: 'block', fontSize: '18px', fontWeight: 700, margin: '4px 0', color: 'var(--positive-ink)' }}>
               {budgetAvailable ? `$${committedSpend.toFixed(4)}` : 'Unavailable'}
             </span>
             <span className="kpi-sub" style={{ fontSize: '11px', color: '#64748b' }}>Reconciled external spend</span>
@@ -266,8 +266,8 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
                         fontSize: '10px',
                         padding: '3px 6px',
                         borderRadius: '4px',
-                        backgroundColor: isReady ? '#e0f2fe' : '#f1f5f9',
-                        color: isReady ? '#0284c7' : '#64748b',
+                        backgroundColor: isReady ? 'var(--partial-bg)' : '#f1f5f9',
+                        color: isReady ? 'var(--partial-ink)' : '#64748b',
                         fontWeight: 600,
                       }}
                     >

@@ -201,20 +201,20 @@ export const InterviewView: React.FC<InterviewViewProps> = ({
   };
 
   const getScoreColor = (score: number) => {
-    if (score >= 80) return '#10b981'; // Green
-    if (score >= 60) return '#f59e0b'; // Amber
-    return '#ef4444'; // Red
+    if (score >= 80) return 'var(--positive-ink)';
+    if (score >= 60) return 'var(--warning-ink)';
+    return 'var(--negative-ink)';
   };
 
   return (
-    <div id="interview-view" className="view-container" style={{ padding: '24px', maxWidth: '1200px', margin: '0 auto' }}>
+    <main id="interview-view" className="view-container" style={{ padding: '24px', maxWidth: '1200px', margin: '0 auto' }}>
       {/* Top Header Card */}
       <div className="section-card" style={{ marginBottom: '20px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
           <div>
-            <h1 className="section-title" style={{ fontSize: '20px', marginBottom: '4px' }}>
+            <h2 className="section-title" style={{ fontSize: '20px', marginBottom: '4px' }}>
               🎯 Interview Preparation & Interactive Simulator
-            </h1>
+            </h2>
             <p style={{ color: 'var(--color-text-secondary, #64748b)', fontSize: '13px', margin: 0 }}>
               Practice realistic technical, behavioral, and situational interview scenarios with objective 4-criteria rubric evaluation and zero paid AI inference costs ($0.00).
             </p>
@@ -344,7 +344,7 @@ export const InterviewView: React.FC<InterviewViewProps> = ({
               <>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
                   <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                    <span className="badge" style={{ backgroundColor: 'var(--color-primary-light, #e0f2fe)', color: 'var(--color-primary, #0284c7)', fontSize: '11px', textTransform: 'uppercase', fontWeight: 600, padding: '3px 8px' }}>
+                    <span className="badge" style={{ backgroundColor: 'var(--partial-bg)', color: 'var(--partial-ink)', fontSize: '11px', textTransform: 'uppercase', fontWeight: 600, padding: '3px 8px' }}>
                       {activeQuestion.category}
                     </span>
                     <span style={{ fontSize: '12px', color: 'var(--color-text-secondary, #64748b)' }}>
@@ -688,6 +688,6 @@ export const InterviewView: React.FC<InterviewViewProps> = ({
           </div>
         </div>
       )}
-    </div>
+    </main>
   );
 };

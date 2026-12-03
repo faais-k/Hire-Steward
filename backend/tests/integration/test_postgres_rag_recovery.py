@@ -7,9 +7,10 @@ from fastapi.testclient import TestClient
 import pytest
 
 from conftest import PostgresDatabase, local_headers, upgrade
+from backend.tests.evidence_fixtures import seed_legacy_verified_fact
 from backend.app.api.routes import ai_router
 from backend.app.main import create_app
-from backend.app.services.candidate_evidence import create_fact, reject_fact, verify_fact
+from backend.app.services.candidate_evidence import create_fact, reject_fact
 from backend.app.services.rag_retrieval import CandidateTruthRAG
 from backend.app.services.vector_store import PersistentVectorStore, VectorIndexUnavailable, VectorSyncService
 
@@ -23,7 +24,7 @@ def test_answer_question_rebuilds_from_verified_postgres_facts(
     monkeypatch.setattr(ai_router, "rag_service", CandidateTruthRAG(store))
     with postgres_database.session_factory() as session:
         old = create_fact(session, fact_type="SKILL", value={"name": "Docker"}).id
-        verify_fact(session, old)
+        seed_legacy_verified_fact(session, old)
 
     app = create_app(session_factory=postgres_database.session_factory, enable_background_services=False)
     with TestClient(app) as client:
@@ -38,7 +39,7 @@ def test_answer_question_rebuilds_from_verified_postgres_facts(
         # Replace the canonical set in another session while keeping the same index row count.
         with postgres_database.session_factory() as session:
             new = create_fact(session, fact_type="SKILL", value={"name": "Kubernetes"}).id
-            verify_fact(session, new)
+            seed_legacy_verified_fact(session, new)
             reject_fact(session, old)
         assert answer("Docker")["source"] == "NONE"
         assert answer("Kubernetes")["fact_ids"] == [new]

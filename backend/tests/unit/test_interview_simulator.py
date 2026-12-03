@@ -120,6 +120,7 @@ class TestInterviewSimulatorService:
         assert job_title == "Senior Staff AI Engineer"
         assert len(questions) == 2
         assert any("Senior Staff AI Engineer" in q.text for q in questions)
+        assert all("DeepMind AI" in question.text and sub.id not in question.text for question in questions)
 
     def test_evaluate_empty_answer(self, in_memory_session: Session) -> None:
         result = evaluate_interview_answer(

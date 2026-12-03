@@ -2,16 +2,17 @@
 
 ## Current mounted API inventory
 
-The application exposes 91 OpenAPI operations, comprising 37 GET, 44 POST, seven PATCH, two PUT, and one DELETE. All 54 modifying operations declare `require_local_same_origin`. GET data export has the same guard.
+The application exposes 92 OpenAPI operations, comprising 38 GET, 44 POST, seven PATCH, two PUT, and one DELETE. All 54 modifying operations declare `require_local_same_origin`. GET data export has the same guard.
 
 The checked-in workbench is compiled before serving. A missing build returns HTTP 503 at the workbench entry, leaving health probes available. Worker lifecycle controls return HTTP 503 when the current process has no running worker. The detailed 2026-11-16 listing below is historical.
 
-The mounted contract tests exercise all 91 operations and all 55 same-origin guards. Separate tests verify that pause and resume update the live worker and its stored status. [Executed API contract evidence](codex-execution/API-CONTRACTS.md)
+The mounted contract tests exercise all 92 operations and all 55 same-origin guards. Separate tests verify that pause and resume update the live worker and its stored status. [Executed API contract evidence](codex-execution/API-CONTRACTS.md)
 
 | Method | Route | Current contract |
 | --- | --- | --- |
 | POST | `/api/v1/preparation/plan/{plan_id}/review` | Records review of the supplied frozen `packet_sha256`. A stale hash returns 409 `PLAN_CHANGED`. Review leaves application authorization at `REVIEW_REQUIRED`. |
 | POST | `/api/v1/preparation/plan/{plan_id}/approve` and `/api/v1/applications/{application_id}/plans/{plan_id}/approve` | Authorizes a separately reviewed packet subject to current proof and policy. Missing packet review returns 422 `USER_REVIEW_REQUIRED`. |
+| GET | `/api/v1/profile/documents/{document_id}/versions/{version_id}/preview` | Reopens a saved extraction with provenance coordinates. Returns 404 for a mismatched document or missing version. Unavailable extraction or regenerated text differing from the saved artifact returns 409. The preview uses verified blobs and `Cache-Control: no-store`. |
 
 **Generated:** 2026-11-16
 **Audit Scope:** Complete Starlette / FastAPI application routing tree (`backend.app.main:app`).

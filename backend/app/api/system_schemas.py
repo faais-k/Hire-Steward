@@ -43,6 +43,7 @@ class SchedulerStatus(TypedDict):
 
 
 class TaskQueueStatus(TypedDict):
+    counts_available: bool
     pending_tasks: int
     running_tasks: int
     completed_tasks: int

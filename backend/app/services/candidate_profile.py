@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from backend.app.db.models import CandidateProfile, CandidateProfileRevision
 from backend.app.domain.candidate_profile import (
     CompletenessReport, ProfileUpdateRequest, calculate_profile_completeness, normalized_profile_fields,
+    validate_profile_edits,
 )
 
 PROFILE_FIELDS = (
@@ -38,7 +39,7 @@ def _profile_fields(profile: CandidateProfile) -> dict[str, Any]:
 
 def update_profile(
     session: Session, profile_data: dict[str, Any] | ProfileUpdateRequest, profile_id: str = "default",
-    *, preserve_skill_strings: bool = False,
+    *, preserve_skill_strings: bool = False, validate_user_input: bool = False,
 ) -> CandidateProfile:
     """Flush the current state and its corresponding snapshot in the caller's transaction."""
     payload = ProfileUpdateRequest.model_validate(profile_data)
@@ -49,6 +50,9 @@ def update_profile(
         changes["contact_info"] = {**profile.contact_info, **changes["contact_info"]}
     if all(getattr(profile, key) == value for key, value in changes.items()):
         return profile
+
+    if validate_user_input:
+        validate_profile_edits(_profile_fields(profile), changes)
 
     for key, value in changes.items():
         setattr(profile, key, value)

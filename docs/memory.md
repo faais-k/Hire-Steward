@@ -1,6 +1,8 @@
 # Hire-steward — Project Memory and Current Status
 
-**Last updated:** 2026-12-01
+**December 2 personal onboarding branch.** Onboarding builds on published `5b44854`. The read-only check confirmed the personal database at `0020_profile_revisions` and two matching evidence blobs. The working tree combines the Evidence Ledger with the user's Fieldwork atlas. Independent visual and workflow review repaired unavailable diagnostics, saved empty targeting and mobile controls. Synthetic verification uses dedicated targets and its final snapshot is tracked in the onboarding ledger. [Onboarding record](product/PERSONAL_ONBOARDING.md).
+
+**Last updated:** 2026-12-02
 
 The Windows first-use candidate builds on `ff14c94`. Optional Ollama accepts an explicit local model tag and checks for cloud-disabled mode before sending a prompt. The T480s had 0.56–0.60 GiB of available RAM at preflight. The runtime and lightweight model were absent, so deterministic drafting is the daily-use configuration. See the [execution checkpoint](codex-execution/STATUS.md) for current release status.
 

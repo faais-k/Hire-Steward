@@ -32,18 +32,21 @@ export const SettingsView: React.FC = () => {
   const [initialStateHash, setInitialStateHash] = useState<string>('');
   const [isSaving, setIsSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   // Load settings on mount
   useEffect(() => {
+    let active = true;
+    setFeedback(null);
     api.getSettings()
       .then((s: UserSettings) => {
-        if (s) {
+        if (active) {
           const cd = s.same_company_cooldown_days ?? s.application_cooldown_days ?? 30;
           const dc = s.daily_application_cap ?? s.daily_submission_cap ?? 5;
           const comp = s.minimum_compensation?.amount ?? '100000.00';
-          const tr = s.target_roles && s.target_roles.length > 0 ? s.target_roles : CANONICAL_ROLES;
-          const tl = s.target_locations && s.target_locations.length > 0 ? s.target_locations : ['Remote', 'Bengaluru', 'India'];
-          const wa = s.workplace_arrangements && s.workplace_arrangements.length > 0 ? s.workplace_arrangements : ['remote', 'hybrid'];
+          const tr = s.target_roles ?? [];
+          const tl = s.target_locations ?? [];
+          const wa = s.workplace_arrangements ?? [];
           const sr = s.sponsorship_requirement ?? (typeof s.visa_sponsorship_required === 'string' ? s.visa_sponsorship_required : (s.visa_sponsorship_required ? 'required' : 'not_required'));
           const aiMode = s.ai_provider_mode ?? s.ai_operation_mode ?? 'OFFLINE_MOCK';
           const aiBudget = s.ai_budget_limit_usd ?? s.ai_budget_cap_usd ?? 5.0;
@@ -71,9 +74,10 @@ export const SettingsView: React.FC = () => {
         }
       })
       .catch(() => {
-        setFeedback({ type: 'error', message: 'Failed to load user settings from local API.' });
+        if (active) setFeedback({ type: 'error', message: 'Could not load saved settings.' });
       });
-  }, []);
+    return () => { active = false; };
+  }, [loadAttempt]);
 
   // Compute dirty state
   const isDirty = useMemo(() => {
@@ -111,14 +115,11 @@ export const SettingsView: React.FC = () => {
 
   // Validation
   const validationError = useMemo(() => {
-    if (targetRoles.length === 0) return 'At least one target role is required.';
-    if (targetLocations.length === 0) return 'At least one target location is required.';
-    if (workplaceArrangements.length === 0) return 'At least one workplace arrangement must be selected.';
-    if (cooldownDays < 0 || cooldownDays > 365) return 'Cooldown days must be between 0 and 365.';
-    if (dailyCap < 1 || dailyCap > 100) return 'Daily application cap must be between 1 and 100.';
-    if (aiBudgetLimitUsd < 0 || aiBudgetLimitUsd > 1000) return 'AI Budget cap must be between $0.00 and $1,000.00.';
+    if (!Number.isInteger(cooldownDays) || cooldownDays < 0 || cooldownDays > 730) return 'Cooldown must be a whole number from 0 to 730 days.';
+    if (!Number.isInteger(dailyCap) || dailyCap < 1 || dailyCap > 100) return 'Daily application cap must be a whole number from 1 to 100.';
+    if (!Number.isFinite(aiBudgetLimitUsd) || aiBudgetLimitUsd < 0 || aiBudgetLimitUsd > 1000) return 'AI budget cap must be between $0.00 and $1,000.00.';
     return null;
-  }, [targetRoles, targetLocations, workplaceArrangements, cooldownDays, dailyCap, aiBudgetLimitUsd]);
+  }, [cooldownDays, dailyCap, aiBudgetLimitUsd]);
 
   // Handlers for dynamic role pills
   const handleAddRole = (roleToAdd: string) => {
@@ -151,9 +152,7 @@ export const SettingsView: React.FC = () => {
   // Workplace arrangement checkbox toggle
   const handleToggleWorkplace = (arrangement: string) => {
     if (workplaceArrangements.includes(arrangement)) {
-      if (workplaceArrangements.length > 1) {
-        setWorkplaceArrangements(workplaceArrangements.filter((w) => w !== arrangement));
-      }
+      setWorkplaceArrangements(workplaceArrangements.filter((w) => w !== arrangement));
     } else {
       setWorkplaceArrangements([...workplaceArrangements, arrangement]);
     }
@@ -161,7 +160,7 @@ export const SettingsView: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (validationError) return;
+    if (!initialStateHash || isSaving || validationError) return;
     setIsSaving(true);
     setFeedback(null);
     try {
@@ -208,9 +207,7 @@ export const SettingsView: React.FC = () => {
       <div className="section-card" style={{ marginBottom: '20px' }}>
         <div className="section-header">
           <div>
-            <h1 className="section-title" style={{ fontSize: '20px', marginBottom: '4px' }}>
-              ⚙️ Settings, Matching Policies &amp; Thresholds
-            </h1>
+            <h2 className="section-title">Search and application policy</h2>
             <div className="state-desc" style={{ color: 'var(--color-text-secondary, #64748b)', fontSize: '13px' }}>
               Configure canonical target roles, search geographic scope, compensation floor, AI operation mode, and deterministic cooldowns.
             </div>
@@ -219,6 +216,7 @@ export const SettingsView: React.FC = () => {
 
         {feedback && (
           <div
+            role={feedback.type === 'error' ? 'alert' : 'status'}
             className={`alert ${feedback.type === 'success' ? 'alert-info' : 'alert-danger'}`}
             style={{
               marginTop: '16px',
@@ -231,16 +229,19 @@ export const SettingsView: React.FC = () => {
             }}
           >
             {feedback.message}
+            {!initialStateHash && <button type="button" className="btn-secondary" onClick={() => setLoadAttempt((value) => value + 1)}>Retry</button>}
           </div>
         )}
 
-        <form onSubmit={handleSubmit} style={{ marginTop: '20px' }}>
+        {!initialStateHash && !feedback && <p role="status">Loading saved settings…</p>}
+        {initialStateHash && <form onSubmit={handleSubmit} style={{ marginTop: '20px' }}>
           {/* SECTION 1: Target Role Taxonomy */}
           <div style={{ marginBottom: '24px', borderBottom: '1px solid var(--color-border, #e2e8f0)', paddingBottom: '20px' }}>
             <h3 style={{ fontSize: '15px', fontWeight: 600, marginBottom: '8px' }}>1. Target Role Taxonomy</h3>
             <p style={{ fontSize: '12px', color: 'var(--color-text-secondary, #64748b)', margin: '0 0 12px 0' }}>
               Define the AI and engineering roles you are targeting. Excluded roles (ML Engineer, Data Scientist) are filtered unless broadened roles are explicitly enabled.
             </p>
+            {targetRoles.length === 0 && <p className="state-desc">No target roles selected.</p>}
 
             {/* Current Active Role Pills */}
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
@@ -249,8 +250,8 @@ export const SettingsView: React.FC = () => {
                   key={role}
                   className="badge"
                   style={{
-                    backgroundColor: 'var(--color-primary-light, #e0f2fe)',
-                    color: 'var(--color-primary, #0284c7)',
+                    backgroundColor: 'var(--partial-bg)',
+                    color: 'var(--partial-ink)',
                     padding: '6px 12px',
                     borderRadius: '16px',
                     fontSize: '12px',
@@ -451,7 +452,7 @@ export const SettingsView: React.FC = () => {
                   value={cooldownDays}
                   onChange={(e) => setCooldownDays(Number(e.target.value))}
                   min={0}
-                  max={365}
+                  max={730}
                   style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--color-border, #cbd5e1)' }}
                 />
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary, #64748b)' }}>
@@ -577,9 +578,7 @@ export const SettingsView: React.FC = () => {
 
           {/* Validation Notice & Save Button */}
           {validationError && (
-            <div style={{ color: '#ef4444', fontSize: '12px', marginBottom: '12px' }}>
-              ⚠️ {validationError}
-            </div>
+            <p role="status" className="alert alert-danger">{validationError}</p>
           )}
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginTop: '20px' }}>
@@ -603,7 +602,7 @@ export const SettingsView: React.FC = () => {
               </span>
             )}
           </div>
-        </form>
+        </form>}
       </div>
     </main>
   );

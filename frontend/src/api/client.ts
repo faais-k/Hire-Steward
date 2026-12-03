@@ -6,6 +6,8 @@ import type {
   CandidateFact,
   FactProvenance,
   ParsedDocumentResult,
+  EvidenceDocument,
+  EvidenceDocumentVersion,
   AnswerBankItem,
   SourceConnectorConfig,
   SourceSubscription,
@@ -243,6 +245,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     });
+  },
+
+  async getEvidenceDocuments(): Promise<EvidenceDocument[]> {
+    return request<EvidenceDocument[]>('/api/v1/documents');
+  },
+
+  async getEvidenceDocumentVersions(documentId: string): Promise<EvidenceDocumentVersion[]> {
+    return request<EvidenceDocumentVersion[]>(`/api/v1/documents/${encodeURIComponent(documentId)}/versions`);
+  },
+
+  async getEvidenceDocumentPreview(documentId: string, versionId: string): Promise<ParsedDocumentResult> {
+    return request<ParsedDocumentResult>(
+      `/api/v1/profile/documents/${encodeURIComponent(documentId)}/versions/${encodeURIComponent(versionId)}/preview`,
+    );
   },
 
   async getFacts(): Promise<CandidateFact[]> {

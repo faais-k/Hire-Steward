@@ -1,5 +1,19 @@
 # Hire-Steward execution checkpoint
 
+## Fieldwork release and owner rollout
+
+The reported `7dfbfcbd116d` fingerprint was reproduced before release changes. The final design review found clipped Pipeline actions on narrow screens, low-contrast status text, and Interview and Opportunities semantics that needed correction. The candidate uses the existing Fieldwork tokens and layout conventions. Impeccable and UI/UX Pro Max were unavailable and were not used.
+
+The corrected release fingerprint is `c8e6234fd376`. An isolated locked build, TypeScript and all 88 Vitest cases passed. A fresh Chromium comparison covered 56 rendered view/width pairs and four evidence previews. Each view exposed one main landmark and the inspected controls had accessible names. At 320 and 390 pixels, Pipeline action labels stayed inside their buttons and the table provided a named keyboard-focusable scroll region. The mobile drawer trapped focus and Escape returned focus to its trigger at all three mobile widths. The browser reported zero page errors, console errors or page overflow. This was a scoped accessibility review. The complete checks remain in the operating and verification records.
+
+Release candidates are reviewed on the `codex/fieldwork-release` branch. Hosted verification must identify the release commit. Before owner startup, identify the existing host process or verify that none is running, verify the existing PostgreSQL and Redis containers and mounts, and use the read-only `jobpilot_workspace` and evidence checks. Record the fresh encrypted backup and successful isolated drill before activating the new build. Startup uses a single process with both background services and live discovery disabled. [Owner rollout procedure](../operations-deployment.md).
+
+## December 2 personal onboarding execution
+
+The starting release is `5b44854` on `main`. Working-tree fingerprint `7dfbfcbd116d` contains the Fieldwork theme, profile and timestamp fixes, evidence preview and packet guards, diagnostic repairs, and the fail-closed Windows launcher. The final local verification passed 1,361 offline Python, 96 PostgreSQL, seven real Redis, 88 Vitest, and 571 Chromium cases. Five Redis cases are included in the PostgreSQL count. Chroma rebuild and combined service startup and shutdown passed. FR-46 measured 5.981 and 145.350 seconds. The four-width browser probe captured 60 images with no viewport overflow or console errors.
+
+The read-only owner preflight confirmed `jobpilot_workspace`, migration `0020_profile_revisions`, and both evidence hashes. The final test resources were isolated and stopped after verification. The owner's released assets and personal records were preserved. Owner rollout, hosted CI for this candidate and fact corrections requiring the owner's confirmation remain open. [Onboarding ledger](../product/PERSONAL_ONBOARDING.md) · [Execution evidence](EVIDENCE.md#december-2-personal-onboarding-and-fieldwork).
+
 ## December 1 Windows first-use candidate
 
 The Windows first-use candidate `f70a6d1` passed all 154 local Chromium cases on PostgreSQL 18.4 and passed [hosted CI](https://github.com/faais-k/Hire-Steward/actions/runs/46709477976). The first run exposed a non-UTC PostgreSQL session rejecting a correctly recorded packet review. Approval now normalizes the database timestamp to UTC before comparing it with the frozen UTC review record. The regression also rejects a one-microsecond change. All 54 focused approval and replay tests passed. [First-use evidence](EVIDENCE.md#december-1-windows-first-use).

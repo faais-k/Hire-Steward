@@ -1,5 +1,11 @@
 # Hire-Steward Engineering Handover
 
+## December 2 Fieldwork and personal onboarding
+
+The onboarding candidate builds on released `5b44854`. The Fieldwork theme uses the supplied atlas and existing local APIs across 14 views. Saved evidence can be reopened and cited, profile coverage identifies fields to review, and approval requires currently supported facts. The Windows launcher checks the owner target and migration before startup. [Implementation and readiness](product/PERSONAL_ONBOARDING.md) · [Design system](design.md) · [Windows runbook](operations-deployment.md).
+
+Personal preflight and both existing blob hashes were verified read-only. Candidate verification used synthetic data in separate workspaces. The existing release and protected backup have no deployment changes from this effort. The [current checkpoint](codex-execution/STATUS.md) tracks fresh test results and remaining release checks.
+
 ## December 1 first-use acceptance
 
 The Windows candidate `af020c0d29708e118ec2fe4a2d240819cc9f54ed` passed hosted lock, build, PostgreSQL and Redis integration checks, with 1,424 Python passes and one skip, 82 Vitest passes, and 570 Chromium passes. The independent review of its change from `ff14c94` found no blocking defect in wiring, dependencies, or the local Ollama privacy boundary. The [current checkpoint](codex-execution/STATUS.md) tracks release promotion. [Candidate CI](https://github.com/faais-k/Hire-Steward/actions/runs/46705452105).

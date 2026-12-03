@@ -31,6 +31,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
+from backend.tests.evidence_fixtures import attach_http_text_source
 from backend.app.db.models import (
     AnswerBankItem,
     ApplicationAttempt,
@@ -548,6 +549,7 @@ def test_complete_20_step_export_import_roundtrip() -> None:
         assert res_fact.status_code == 201
         fact_id = res_fact.json()["fact_id"]
         assert res_fact.json()["verification_state"] == "UNREVIEWED"
+        attach_http_text_source(s_client, fact_id, str(res_fact.json()["value"]), local_headers())
         verified = s_client.post(f"/api/v1/facts/{fact_id}/verify", headers=local_headers())
         assert verified.status_code == 200, verified.text
         assert verified.json()["verification_state"] == "USER_VERIFIED"

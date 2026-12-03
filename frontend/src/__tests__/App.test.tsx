@@ -59,6 +59,7 @@ vi.mock('../api/client', () => {
           verification_state: 'USER_VERIFIED',
         },
       ]),
+      getEvidenceDocuments: vi.fn().mockResolvedValue([]),
       getAnswers: vi.fn().mockResolvedValue([
         {
           id: 'ans-1',
@@ -95,10 +96,11 @@ vi.mock('../api/client', () => {
       }),
       getActivity: vi.fn().mockResolvedValue([
         {
-          event_type: 'JOB_INGESTED',
-          entity_type: 'job_posting',
-          entity_id: 'job-1',
-          created_at: '2026-11-10T12:00:00Z',
+          id: 'job-1',
+          type: 'JOB_INGESTED',
+          title: 'Posting saved',
+          detail: 'A local posting was saved.',
+          timestamp: '2026-11-10T12:00:00Z',
         },
       ]),
       getSystemStatus: vi.fn().mockResolvedValue({
@@ -108,7 +110,7 @@ vi.mock('../api/client', () => {
         loopback_enforced: true,
         worker: { status: 'ACTIVE', active_tasks: 0 },
         scheduler: { status: 'RUNNING', timezone: 'Asia/Kolkata' },
-        queue: { pending: 0, failed: 0 },
+        queue: { counts_available: true, pending: 0, failed: 0 },
       }),
       getTasks: vi.fn().mockResolvedValue([]),
       getInterviewAttempts: vi.fn().mockResolvedValue([]),
@@ -127,11 +129,11 @@ describe('Hire-Steward React Application', () => {
 
     await waitFor(() => {
       expect(screen.getAllByText('Hire-Steward').length).toBeGreaterThan(0);
-      expect(screen.getByText('Job Discovery Workbench')).toBeInTheDocument();
-      expect(screen.getByText('Overview')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 1, name: 'Overview' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Overview' })).toBeInTheDocument();
       expect(screen.getAllByText('Opportunities').length).toBeGreaterThan(0);
       expect(screen.getAllByText('Pipeline').length).toBeGreaterThan(0);
-      expect(screen.getAllByText('JOB_INGESTED').length).toBeGreaterThan(0);
+      expect(screen.getByText('Posting saved')).toBeInTheDocument();
       expect(screen.getAllByText('85%').length).toBeGreaterThan(0);
     });
   });
@@ -142,6 +144,7 @@ describe('Hire-Steward React Application', () => {
     await waitFor(() => {
       expect(document.getElementById('nav-opportunities-btn')).toBeInTheDocument();
     });
+    expect(api.getEvidenceDocuments).not.toHaveBeenCalled();
 
     // Click Opportunities
     const oppBtn = document.getElementById('nav-opportunities-btn')!;
@@ -172,6 +175,7 @@ describe('Hire-Steward React Application', () => {
       expect(evidenceView).toBeInTheDocument();
       expect(evidenceView?.parentElement?.style.display).toBe('block');
     });
+    expect(api.getEvidenceDocuments).toHaveBeenCalledTimes(1);
 
     // Click System Health
     const systemBtn = document.getElementById('nav-system-btn')!;
@@ -198,7 +202,7 @@ describe('Hire-Steward React Application', () => {
   it('opens and closes the manual Add Job modal', async () => {
     render(<App />);
 
-    const addBtn = screen.getByRole('button', { name: /\+ Add Job/i });
+    const addBtn = screen.getByRole('button', { name: 'Add Job' });
     addBtn.focus();
     fireEvent.click(addBtn);
 
@@ -219,7 +223,7 @@ describe('Hire-Steward React Application', () => {
   it('keeps the details of an unsaved job when intake fails', async () => {
     vi.mocked(api.createJob).mockRejectedValueOnce(new Error('Check the posting URL'));
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: /\+ Add Job/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Job' }));
     fireEvent.change(screen.getByLabelText('Job Title *'), { target: { value: 'Platform Engineer' } });
     fireEvent.change(screen.getByLabelText('Employer Name *'), { target: { value: 'Platform team' } });
     fireEvent.change(screen.getByLabelText('Job Description Text *'), { target: { value: 'Maintain service reliability.' } });
@@ -246,7 +250,7 @@ describe('Hire-Steward React Application', () => {
       render(<App />);
       fireEvent.change(document.getElementById('search-input')!, { target: { value: 'unrelated query' } });
       fireEvent.change(screen.getByRole('combobox', { name: 'Filter by workplace type' }), { target: { value: 'remote' } });
-      fireEvent.click(screen.getByRole('button', { name: /\+ Add Job/i }));
+      fireEvent.click(screen.getByRole('button', { name: 'Add Job' }));
       fireEvent.change(screen.getByLabelText('Job Title *'), { target: { value: savedJob.title } });
       fireEvent.change(screen.getByLabelText('Employer Name *'), { target: { value: savedJob.employer_name } });
       fireEvent.change(screen.getByLabelText('Workplace Type'), { target: { value: 'on_site' } });

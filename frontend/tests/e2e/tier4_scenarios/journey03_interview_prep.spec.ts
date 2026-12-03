@@ -1,3 +1,4 @@
+import { attachSyntheticFactSource } from '../helpers/evidence';
 import { test, expect } from '@playwright/test';
 import { LOOPBACK_AUTH_HEADERS } from '../helpers/auth_headers';
 
@@ -41,6 +42,7 @@ test.describe('Tier 4: Journey 03 - Full Interview Preparation Flow (RAG Questio
     const factBody = await factRes.json();
     seededFactId = factBody.fact_id;
 
+    await attachSyntheticFactSource(request, seededFactId, JSON.stringify(factBody.value));
     const verification = await request.post(`/api/v1/facts/${seededFactId}/verify`, { headers: LOOPBACK_AUTH_HEADERS });
     expect(verification.status()).toBe(200);
     expect((await verification.json()).verification_state).toBe('USER_VERIFIED');

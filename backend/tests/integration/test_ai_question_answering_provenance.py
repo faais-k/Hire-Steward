@@ -6,6 +6,7 @@ import tempfile
 from uuid import uuid4
 
 import pytest
+from backend.tests.evidence_fixtures import seed_legacy_verified_fact
 from fastapi.testclient import TestClient
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
@@ -176,7 +177,7 @@ def test_verified_fact_with_provenance_returns_verified_evidence(app_env):
             storage=storage,
         )
         # Verify the fact explicitly
-        verify_fact(s, fact_id)
+        verify_fact(s, fact_id, storage)
 
     resp = client.post(
         "/api/v1/ai/answer-question",
@@ -237,8 +238,8 @@ def test_confidential_names_are_absent_from_answer_and_metadata(app_env):
             session, fact_type="EMPLOYMENT",
             value={"employer": private_names[1], "is_confidential": True, "title": "Kafka engineer"},
         )
-        verify_fact(session, project.id)
-        verify_fact(session, employer.id)
+        seed_legacy_verified_fact(session, project.id)
+        seed_legacy_verified_fact(session, employer.id)
         session.commit()
 
     response = client.post(

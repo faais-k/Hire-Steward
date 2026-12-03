@@ -7,6 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
+from backend.tests.evidence_fixtures import attach_http_text_source
+from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
 from backend.app.services import vector_store as index
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
@@ -21,7 +23,11 @@ def evidence_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(index, "vector_sync_service", index.VectorSyncService(store))
     engine = create_migrated_sqlite_engine()
     try:
-        app = create_app(session_factory=sessionmaker(bind=engine), enable_background_services=False)
+        app = create_app(
+            session_factory=sessionmaker(bind=engine, expire_on_commit=False),
+            evidence_settings=EvidenceSettings(storage_root=tmp_path / "evidence"),
+            enable_background_services=False,
+        )
         with TestClient(app) as client:
             yield client, store
     finally:
@@ -44,6 +50,7 @@ def test_verify_and_reject_update_chroma_immediately(evidence_client):
     fact_id = _create_fact(client)
     assert store.count() == 0
 
+    attach_http_text_source(client, fact_id, "PostgreSQL", HEADERS)
     assert client.post(f"/api/v1/facts/{fact_id}/verify", headers=HEADERS).status_code == 200
     assert store.get(ids=[fact_id])["ids"] == [fact_id]
 
@@ -67,6 +74,7 @@ def test_index_outage_leaves_the_committed_evidence_decision_available(
     monkeypatch.setattr(route_logger, "disabled", False)
     monkeypatch.setattr(route_logger, "handlers", [caplog.handler])
     monkeypatch.setattr(route_logger, "propagate", False)
+    attach_http_text_source(client, fact_id, "PostgreSQL", HEADERS)
     with caplog.at_level(logging.WARNING, logger=route_logger.name):
         response = client.post(f"/api/v1/facts/{fact_id}/verify", headers=HEADERS)
 

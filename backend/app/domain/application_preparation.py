@@ -33,6 +33,8 @@ from backend.app.domain.job_matching import (
     extract_requirements_from_snapshot,
 )
 
+_VERIFIED_FACT_STATES = {FactVerificationState.USER_VERIFIED.value, FactVerificationState.DOCUMENT_SUPPORTED.value}
+
 
 class ApplicationPreparationError(Exception):
     """Domain error during application draft generation."""
@@ -140,6 +142,10 @@ def filter_usable_evidence(
     return usable, unreviewed, conflicted
 
 
+def _unreviewed_label(item: CandidateEvidenceItem) -> str:
+    return " [UNREVIEWED]" if item.verification_state == FactVerificationState.UNREVIEWED.value else ""
+
+
 def generate_tailored_resume(
     job_title: str,
     employer_handle: str,
@@ -156,7 +162,7 @@ def generate_tailored_resume(
     # 1. Header
     lines.append(f"# Candidate Application Profile")
     lines.append(f"**Target Role:** {job_title} at {employer_handle}")
-    lines.append(f"*Tailored from verified candidate evidence records*\n")
+    lines.append("*Tailored from candidate evidence records*\n")
 
     # Group evidence by type
     skills = [e for e in usable_evidence if e.fact_type == FactType.SKILL.value]
@@ -176,26 +182,26 @@ def generate_tailored_resume(
 
     # 2. Summary
     lines.append("## Professional Summary")
-    if employment:
-        primary_emp = employment[0]
+    primary_emp = next((item for item in employment if item.verification_state in _VERIFIED_FACT_STATES), None)
+    if primary_emp:
         curr_title = primary_emp.value.get("title")
         curr_emp = primary_emp.value.get("employer")
         if curr_title and curr_emp:
-            summary_intro = f"Professional with documented experience as {curr_title} at {curr_emp}"
+            summary_intro = f"Professional with recorded experience as {curr_title} at {curr_emp}"
         elif curr_title:
-            summary_intro = f"Professional with documented experience as {curr_title}"
+            summary_intro = f"Professional with recorded experience as {curr_title}"
         elif curr_emp:
-            summary_intro = f"Professional with documented experience at {curr_emp}"
+            summary_intro = f"Professional with recorded experience at {curr_emp}"
         else:
-            summary_intro = "Professional with documented employment history"
-    elif skills:
-        summary_intro = "Candidate with documented technical skills"
+            summary_intro = "Professional with recorded employment history"
+    elif any(item.verification_state in _VERIFIED_FACT_STATES for item in skills):
+        summary_intro = "Candidate with verified technical skills"
     else:
         summary_intro = "Candidate profile with no verified employment or skill records"
 
-    if matched_skills:
-        skill_names = [str(s.value.get("name", "")) for s in matched_skills[:4]]
-        summary_intro += f", bringing documented capability in {', '.join(skill_names)}."
+    summary_skills = [str(s.value.get("name", "")) for s in matched_skills if s.verification_state in _VERIFIED_FACT_STATES]
+    if summary_skills:
+        summary_intro += f", bringing verified capability in {', '.join(summary_skills[:4])}."
     else:
         summary_intro += "."
 
@@ -231,7 +237,7 @@ def generate_tailored_resume(
         other_names = []
         for s in other_skills:
             name = str(s.value.get("name", "Skill"))
-            other_names.append(name)
+            other_names.append(f"{name}{_unreviewed_label(s)}")
             claims.append(
                 TailoredClaim(
                     claim_id=f"claim_{uuid4().hex[:8]}",
@@ -255,14 +261,14 @@ def generate_tailored_resume(
             title = val.get("title", "Position")
             employer = val.get("employer", "Company")
             start = val.get("start_date", "")
-            end = val.get("end_date") or "Present"
+            end = val.get("end_date", "")
+            dates = f"{start} – {end}" if start and end else f"Started {start}" if start else f"Ended {end}" if end else ""
             loc = val.get("location", "")
-            loc_str = f" | {loc}" if loc else ""
-            date_str = f"*{start} – {end}*" if start else ""
+            date_str = f"*{dates}*" if dates else ""
 
-            lines.append(f"### {title} — {employer}")
-            if date_str or loc_str:
-                lines.append(f"{date_str}{loc_str}")
+            lines.append(f"### {title} — {employer}{_unreviewed_label(emp)}")
+            if date_str or loc:
+                lines.append(" | ".join(value for value in (date_str, loc) if value))
 
             desc = val.get("description")
             if desc:
@@ -278,7 +284,7 @@ def generate_tailored_resume(
                     claim_id=f"claim_{uuid4().hex[:8]}",
                     fact_id=emp.fact_id,
                     fact_type=emp.fact_type,
-                    statement=f"Employment: {title} at {employer} ({start} - {end})",
+                    statement=f"Employment: {title} at {employer}" + (f" ({dates})" if dates else ""),
                     verification_state=emp.verification_state,
                     is_unreviewed=(emp.verification_state == FactVerificationState.UNREVIEWED.value),
                     provenance_count=len(emp.provenance),
@@ -295,7 +301,7 @@ def generate_tailored_resume(
             p_desc = val.get("description", "")
             techs = val.get("technologies")
 
-            lines.append(f"### {p_name}")
+            lines.append(f"### {p_name}{_unreviewed_label(proj)}")
             if p_desc:
                 lines.append(f"{p_desc}")
             if techs and isinstance(techs, list):
@@ -326,7 +332,7 @@ def generate_tailored_resume(
             grad = val.get("graduation_year", "")
             grad_str = f" ({grad})" if grad else ""
             field_str = f" in {field_name}" if field_name else ""
-            lines.append(f"- **{cred}{field_str}** — {inst}{grad_str}")
+            lines.append(f"- **{cred}{field_str}** — {inst}{grad_str}{_unreviewed_label(edu)}")
 
             claims.append(
                 TailoredClaim(
@@ -346,7 +352,7 @@ def generate_tailored_resume(
             c_name = val.get("name", "Certification")
             issuer = val.get("issuer", "")
             iss_str = f" (Issued by {issuer})" if issuer else ""
-            lines.append(f"- **{c_name}**{iss_str}")
+            lines.append(f"- **{c_name}**{iss_str}{_unreviewed_label(cert)}")
             claims.append(
                 TailoredClaim(
                     claim_id=f"claim_{uuid4().hex[:8]}",
@@ -372,12 +378,18 @@ def generate_tailored_cover_letter(
     gaps: list[JobRequirement],
 ) -> str:
     """Build a truthful, job-specific cover-letter draft grounded in candidate evidence."""
+    verified = [item for item in usable_evidence if item.verification_state in _VERIFIED_FACT_STATES]
+    if len(verified) != len(usable_evidence):
+        # Resume previews can show pending claims. The letter uses only verified support.
+        evaluations = [evaluate_requirement(item.requirement, verified) for item in matched_evaluations]
+        matched_evaluations = [item for item in evaluations if item.status == RequirementMatchStatus.MET]
+        gaps = [*gaps, *(item.requirement for item in evaluations if item.status != RequirementMatchStatus.MET)]
+    usable_evidence = verified
     lines: list[str] = []
 
     lines.append(f"Dear Hiring Team at {employer_handle},\n")
 
     # Group evidence
-    skills = [e for e in usable_evidence if e.fact_type == FactType.SKILL.value]
     employment = [e for e in usable_evidence if e.fact_type == FactType.EMPLOYMENT.value]
     projects = [e for e in usable_evidence if e.fact_type == FactType.PROJECT.value]
 
@@ -693,46 +705,43 @@ def build_recruiter_message(
     employer_handle: str,
     candidate_evidence: list[CandidateEvidenceItem],
     candidate_name: str = "Candidate",
-    candidate_headline: str = "",
     tone: str = "Professional & Direct",
 ) -> RecruiterMessageDraft:
     """Deterministically assemble a concise, tailored recruiter outreach message."""
-    usable, unreviewed, _ = filter_usable_evidence(candidate_evidence)
+    usable, _, _ = filter_usable_evidence(candidate_evidence)
+    verified = [item for item in usable if item.verification_state in _VERIFIED_FACT_STATES]
 
     subject = f"Inquiry: {candidate_name} – {job_title}"
-    cited_claims: list[TailoredClaim] = []
-
-    skills = [c.display_label for c in usable if c.fact_type == FactType.SKILL.value]
-    experiences = [c.display_label for c in usable if c.fact_type == FactType.EMPLOYMENT.value]
+    skills = [item for item in verified if item.fact_type == FactType.SKILL.value][:4]
+    experience = next((item for item in verified if item.fact_type == FactType.EMPLOYMENT.value), None)
 
     highlights: list[str] = []
+    mentioned = list(skills)
     if skills:
-        top_skills = ", ".join(skills[:4])
-        highlights.append(f"Core technical proficiencies: {top_skills}")
-        cited_claims.append(
-            TailoredClaim(
-                claim_id=f"claim_{uuid4().hex[:8]}",
-                fact_id=usable[0].fact_id if usable else "skill_summary",
-                fact_type="skill",
-                statement=top_skills,
-                verification_state="VERIFIED",
-                is_unreviewed=False,
-                provenance_count=1,
-                relevance_reason="Matches core role requirements",
-            )
+        highlights.append(f"Technical skills: {', '.join(item.display_label for item in skills)}")
+    if experience:
+        highlights.append(f"Experience: {experience.display_label}")
+        mentioned.append(experience)
+
+    cited_claims = [
+        TailoredClaim(
+            claim_id=f"claim_{uuid4().hex[:8]}",
+            fact_id=item.fact_id,
+            fact_type=item.fact_type,
+            statement=item.display_label,
+            verification_state=item.verification_state,
+            is_unreviewed=False,
+            provenance_count=len(item.provenance),
+            relevance_reason="Included in the message",
         )
-    if experiences:
-        top_exp = experiences[0]
-        highlights.append(f"Recent impact: {top_exp}")
+        for item in mentioned
+    ]
 
     body_lines = [
         f"Hi {employer_handle} Recruiting Team,",
         "",
         f"I am writing to express my strong interest in the {job_title} role at {employer_handle}.",
     ]
-    if candidate_headline:
-        body_lines.append(f"As a {candidate_headline}, I focus on delivering robust, high-impact systems.")
-
     if highlights:
         body_lines.append("")
         body_lines.append("Key qualifications from my background:")
@@ -741,7 +750,7 @@ def build_recruiter_message(
 
     body_lines.extend([
         "",
-        "I have prepared application materials tailored to this position and would welcome the opportunity to connect.",
+        "I would welcome the opportunity to discuss the position.",
         "",
         "Best regards,",
         candidate_name,

@@ -1,6 +1,7 @@
 import React from 'react';
 
 interface TopbarProps {
+  pageTitle: string;
   onToggleSidebar: () => void;
   isSidebarOpen: boolean;
   searchQuery: string;
@@ -11,6 +12,7 @@ interface TopbarProps {
 }
 
 export const Topbar: React.FC<TopbarProps> = ({
+  pageTitle,
   onToggleSidebar,
   isSidebarOpen,
   searchQuery,
@@ -47,14 +49,7 @@ export const Topbar: React.FC<TopbarProps> = ({
             <line x1="3" y1="18" x2="21" y2="18" />
           </svg>
         </button>
-        <h1 className="topbar-heading">Job Discovery Workbench</h1>
-        <span
-          className="tag"
-          id="view-mode-badge"
-          style={{ background: '#fef3c7', color: '#92400e', fontWeight: 600 }}
-        >
-          Offline Safe
-        </span>
+        <h1 className="topbar-heading">{pageTitle}</h1>
       </div>
 
       <div className="topbar-search" id="topbar-search-container">
@@ -87,15 +82,14 @@ export const Topbar: React.FC<TopbarProps> = ({
         <button
           type="button"
           id="add-job-btn"
-          className="btn-primary"
-          style={{ background: '#4338ca', gap: '6px' }}
+          className="btn-primary topbar-add-job"
           title="Add a user-supplied job for offline matching and review"
           onClick={onOpenAddJobModal}
         >
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" width="14" height="14" aria-hidden="true">
             <path d="M8 3v10M3 8h10" strokeWidth="2" strokeLinecap="round" />
           </svg>
-          <span>+ Add Job</span>
+          <span>Add Job</span>
         </button>
       </div>
     </header>

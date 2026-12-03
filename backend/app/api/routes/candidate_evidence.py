@@ -356,14 +356,15 @@ def get_provenance(
         _raise_safe(exc)
 
 
-@router.post("/facts/{fact_id}/verify", responses={404: FACT_NOT_FOUND})
+@router.post("/facts/{fact_id}/verify", responses={404: FACT_NOT_FOUND, 422: error_response("FACT_SOURCE_REQUIRED")})
 def verify_fact_endpoint(
     fact_id: str,
+    request: Request,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
 ) -> FactView:
     try:
-        fact = service.verify_fact(session, fact_id)
+        fact = service.verify_fact(session, fact_id, _storage(request))
     except CandidateEvidenceError as exc:
         _raise_safe(exc)
     result = _fact_view(fact)

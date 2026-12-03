@@ -34,7 +34,7 @@ The dedicated services used PostgreSQL 17.11 from `postgres@sha256:665dc7b37ac52
 
 Set a unique base64url `HIRE_STEWARD_REDIS_PASSWORD` of 32 to 128 characters in the untracked environment file and use the same environment for Compose and Uvicorn. Set `HIRE_STEWARD_REDIS_PORT` to override port 6379. Redis persists accepted messages with the append-only log. The System status API reports whether Redis is configured and connected. The worker falls back to canonical PostgreSQL claiming through Redis downtime and resumes stream delivery when Redis recovers. See [ADR-0023](decisions/ADR-0023-redis-task-dispatch-and-cache.md).
 
-The personal workspace operator can set `ENABLE_BACKGROUND_SERVICES=true` to run its worker and scheduler. A scheduled board read also requires separate live-discovery opt-in and an enabled board with current terms approval. Tests disable hosted discovery. System worker controls operate on the in-process worker, and an unavailable worker returns HTTP 503.
+The personal launcher disables the worker and scheduler at startup by default. Use `-EnableBackgroundServices` when you want to run local background jobs. The launcher keeps live discovery disabled in both modes. In a separately configured foreground deployment, scheduled board reads require live-discovery opt-in and an enabled board with current terms approval. System worker controls operate on the in-process worker, and an unavailable worker returns HTTP 503.
 
 The manual and scheduled discovery paths use the same persisted provider caps and cooldown after throttling. A failed permit check prevents the outbound read. See [ADR-0026](decisions/ADR-0026-persist-public-source-request-caps.md).
 
@@ -74,7 +74,7 @@ npm ci --prefix frontend
 npm run build --prefix frontend
 ```
 
-Edit the template for the intended database and set unique PostgreSQL and Redis passwords. Set `EVIDENCE_STORAGE_ROOT` and `VECTOR_STORAGE_ROOT` to separate absolute, private paths outside the checkout. Set a unique `COMPOSE_PROJECT_NAME` for a new deployment. The template initializes the development database `jobpilot`. For a new personal deployment managed with the native backup command, explicitly select `jobpilot_workspace` in both `POSTGRES_DB` and `DATABASE_URL` and set `ENABLE_BACKGROUND_SERVICES=true` to enable its worker and scheduler. Reserve that database for personal use. Verify the database name, port, and credentials in `DATABASE_URL` before migrations. Leave hosted discovery and hosted credentials unset for local verification.
+For a new deployment, edit the template for the intended database and set unique PostgreSQL and Redis passwords. Set `EVIDENCE_STORAGE_ROOT` and `VECTOR_STORAGE_ROOT` to separate absolute, private paths outside the checkout. Set a unique `COMPOSE_PROJECT_NAME` for a new deployment. The template initializes the development database `jobpilot`. Select `jobpilot_workspace` in both `POSTGRES_DB` and `DATABASE_URL` if this is a new personal deployment managed with the native backup command. Reserve that database for personal use. Verify the database name, port, and credentials in `DATABASE_URL` before migrations. Leave live discovery and hosted credentials unset for local verification.
 
 Generate each password separately with the following command. The hexadecimal output is accepted by Redis and needs no escaping in `DATABASE_URL`. Keep the values in the ignored `.env` file. Use a fresh PowerShell session for setup so existing environment variables do not override that file.
 
@@ -87,7 +87,7 @@ try { $randomSource.GetBytes($secretBytes) } finally { $randomSource.Dispose() }
 
 The Compose configuration check validates the file without printing secrets.
 
-**Existing personal installation:** Keep the existing environment file, evidence paths, credentials, Compose project name and volumes together. Before an authorized migration, stop workspace writes, take an encrypted backup with the **currently installed** version, record the archive location and verify its recovery drill in a separate test database. The backup procedure is in section 6. Proceed with the upgrade only after that check succeeds. A fresh installation uses new private storage and a unique Compose project. Keep personal onboarding in the intended workspace and synthetic onboarding in its own test database.
+The following Compose and migration commands are for a **new installation** on its own project and storage. The existing personal workspace has a separate restart procedure below.
 
 ```powershell
 docker compose --env-file .env config --quiet
@@ -122,7 +122,17 @@ Common connection errors: if the port is occupied, choose another `POSTGRES_PORT
 
 Stop the host API with Ctrl+C. Then run `docker compose --env-file .env stop db redis` for the intended Compose project. The service volumes remain available on the next start.
 
-Use the Compose and uv commands above for a new installation. The legacy `start-workspace.ps1` targets the existing `jobpilot_workspace` and a fixed Compose container. It can apply migrations to that database. Execution of that launcher and its companion operator scripts against the owner workspace is unverified.
+### Restart the existing personal workspace on Windows
+
+Keep the current `.env`, evidence and vector paths, credentials, Compose project and volumes together. The existing `.env` may point to the development database `jobpilot`. The personal launcher obtains the PostgreSQL credential from your environment or `.env` and builds its connection for `jobpilot_workspace` on the verified loopback port of `autonomous-job-search-agent-db-1`. It compares the underlying PostgreSQL cluster identity over the container and host connections, requires the `public` schema and the current migration head, and refuses to launch on a mismatch. The database check uses read-only connections. The launcher can use the existing installed dependency cache and keeps live discovery disabled.
+
+1. Start Docker Desktop. Check that the existing named PostgreSQL container is healthy. To resume the existing stopped container after a reboot, use `docker start autonomous-job-search-agent-db-1` and wait for health. Use the existing Redis container when operating local background jobs.
+2. Run `./start-workspace.ps1 -CheckOnly` from the repository root for a database and migration preflight. It does not launch an application or migrate the database.
+3. Run `./start-workspace.ps1`. Once ready, open `http://127.0.0.1:8000/workbench`. Use `-EnableBackgroundServices` only when you want the local worker and scheduler active. If the port is occupied by a manually started process, verify that process separately before deciding how to stop it.
+4. Run `./verify-workspace.ps1` for the direct personal database preflight and the responding loopback application's liveness, readiness, storage and deterministic zero-spend status. For a manually started server, independently confirm which database it uses. HTTP readiness describes the database in that process and does not identify it by name.
+5. Run `./stop-workspace.ps1` for a server started by the launcher. A foreground server stops with `Ctrl+C`. The PostgreSQL and Redis services keep their volumes for the next startup.
+
+For a separately authorized migration, stop personal workspace writes, take an encrypted backup with the **currently installed** version, record its location and verify the recovery drill in a separate authorized test environment. Follow section 6. Identify the actual owner database and use a deliberate operator connection for the migration. Retest launcher preflight after the upgrade.
 
 ## 5. Startup and upgrade procedure
 
@@ -145,9 +155,18 @@ Open `http://127.0.0.1:8000/workbench` after local readiness returns 200. Confir
 
 The [execution evidence](codex-execution/EVIDENCE.md) lists the exact isolated PostgreSQL, Redis and Chromium commands. The [completion matrix](PRODUCT_COMPLETION_MATRIX.md) identifies which hosted capabilities remain fenced.
 
+### Controlled Fieldwork rollout
+
+1. Verify successful hosted checks for the exact release commit and build that commit in a separate release directory using the locked dependencies. Keep the previous source, assets, and launcher available for rollback.
+2. Identify the loopback listener and its process ancestry. Check the existing PostgreSQL and Redis container IDs, loopback bindings and data mounts. Preserve the existing volumes and verify the protected evidence and vector directories. The default vector directory is `%LOCALAPPDATA%\HireSteward\workspace\vector_store`.
+3. Verify the owner database and application revision read-only with `start-workspace.ps1 -CheckOnly`. Check the size and SHA-256 of every database-referenced evidence blob and retain only the check results in the release record. With workspace writes quiesced, use the verified owner database URL and evidence directory to take a fresh encrypted backup. Retain the backup passphrase securely and independently. Run the isolated `restore-data.ps1 -Drill` procedure in section 6 before activating the candidate.
+4. Stop the verified prior application instance orderly if running and confirm its listener and related processes have exited. Start with `start-workspace.ps1` from the approved release directory and the verified evidence and vector roots in the private process environment. The launcher defaults to background services disabled and forces live discovery off. Launch one process against the vector root.
+5. Verify the new listener belongs to the launched instance, the database revision and evidence checks still match, and liveness, readiness, Redis, static assets, navigation, profile and evidence views pass. Record the commit, exact private backup location, recovery result and CI run in the operator's private release record.
+6. If activation fails, stop the candidate and verify the listener and any process using the vector root have exited. Relaunch the previous verified source and assets against the same stores after confirming schema compatibility. Keep the new backup and diagnostic records. Database recovery requires its own authorization and procedure.
+
 ### Daily use
 
-1. Complete **Candidate Profile** and review targeting, location and compensation in **Settings & Policy**. Upload a resume in **Candidate Profile** or add documents in **Evidence Library**. Review the source excerpt before verifying each claim.
+1. Complete **Candidate Profile** and review targeting, location and compensation in **Settings & Policy**. Open **Evidence Library** and select **Upload Evidence Document** to add a resume or other source. Review the source excerpt before verifying each claim.
 2. Use **Add Job** for a posting you already have. Search and filter in **Opportunities**, inspect the matched requirements and save the job to **Pipeline**. Review permissions for each board in **Source Registry** before enabling discovery. Credentials alone do not activate a source or hosted inference.
 3. In **Preparation**, edit the documents, create a frozen plan, inspect its documents and answers, then choose **Record Packet Review**. Choose **Approve Reviewed Packet** separately. Successful approval requires intact materials, current verified facts and consent, trusted compensation and a clear cooldown. Read Handoff before copying materials. After submitting elsewhere, confirm against the same reviewed packet. Use **Record a Past Submission** to save a historical date and notes. Use **Pipeline** to track later status and follow-ups.
 4. Use **Interview Prep** to practice and review saved attempts. In **Answer Bank**, grant reuse only for answers you want used for the exact saved question. Withdraw the permission there before preparing another packet.

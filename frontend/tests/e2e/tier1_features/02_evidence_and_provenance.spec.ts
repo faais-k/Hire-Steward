@@ -13,7 +13,7 @@ test.describe('Tier 1: Feature 3 - Candidate Evidence Ingestion', () => {
     await view.locator('input[type=file]').setInputFiles({
       name: 'sample-skills.txt', mimeType: 'text/plain', buffer: Buffer.from(prefix + label),
     });
-    const passage = view.getByLabel('Source passage');
+    const passage = view.getByRole('textbox', { name: 'Source passage', exact: true });
     await expect(passage).toHaveValue(prefix + label);
     await passage.evaluate((field: HTMLTextAreaElement, start) => field.setSelectionRange(start, field.value.length), prefix.length);
     await view.getByLabel('Fact type').selectOption('SKILL');
@@ -30,6 +30,33 @@ test.describe('Tier 1: Feature 3 - Candidate Evidence Ingestion', () => {
     ]);
     expect(verification.status()).toBe(200);
     await expect(row).toContainText('USER_VERIFIED');
+  });
+
+  test('Saved document can be reopened after reload and cited without another upload', async ({ page, request }) => {
+    const filename = `saved-evidence-${Date.now()}.txt`;
+    const content = 'Café infrastructure evidence';
+    const upload = await request.post('/api/v1/profile/parse-document', {
+      headers: { ...LOOPBACK_AUTH_HEADERS, 'content-type': 'text/plain', 'x-filename': filename },
+      data: Buffer.from(content),
+    });
+    expect(upload.status()).toBe(200);
+    const stored = await upload.json();
+    await page.goto('/workbench');
+    await page.locator('#nav-evidence-btn').click();
+    await expect(page.getByRole('button', { name: `Review ${filename}` })).toBeVisible();
+
+    await page.reload();
+    await page.locator('#nav-evidence-btn').click();
+    const view = page.locator('#evidence-view');
+    await view.getByRole('button', { name: `Review ${filename}` }).click();
+    await expect(view.getByRole('textbox', { name: 'Source passage', exact: true })).toHaveValue(content);
+    await view.getByLabel('Fact type').selectOption('SKILL');
+    await view.getByRole('button', { name: 'Add fact for review' }).click();
+    await expect(view.getByText('Fact added for review.')).toBeVisible();
+    const row = view.getByRole('row').filter({ hasText: content });
+    await expect(row).toContainText('UNREVIEWED');
+    await row.getByRole('button', { name: 'View sources' }).click();
+    await expect(row).toContainText(`Document version ${stored.document_version_id}`);
   });
 
   test('T1.03.1: Upload standard PDF resume; verify HTTP 200 and document IDs returned', async ({ request }) => {

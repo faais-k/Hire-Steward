@@ -1,5 +1,7 @@
 # Product Completion Matrix: Hire-Steward
 
+**December 2 personal onboarding candidate.** FR-02 and FR-05 now distinguish scored profile fields from evidence verification. FR-06 and FR-37 use active, persisted source evidence when creating facts and applying approval guards. The Fieldwork workbench uses the supplied atlas and the current API state. Candidate-specific local checks passed, including both FR-46 timings and all 571 Chromium cases. See the [onboarding matrix and verification ledger](product/PERSONAL_ONBOARDING.md) for evidence and open deployment items.
+
 **December 1 Windows acceptance.** The isolated PostgreSQL and Chromium rerun passed all 154 selected checks, including the full candidate journey, after fixing FR-37 approval across PostgreSQL time zones. FR-06 evidence verification and FR-42 workbench startup passed with Ollama unavailable and hosted AI keys absent. An explicit optional Ollama model tag is supported. Installed-model inference on the reference T480s remains unverified. [First-use evidence](codex-execution/EVIDENCE.md#december-1-windows-first-use).
 
 **FR-46 final timing.** `cfc01ff` passed the Windows fast-feedback limit with 14.121 seconds wall and the complete offline limit with 212.292 seconds wall. The test selection and approved limits are unchanged. [Timing and service evidence](codex-execution/EVIDENCE.md#december-1-windows-first-use).

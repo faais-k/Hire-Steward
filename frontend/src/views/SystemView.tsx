@@ -126,8 +126,8 @@ export const SystemView: React.FC = () => {
           </div>
 
           <div className="kpi-card">
-            <span className="kpi-label">PostgreSQL Database</span>
-            <span className="kpi-val" style={{ color: status?.database?.connected ? 'var(--jp-success)' : 'var(--jp-danger)' }}>
+            <span className="kpi-label">Database</span>
+            <span className="kpi-val" style={{ color: status?.database && (status.database.connected ? 'var(--jp-success)' : 'var(--jp-danger)') }}>
               {status?.database ? (status.database.connected ? 'Connected' : 'Offline') : unavailable}
             </span>
             {status?.database?.version && <span className="kpi-sub">{status.database.version}</span>}
@@ -135,8 +135,8 @@ export const SystemView: React.FC = () => {
 
           <div className="kpi-card">
             <span className="kpi-label">Evidence Storage</span>
-            <span className="kpi-val" style={{ color: status?.storage?.writable ? 'var(--jp-success)' : 'var(--jp-warning)' }}>
-              {status?.storage?.writable ? 'Writable' : unavailable}
+            <span className="kpi-val" style={{ color: status?.storage && (status.storage.writable ? 'var(--jp-success)' : 'var(--jp-warning)') }}>
+              {status?.storage ? (status.storage.writable ? 'Writable' : 'Unavailable') : unavailable}
             </span>
             {status?.storage?.writable === false && <span className="kpi-sub">Check the evidence folder.</span>}
             <span className="kpi-sub" style={{ fontSize: '11px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -146,7 +146,8 @@ export const SystemView: React.FC = () => {
 
           <div className="kpi-card">
             <span className="kpi-label">Loopback Enforced</span>
-            <span className="kpi-val" style={{ color: status?.loopback_enforced ? 'var(--jp-success)' : 'var(--jp-danger)' }}>
+            <span className="kpi-val" style={{ color: typeof status?.loopback_enforced === 'boolean'
+              ? (status.loopback_enforced ? 'var(--jp-success)' : 'var(--jp-danger)') : undefined }}>
               {typeof status?.loopback_enforced === 'boolean' ? (status.loopback_enforced ? '127.0.0.1' : 'Unrestricted') : unavailable}
             </span>
           </div>
@@ -193,13 +194,13 @@ export const SystemView: React.FC = () => {
           <div style={{ border: '1px solid var(--jp-border)', padding: '12px', borderRadius: '6px' }}>
             <div style={{ fontSize: '12px', color: 'var(--jp-text-muted)' }}>Queue Pending</div>
             <div style={{ fontWeight: 700, fontSize: '16px', marginTop: '4px' }}>
-              {status?.queue ? `${status.queue.pending ?? 0} tasks` : unavailable}
+              {status?.queue?.counts_available ? `${status.queue.pending} tasks` : unavailable}
             </div>
           </div>
           <div style={{ border: '1px solid var(--jp-border)', padding: '12px', borderRadius: '6px' }}>
             <div style={{ fontSize: '12px', color: 'var(--jp-text-muted)' }}>Queue Failed</div>
             <div style={{ fontWeight: 700, fontSize: '16px', marginTop: '4px' }}>
-              {status?.queue ? `${status.queue.failed ?? 0} tasks` : unavailable}
+              {status?.queue?.counts_available ? `${status.queue.failed} tasks` : unavailable}
             </div>
           </div>
         </div>
@@ -208,7 +209,7 @@ export const SystemView: React.FC = () => {
           <p className="state-desc">
             Queue dispatch: {status.worker?.status === 'PAUSED' ? 'Paused'
               : status.database?.connected && status.worker?.status === 'ACTIVE'
-                ? (status.redis.connected ? 'Redis connected' : 'PostgreSQL polling')
+                ? (status.redis.connected ? 'Redis connected' : 'Database polling')
                 : 'Unavailable'}
             {status.redis.error ? ' (invalid Redis configuration)' : ''}
           </p>

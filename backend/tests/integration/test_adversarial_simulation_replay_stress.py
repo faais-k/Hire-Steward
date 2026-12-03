@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import uuid
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from backend.app.db.models import (
     AnswerBankItem,
     CandidateFact,
+    CandidateFactEvidence,
     JobPosting,
     SubmissionPlanModel,
     TrackedApplication,
@@ -29,6 +30,7 @@ from backend.app.services.simulation_service import (
     SimulationPolicyError,
     execute_simulation,
 )
+from backend.tests.evidence_fixtures import attach_text_source
 from backend.tests.integration.test_data_preservation_operational_acceptance import (
     IsolatedInstance,
     local_headers,
@@ -81,15 +83,18 @@ def _setup_approved_env(
     if facts:
         with instance.factory() as session:
             for fid, ftype, fstate in facts:
+                detail = f"verified_{fid}"
                 session.add(
                     CandidateFact(
                         id=fid,
                         fact_type=ftype,
-                        value_json={"detail": f"verified_{fid}"},
+                        value_json={"detail": detail},
                         value_hash=f"hash_{fid}",
                         verification_state=fstate,
                     )
                 )
+                session.flush()
+                attach_text_source(session, instance.app.state.evidence_storage, fid, detail)
             session.commit()
 
     # Seed answers if provided
@@ -471,6 +476,7 @@ def test_probe_4b_fact_deleted_from_database_fails_closed() -> None:
         with instance.factory() as session:
             fact = session.get(CandidateFact, fid)
             assert fact is not None
+            session.execute(delete(CandidateFactEvidence).where(CandidateFactEvidence.fact_id == fid))
             session.delete(fact)
             session.commit()
 

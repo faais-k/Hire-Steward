@@ -43,6 +43,7 @@ from backend.app.db.models import (
 from backend.app.domain.application_tracking import ApplicationStatus, ConcurrencyConflictError
 from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.services.application_tracking import application_can_be_confirmed, update_current_application
+from backend.app.services.candidate_evidence import facts_with_active_sources
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.submission_eligibility import (
     EligibilityDecision,
@@ -1169,10 +1170,14 @@ def _packet_facts(
 
 
 def verify_reviewed_facts(session: Session, plan: SubmissionPlanModel, *, lock: bool = True) -> None:
+    fact_ids = _frozen_fact_ids(plan)
+    for batch in batched(sorted(fact_ids), 500):
+        if facts_with_active_sources(session, list(batch), lock=lock) != set(batch):
+            raise SimulationPolicyError("FACT_VERIFICATION_INVALID", "Link the cited facts to active source documents before approval.")
     hashes = _packet_facts(session, plan, verified=True, lock=lock)
     evidence = plan.review_evidence or {}
     if (
-        hashes.keys() != _frozen_fact_ids(plan) or hashes != evidence.get("fact_hashes")
+        hashes.keys() != fact_ids or hashes != evidence.get("fact_hashes")
         or any(hashes.get(fact_id) != value_hash for fact_id, value_hash in evidence.get("artifact_fact_hashes", {}).items())
     ):
         raise SimulationPolicyError("FACT_VERIFICATION_INVALID", "Review changed or unverified candidate facts.")

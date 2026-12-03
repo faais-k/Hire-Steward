@@ -187,6 +187,26 @@ def test_preparation_tailor_flow(prep_client: TestClient) -> None:
     assert "tailored_cover_letter" in data
     assert data["has_sufficient_evidence"] is True
     assert len(data["addressed_requirements"]) > 0
+    assert "PostgreSQL" not in data["tailored_resume"]
+    assert "FastAPI" not in data["tailored_resume"]
+    assert all(
+        not claim["fact_id"].startswith("profile_")
+        for requirement in data["addressed_requirements"] for claim in requirement["supporting_claims"]
+    )
+
+
+def test_preparation_returns_no_draft_with_only_profile_declarations(prep_client: TestClient) -> None:
+    with prep_client.app.state.session_factory.begin() as session:
+        for fact_id in ("fact_py_01", "fact_exp_01"):
+            session.get(CandidateFact, fact_id).verification_state = "REJECTED"
+
+    response = prep_client.post(
+        "/api/v1/preparation/tailor", json={"job_posting_id": "post_test_01"}, headers=local_headers(),
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["has_sufficient_evidence"] is False
+    assert data["tailored_resume"] == data["tailored_cover_letter"] == ""
 
 
 def test_preparation_openapi_describes_results_and_missing_resources(prep_client: TestClient) -> None:
@@ -354,6 +374,12 @@ def test_preparation_recruiter_message_flow(prep_client: TestClient) -> None:
     assert "Alex Mercer" in data["subject"]
     assert "acme-corp" in data["body"]
     assert data["word_count"] > 20
+    assert "FastAPI" not in data["body"]
+    assert {citation["fact_id"] for citation in data["cited_facts"]} == {"fact_py_01", "fact_exp_01"}
+    assert all(
+        citation["verification_state"] == "USER_VERIFIED" and citation["provenance_count"] == 0
+        for citation in data["cited_facts"]
+    )
 
 
 def test_preparation_readiness_flow(prep_client: TestClient) -> None:

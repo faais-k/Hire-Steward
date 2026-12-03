@@ -351,9 +351,35 @@ def list_facts(session: Session) -> list[CandidateFact]:
     return list(session.scalars(select(CandidateFact).order_by(CandidateFact.created_at.desc())))
 
 
-def verify_fact(session: Session, fact_id: str) -> CandidateFact:
+def _active_fact_sources(session: Session, fact_ids: list[str], *, lock: bool) -> list[CandidateFactEvidence]:
+    if not fact_ids:
+        return []
+    query = (
+        select(CandidateFactEvidence)
+        .join(CandidateDocumentVersion, CandidateDocumentVersion.id == CandidateFactEvidence.document_version_id)
+        .join(CandidateDocument, CandidateDocument.id == CandidateDocumentVersion.document_id)
+        .where(CandidateFactEvidence.fact_id.in_(fact_ids), CandidateDocument.state == DocumentState.ACTIVE.value)
+        .order_by(CandidateDocument.id)
+    )
+    if lock:
+        query = query.with_for_update(read=True, of=CandidateDocument)
+    return list(session.scalars(query))
+
+
+def facts_with_active_sources(session: Session, fact_ids: list[str], *, lock: bool = False) -> set[str]:
+    """Return facts linked to an active saved document by a stored passage."""
+    return {source.fact_id for source in _active_fact_sources(session, fact_ids, lock=lock)}
+
+
+def verify_fact(session: Session, fact_id: str, storage: EvidenceStorage) -> CandidateFact:
     with _transaction_context(session):
-        fact = get_fact(session, fact_id)
+        sources = _active_fact_sources(session, [fact_id], lock=True)
+        fact = session.scalar(select(CandidateFact).where(CandidateFact.id == fact_id).with_for_update())
+        if fact is None:
+            raise CandidateEvidenceError("FACT_NOT_FOUND", 404)
+        if not sources:
+            raise CandidateEvidenceError("FACT_SOURCE_REQUIRED", 422)
+        read_fact_sources(session, sources, storage)
         fact.verification_state = FactVerificationState.USER_VERIFIED.value
     return fact
 

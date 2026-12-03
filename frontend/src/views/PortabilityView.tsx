@@ -97,7 +97,7 @@ export const PortabilityView: React.FC = () => {
         preview_token: previewData.preview_token,
         overwrite_existing: true,
       });
-      setCommitResult(`Import committed successfully. Status: ${res.status}`);
+      setCommitResult(`Import committed successfully. Status: ${res.status}. Reload this tab after saving any open drafts to see the restored records.`);
       setPreviewData(null);
     } catch (error: unknown) {
       setPreviewData(null);
@@ -112,7 +112,7 @@ export const PortabilityView: React.FC = () => {
       <div className="section-card">
         <div className="section-header">
           <div>
-            <h2 className="section-title">Data Export &amp; Backup</h2>
+            <h2 className="section-title">Export workspace data</h2>
             <div className="state-desc">
               Export an unencrypted JSON bundle with a manifest checksum.
             </div>
@@ -123,7 +123,7 @@ export const PortabilityView: React.FC = () => {
             onClick={handleExport}
             disabled={isExporting}
           >
-            {isExporting ? 'Generating Export...' : 'Export Complete Backup'}
+            {isExporting ? 'Preparing export…' : 'Export JSON bundle'}
           </button>
         </div>
 
@@ -142,7 +142,7 @@ export const PortabilityView: React.FC = () => {
                   const url = URL.createObjectURL(blob);
                   const a = document.createElement('a');
                   a.href = url;
-                  a.download = `hire-steward-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                  a.download = `hire-steward-export-${new Date().toISOString().slice(0, 10)}.json`;
                   a.click();
                   setTimeout(() => URL.revokeObjectURL(url), 1000);
                 }}
@@ -156,7 +156,7 @@ export const PortabilityView: React.FC = () => {
               rows={8}
               readOnly
               value={exportedJson}
-              style={{ fontFamily: 'monospace', fontSize: '12px' }}
+              style={{ width: '100%', fontFamily: 'monospace', fontSize: '12px' }}
             />
           </div>
         )}
@@ -172,8 +172,8 @@ export const PortabilityView: React.FC = () => {
           </div>
         </div>
 
-        <div style={{ marginTop: '14px' }}>
-          <label className="form-label" htmlFor="backup-import-file">Open backup JSON file</label>
+        <div className="form-group">
+          <label className="form-label" htmlFor="backup-import-file">Open workspace JSON file</label>
           <input
             id="backup-import-file"
             className="form-input"
@@ -183,7 +183,7 @@ export const PortabilityView: React.FC = () => {
             disabled={importBusy}
           />
           {isReadingBackup && <div role="status">Reading backup file…</div>}
-          <label className="form-label" htmlFor="backup-import-json">Paste Export Bundle JSON to Restore:</label>
+          <label className="form-label" htmlFor="backup-import-json">Or paste the JSON bundle</label>
           <textarea
             id="backup-import-json"
             className="form-input form-textarea"
@@ -192,10 +192,10 @@ export const PortabilityView: React.FC = () => {
             onChange={(e) => updateImportJson(e.target.value)}
             placeholder="Paste backup JSON bundle here..."
             disabled={importBusy}
-            style={{ fontFamily: 'monospace', fontSize: '12px' }}
+            style={{ width: '100%', fontFamily: 'monospace', fontSize: '12px' }}
           />
 
-          <div style={{ marginTop: '12px', display: 'flex', gap: '10px' }}>
+          <div style={{ marginTop: '12px', display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
             <button
               type="button"
               className="btn-secondary"
@@ -220,7 +220,7 @@ export const PortabilityView: React.FC = () => {
           {previewData && (
             <div style={{ marginTop: '16px', padding: '12px', background: '#f8fafc', border: '1px solid var(--jp-border)', borderRadius: '6px' }}>
               <div style={{ fontWeight: 600, color: 'var(--jp-info)' }}>
-                ✓ Dry-Run Preview Token: <code>{previewData.preview_token}</code>
+                Preview passed. Review the changes before applying the import.
               </div>
               {!!previewData.warnings?.length && (
                 <div className="alert alert-info" role="status">

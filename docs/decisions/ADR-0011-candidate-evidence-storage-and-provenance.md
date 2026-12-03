@@ -42,3 +42,9 @@ server; it proves byte integrity only, not semantic support or truth.
   preserve populated evidence.
 - Future semantic evidence support, user verification, multi-process storage,
   backup/restore, and automated reclamation need separate decisions.
+
+## December 2 personal onboarding addendum
+
+Reviewing a saved document uses the immutable original and the existing normalized text hash. The server reopens a parsed preview only when the current parser reproduces those bytes. This keeps new passage coordinates tied to the saved version. Preview is read-only. If the parser cannot reproduce the saved extraction, preserve the source and ask the candidate to review a supported copy.
+
+New candidate verification requires a linked active document and rechecks the saved passage bytes. Packet approval and handoff require active links for cited facts. Retirement preserves document and packet history and makes a retired source ineligible for current approval. Historical source-less attestations remain readable and cannot satisfy this approval check. The document status is locked before fact rows when verification uses both.

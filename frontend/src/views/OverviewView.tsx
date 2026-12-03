@@ -1,26 +1,32 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { ActivityEvent, AiStatus } from '../types';
+import type { ActivityEvent, AiStatus, SystemStatus } from '../types';
+import { ActivityItem } from '../components/ActivityItem';
 
 interface OverviewViewProps {
+  active: boolean;
   onNavigate: (view: string) => void;
   opportunitiesCount: number;
   pipelineCount: number;
   factsCount: number;
+  verifiedFactsCount: number;
   profileScore: number;
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
+  active,
   onNavigate,
   opportunitiesCount,
   pipelineCount,
   factsCount,
+  verifiedFactsCount,
   profileScore,
 }) => {
   const [activities, setActivities] = useState<ActivityEvent[]>([]);
   const [loading, setLoading] = useState(false);
   const [activityUnavailable, setActivityUnavailable] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>();
+  const [system, setSystem] = useState<SystemStatus | null>();
 
   const loadActivities = async () => {
     setLoading(true);
@@ -47,9 +53,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const refresh = () => {
     void loadActivities();
     void loadAiStatus();
+    setSystem(undefined);
+    api.getSystemStatus().then(setSystem).catch(() => setSystem(null));
   };
 
-  useEffect(refresh, []);
+  useEffect(() => {
+    if (active) refresh();
+  }, [active]);
 
   const remaining = aiStatus?.remaining_budget_usd;
   const cap = aiStatus?.budget_cap_usd;
@@ -63,9 +73,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     <main className="view-container" id="overview-view">
       <div className="dashboard-kpi-grid">
         <div className="kpi-card">
-          <span className="kpi-label">Opportunities</span>
+          <span className="kpi-label">Saved postings</span>
           <span className="kpi-val" id="dash-opportunities-count">{opportunitiesCount}</span>
-          <span className="kpi-sub">Persisted job postings</span>
         </div>
         <div className="kpi-card">
           <span className="kpi-label">Tracked Applications</span>
@@ -77,10 +86,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           <span className="kpi-sub">All review states</span>
         </div>
         <div className="kpi-card">
-          <span className="kpi-label">Profile Completeness</span>
+          <span className="kpi-label">Profile field coverage</span>
           <span className="kpi-val" id="dash-profile-pct">{profileScore}%</span>
           <span className="kpi-sub" id="dash-profile-health-label">
-            {profileScore >= 100 ? 'Fields complete' : 'Fields incomplete'}
+            {profileScore >= 100 ? 'All scored fields filled' : 'Profile fields to review'}
           </span>
         </div>
         <div className="kpi-card">
@@ -94,52 +103,36 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       </div>
 
-      <div className="section-card">
-        <div className="section-header">
-          <h2 className="section-title">Quick Actions &amp; Workflows</h2>
-        </div>
-        <div className="quick-actions-grid">
-          <button
-            type="button"
-            className="action-card"
-            id="qa-upload-resume"
-            onClick={() => onNavigate('evidence')}
-          >
-            <div className="action-icon">📄</div>
-            <div className="action-title">Upload Resume &amp; Documents</div>
-            <div className="action-desc">Parse PDF, DOCX, Markdown, CSV, XLSX to extract candidate facts &amp; build profile.</div>
-          </button>
-          <button
-            type="button"
-            className="action-card"
-            id="qa-explore-jobs"
-            onClick={() => onNavigate('opportunities')}
-          >
-            <div className="action-icon">🔍</div>
-            <div className="action-title">Review Opportunities</div>
-            <div className="action-desc">Inspect match tiers, qualification gaps, and compensation requirements.</div>
-          </button>
-          <button
-            type="button"
-            className="action-card"
-            id="qa-view-pipeline"
-            onClick={() => onNavigate('pipeline')}
-          >
-            <div className="action-icon">📊</div>
-            <div className="action-title">Manage Pipeline</div>
-            <div className="action-desc">Move applications through stages with dry-run simulations.</div>
-          </button>
-          <button
-            type="button"
-            className="action-card"
-            id="qa-backup-data"
-            onClick={() => onNavigate('portability')}
-          >
-            <div className="action-icon">💾</div>
-            <div className="action-title">Export Workspace Data</div>
-            <div className="action-desc">Download a local JSON export with a manifest checksum.</div>
-          </button>
-        </div>
+      <div className="overview-decisions">
+        <section className="section-card onboarding-ledger" aria-labelledby="onboarding-title">
+          <div>
+            <h2 className="section-title" id="onboarding-title">Your next decisions</h2>
+            <p className="state-desc">Keep your profile current, verify evidence, and review opportunities before preparing an application.</p>
+          </div>
+          <ul className="onboarding-steps">
+            <li><div><strong>Profile fields</strong><span>{profileScore}% field coverage</span></div>
+              <button type="button" className="btn-secondary" onClick={() => onNavigate('profile')}>Review profile</button></li>
+            <li><div><strong>Candidate evidence</strong><span>{verifiedFactsCount} candidate-verified of {factsCount} facts</span></div>
+              <button type="button" className="btn-secondary" id="qa-upload-resume" onClick={() => onNavigate('evidence')}>Review evidence</button></li>
+            <li><div><strong>Opportunities</strong><span>{opportunitiesCount === 0
+              ? 'Add a saved posting to start'
+              : `${opportunitiesCount} saved ${opportunitiesCount === 1 ? 'posting' : 'postings'}`}</span></div>
+              <button type="button" className="btn-secondary" id="qa-explore-jobs" onClick={() => onNavigate('opportunities')}>Review opportunities</button></li>
+          </ul>
+        </section>
+        <section className="section-card overview-services" aria-labelledby="overview-services-title">
+          <h2 className="section-title" id="overview-services-title">Agent activity</h2>
+          {system === undefined ? <p role="status">Checking local services…</p> : system === null ? (
+            <p role="status">Local service status is unavailable.</p>
+          ) : (
+            <dl className="overview-service-list">
+              <div><dt>Worker</dt><dd>{system.worker?.status?.toLowerCase().replaceAll('_', ' ') ?? 'Unavailable'}</dd></div>
+              <div><dt>Scheduler</dt><dd>{system.scheduler?.status?.toLowerCase().replaceAll('_', ' ') ?? 'Unavailable'}</dd></div>
+              <div><dt>Pending tasks</dt><dd className="num">{system.queue?.counts_available ? system.queue.pending : 'Unavailable'}</dd></div>
+            </dl>
+          )}
+          <button type="button" className="btn-secondary" onClick={() => onNavigate('system')}>Open system health</button>
+        </section>
       </div>
 
       <div className="section-card">
@@ -149,9 +142,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             type="button"
             className="btn-secondary"
             id="dash-refresh-activity"
-            title="Refresh activity and AI budget"
+            title="Refresh activity, AI budget and system status"
             onClick={refresh}
-            disabled={loading || budgetLoading}
+            disabled={loading || budgetLoading || system === undefined}
           >
             {loading || budgetLoading ? 'Refreshing...' : 'Refresh'}
           </button>
@@ -164,14 +157,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           ) : activities.length === 0 ? (
             <div className="state-desc">No recent activity events recorded yet.</div>
           ) : (
-            activities.map((a, i) => (
-              <div key={i} className="activity-item">
-                <span className="activity-badge">{a.event_type}</span>
-                <span className="activity-entity">{a.entity_type} {a.entity_id ? `(${a.entity_id.slice(0, 8)})` : ''}</span>
-                <span className="activity-time">{new Date(a.created_at).toLocaleTimeString()}</span>
-              </div>
-            ))
+            <ul className="ledger-activity-list">
+              {activities.map((event) => <ActivityItem key={`${event.type}:${event.id}`} event={event} />)}
+            </ul>
           )}
+        </div>
+        <div className="overview-actions">
+          <button type="button" className="btn-secondary" id="qa-view-pipeline" onClick={() => onNavigate('pipeline')}>Open pipeline</button>
+          <button type="button" className="btn-secondary" id="qa-backup-data" onClick={() => onNavigate('portability')}>Export workspace</button>
         </div>
       </div>
     </main>

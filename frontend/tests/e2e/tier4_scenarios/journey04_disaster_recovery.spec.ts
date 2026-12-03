@@ -34,7 +34,7 @@ test('Tier 4: Browser portability export, integrity failure and verified restore
   await page.goto('/workbench');
   await page.locator('#nav-portability-btn').click();
   const portability = page.locator('#portability-view');
-  await portability.getByRole('button', { name: 'Export Complete Backup' }).click();
+  await portability.getByRole('button', { name: 'Export JSON bundle' }).click();
   const exportField = portability.getByRole('textbox', { name: 'Export bundle JSON', exact: true });
   await expect(exportField).toHaveValue(/hire-steward-export-v1/);
   const exported = await exportField.inputValue();
@@ -47,7 +47,7 @@ test('Tier 4: Browser portability export, integrity failure and verified restore
   const downloadPromise = page.waitForEvent('download');
   await portability.getByRole('button', { name: 'Download File' }).click();
   const download = await downloadPromise;
-  expect(download.suggestedFilename()).toMatch(/^hire-steward-backup-\d{4}-\d{2}-\d{2}\.json$/);
+  expect(download.suggestedFilename()).toMatch(/^hire-steward-export-\d{4}-\d{2}-\d{2}\.json$/);
   const stream = await download.createReadStream();
   if (!stream) throw new Error('The exported backup download could not be read.');
   const chunks: Buffer[] = [];
@@ -55,8 +55,8 @@ test('Tier 4: Browser portability export, integrity failure and verified restore
   const downloaded = Buffer.concat(chunks);
   expect(downloaded.toString()).toBe(exported);
   expect(downloaded.length).toBeGreaterThan(200_000);
-  const backupPath = testInfo.outputPath('downloaded-backup.json');
-  await download.saveAs(backupPath);
+  const backupPath = await download.path();
+  await download.saveAs(testInfo.outputPath('downloaded-backup.json'));
 
   const recorded = await request.post(`/api/v1/applications/${applicationId}/confirm-submission`, {
     headers: LOOPBACK_AUTH_HEADERS,
@@ -69,12 +69,13 @@ test('Tier 4: Browser portability export, integrity failure and verified restore
   expect(recorded.status()).toBe(200);
   const submitted = await recorded.json();
 
-  const importFile = portability.getByLabel('Open backup JSON file');
+  const importFile = portability.getByLabel('Open workspace JSON file');
   const preview = portability.getByRole('button', { name: 'Dry-Run Import Preview' });
   const commit = portability.getByRole('button', { name: 'Commit Verified Restore' });
   const tampered = { ...bundle, candidate_facts: [...bundle.candidate_facts, { id: 'tampered-fact' }] };
 
   await importFile.setInputFiles(backupPath);
+  await expect(preview).toBeEnabled();
   await preview.click();
   await expect(commit).toBeVisible();
   await expect(portability.getByText(/destination will preserve .*tracked applications/i)).toBeVisible();

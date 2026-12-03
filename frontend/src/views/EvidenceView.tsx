@@ -1,15 +1,29 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../api/client';
-import type { CandidateFact, FactProvenance, ParsedDocumentResult } from '../types';
+import type { CandidateFact, EvidenceDocument, EvidenceDocumentVersion, FactProvenance, ParsedDocumentResult } from '../types';
 import { DocumentFactForm } from '../components/DocumentFactForm';
+import './EvidenceView.css';
 
 interface EvidenceViewProps {
-  onFactsUpdated: (count: number) => void;
+  onFactsUpdated: (count: number, verifiedCount: number) => void;
+}
+
+function factText(fact: CandidateFact): string {
+  const value = fact.value.text ?? fact.value.name;
+  return typeof value === 'string' && value.trim() ? value : JSON.stringify(fact.value);
 }
 
 export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) => {
   const [facts, setFacts] = useState<CandidateFact[]>([]);
-  const [lastUploadedDoc, setLastUploadedDoc] = useState<ParsedDocumentResult | null>(null);
+  const [documents, setDocuments] = useState<EvidenceDocument[]>([]);
+  const [documentsLoading, setDocumentsLoading] = useState(true);
+  const [documentsError, setDocumentsError] = useState('');
+  const [versions, setVersions] = useState<EvidenceDocumentVersion[]>([]);
+  const [selectedVersion, setSelectedVersion] = useState('');
+  const [preview, setPreview] = useState<ParsedDocumentResult | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [uploadStatus, setUploadStatus] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [listError, setListError] = useState('');
@@ -17,13 +31,14 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
   const [actionError, setActionError] = useState('');
   const [sources, setSources] = useState<Record<string, FactProvenance[]>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const activeVersion = versions.find((item) => item.document_version_id === selectedVersion);
 
   const loadFacts = async () => {
     setLoading(true);
     try {
       const data = await api.getFacts();
       setFacts(data);
-      onFactsUpdated(data.length);
+      onFactsUpdated(data.length, data.filter((fact) => fact.verification_state === 'USER_VERIFIED').length);
       setListError('');
     } catch {
       setListError('Could not load the current facts. Refresh to try again.');
@@ -32,15 +47,67 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
     }
   };
 
+  const loadDocuments = async () => {
+    setDocumentsLoading(true);
+    setDocumentsError('');
+    try {
+      setDocuments(await api.getEvidenceDocuments());
+    } catch {
+      setDocumentsError('Could not load saved documents.');
+    } finally {
+      setDocumentsLoading(false);
+    }
+  };
+
   useEffect(() => {
     loadFacts();
+    loadDocuments();
   }, []);
+
+  const openVersion = async (version: EvidenceDocumentVersion) => {
+    setSelectedVersion(version.document_version_id);
+    setPreview(null);
+    setPreviewError('');
+    setUploadStatus('');
+    if (version.extraction_status !== 'EXTRACTED') {
+      setPreviewError('This version has no extracted text for review. Download the original or upload a supported copy.');
+      return;
+    }
+    setPreviewBusy(true);
+    try {
+      setPreview(await api.getEvidenceDocumentPreview(version.document_id, version.document_version_id));
+    } catch {
+      setPreviewError('Could not open the saved passage preview. Check the original file and extraction, then try again.');
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const openDocument = async (documentId: string) => {
+    setVersions([]);
+    setSelectedVersion('');
+    setPreview(null);
+    setPreviewError('');
+    setUploadStatus('');
+    setPreviewBusy(true);
+    try {
+      const documentVersions = await api.getEvidenceDocumentVersions(documentId);
+      setVersions(documentVersions);
+      const latest = documentVersions.at(-1);
+      if (latest) await openVersion(latest);
+      else setPreviewError('This document has no saved versions.');
+    } catch {
+      setPreviewError('Could not load document versions. Select the document to try again.');
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     e.currentTarget.value = '';
-    setLastUploadedDoc(null);
+    setUploadStatus('');
     if (file.size > 10 * 1024 * 1024) {
       setUploadError('Choose a document of 10 MiB or less.');
       return;
@@ -52,8 +119,12 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
       const buffer = await file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
       const res = await api.parseDocument(bytes, file.name);
-      setLastUploadedDoc(res);
-      await loadFacts();
+      setVersions([]);
+      setSelectedVersion('');
+      setPreviewError('');
+      setPreview(res);
+      setUploadStatus(res.document_version_id ? `Document saved: ${res.filename}` : 'Document parsed without persistent storage.');
+      await loadDocuments();
     } catch (err: unknown) {
       setUploadError(err instanceof Error ? err.message : 'Upload failed');
     } finally {
@@ -74,7 +145,10 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
       else await api.rejectFact(factId);
       await loadFacts();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Could not complete the fact action.');
+      const message = err instanceof Error ? err.message : 'Could not complete the fact action.';
+      setActionError(message.includes('FACT_SOURCE_REQUIRED')
+        ? 'Verification requires an active source. Open a saved document and add a fact from its passage.'
+        : message);
     } finally {
       setBusy(null);
     }
@@ -87,7 +161,7 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
           <div>
             <h2 className="section-title">Evidence Library &amp; Document Ingestion</h2>
             <div className="state-desc">
-              All claims, skills, and qualifications must be grounded in immutable source documents (PDF, DOCX, MD, TXT, CSV, XLSX).
+              Open a saved document or upload a PDF, DOCX, Markdown, text, CSV, or XLSX file. Select a passage to add a fact for review.
             </div>
           </div>
           <div>
@@ -96,7 +170,7 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
                 type="file"
                 accept=".pdf,.docx,.txt,.md,.csv,.xlsx"
                 onChange={handleFileUpload}
-                disabled={isUploading}
+                disabled={isUploading || previewBusy}
               />
               {isUploading ? 'Parsing Document...' : 'Upload Evidence Document'}
             </label>
@@ -109,35 +183,77 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
           </div>
         )}
 
-        {lastUploadedDoc && (
-          <div style={{ marginTop: '16px', padding: '12px', background: '#f8fafc', border: '1px solid var(--jp-border)', borderRadius: '6px' }}>
-            <div style={{ fontWeight: 600, color: 'var(--jp-success)' }}>
-              {lastUploadedDoc.document_version_id ? 'Document saved' : 'Document parsed without persistent storage'}: {lastUploadedDoc.filename}
-            </div>
-            <div style={{ fontSize: '12px', color: 'var(--jp-text-muted)', marginTop: '4px' }}>
-              SHA-256: <code>{lastUploadedDoc.original_sha256}</code> | Version: <code>{lastUploadedDoc.document_version_id}</code>
-            </div>
-            <DocumentFactForm key={lastUploadedDoc.document_version_id} document={lastUploadedDoc} onSaved={loadFacts} />
-          </div>
-        )}
+        <div className="evidence-source-grid">
+          <section aria-labelledby="evidence-documents-heading">
+            <h3 id="evidence-documents-heading">Saved documents</h3>
+            {documentsLoading ? <p role="status">Loading documents…</p> : documentsError ? (
+              <div className="evidence-source-error">
+                <p role="alert">{documentsError}</p>
+                <button type="button" className="btn-secondary" onClick={loadDocuments}>Retry</button>
+              </div>
+            ) : documents.length ? (
+              <ul className="evidence-document-list">
+                {documents.map((file) => (
+                  <li key={file.document_id}>
+                    <span>{file.display_name}{file.state === 'RETIRED' && <small>Retired</small>}</span>
+                    {file.state === 'ACTIVE' && <button
+                      type="button" className="btn-secondary"
+                      aria-label={`Review ${file.display_name}`}
+                      disabled={previewBusy || isUploading} onClick={() => openDocument(file.document_id)}
+                    >Review</button>}
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="state-desc">No saved documents yet.</p>}
+          </section>
+          <section aria-labelledby="evidence-preview-heading">
+            <h3 id="evidence-preview-heading">Review a source passage</h3>
+            {versions.length > 1 && <label className="form-group">Saved version
+              <select className="form-input" disabled={previewBusy || isUploading} value={selectedVersion} onChange={(event) => {
+                const version = versions.find((item) => item.document_version_id === event.target.value);
+                if (version) void openVersion(version);
+              }}>
+                {versions.map((item) => <option key={item.document_version_id} value={item.document_version_id}>Version {item.version_number} · {item.filename}</option>)}
+              </select>
+            </label>}
+            {previewBusy && <p role="status">Loading source passage…</p>}
+            {previewError && <p role="alert">{previewError}</p>}
+            {uploadStatus && <p role="status">{uploadStatus}</p>}
+            {preview ? <>
+              {!uploadStatus && <p className="evidence-preview-name">{preview.filename}</p>}
+              {preview.document_version_id && preview.sections?.length ? (
+                <DocumentFactForm key={preview.document_version_id} document={preview} onSaved={loadFacts} />
+              ) : <p className="state-desc">This preview has no saved passages available for fact review.</p>}
+            </> : !previewBusy && !previewError && (
+              <p className="state-desc">Choose a document to see its source text. Uploads stay separate from reviewed facts.</p>
+            )}
+            {activeVersion && <a className="evidence-original-link"
+              href={`/api/v1/profile/documents/${encodeURIComponent(activeVersion.document_id)}/versions/${encodeURIComponent(activeVersion.document_version_id)}/original`}
+            >Download original</a>}
+          </section>
+        </div>
       </div>
 
       <div className="section-card" style={{ marginTop: '20px' }}>
         <div className="section-header">
-          <h3 className="section-title">Verified &amp; Pending Candidate Facts ({facts.length})</h3>
+          <h3 className="section-title">Candidate facts</h3>
           <button type="button" className="btn-secondary" onClick={loadFacts} disabled={loading}>
             Refresh
           </button>
         </div>
+        {!loading && !listError && <p className="evidence-fact-counts">
+          {facts.filter((fact) => fact.verification_state === 'USER_VERIFIED').length} verified by you · {facts.filter((fact) => fact.verification_state === 'UNREVIEWED').length} awaiting review · {facts.length} total
+        </p>}
 
         {actionError && <p role="alert">{actionError}</p>}
         {listError ? <p role="alert">{listError}</p> : loading ? <p role="status">Loading facts…</p> : facts.length === 0 ? (
           <div className="state-box" style={{ margin: '40px 0' }}>
-            <div className="state-title">No Candidate Facts Recorded</div>
-            <div className="state-desc">Upload a document, then choose a source passage to add a fact.</div>
+            <div className="state-title">No candidate facts yet</div>
+            <div className="state-desc">Review a document and add a source passage to get started.</div>
           </div>
         ) : (
-          <table className="data-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <div className="table-scroll" role="region" aria-label="Candidate facts" tabIndex={0}>
+          <table className="data-table evidence-fact-table">
             <thead>
               <tr style={{ borderBottom: '1px solid var(--jp-border)', textAlign: 'left' }}>
                 <th style={{ padding: '10px 12px' }}>Type</th>
@@ -153,7 +269,7 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
                     {f.fact_type}
                   </td>
                   <td style={{ padding: '10px 12px', fontSize: '13px' }}>
-                    <div>{JSON.stringify(f.value)}</div>
+                    <div className="evidence-fact-value">{factText(f)}</div>
                     <button type="button" className="btn-secondary" disabled={busy !== null} onClick={() => updateFact(f.fact_id, 'sources')}>View sources</button>
                     {sources[f.fact_id]?.map((source) => <div key={source.provenance_id}>
                       <p>Document version {source.document_version_id}, bytes {source.byte_start}–{source.byte_end}</p>
@@ -201,6 +317,7 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
               ))}
             </tbody>
           </table>
+          </div>
         )}
       </div>
     </main>

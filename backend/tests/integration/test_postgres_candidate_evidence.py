@@ -13,6 +13,7 @@ from backend.app.adapters.storage import EvidenceStorage
 from backend.app.db.models import CandidateDocument, CandidateEvidenceStorageUsage
 from backend.app.domain.candidate_evidence import CandidateEvidenceError
 from backend.app.evidence_config import EvidenceSettings
+from backend.tests.evidence_fixtures import attach_http_text_source
 from backend.app.main import create_app
 from backend.app.services import candidate_evidence as service
 
@@ -104,7 +105,10 @@ def test_postgres_fact_state_persists_after_request_closes(
             json={"fact_type": "SKILL", "value": {"name": "PostgreSQL"}},
         )
         assert created.status_code == 201
-        fact_url = f"/api/v1/facts/{created.json()['fact_id']}"
+        fact_id = created.json()["fact_id"]
+        fact_url = f"/api/v1/facts/{fact_id}"
+        if action == "verify":
+            attach_http_text_source(client, fact_id, "PostgreSQL", local_headers())
 
         changed = client.post(f"{fact_url}/{action}", headers=local_headers())
         assert changed.status_code == 200

@@ -59,6 +59,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
   const [loadedProfile, setLoadedProfile] = useState<CandidateProfile | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const hasUnsavedChanges = draft !== baseline;
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warnBeforeLeaving);
+    return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
+  }, [hasUnsavedChanges]);
 
   useEffect(() => {
     let active = true;
@@ -192,9 +203,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
       setStatusMessage({ type: 'success', text: 'Candidate profile saved.' });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Unknown error';
+      const detail = errMsg.includes('PROFILE_DATE_RANGE_INVALID')
+        ? 'Check that each end date is on or after its start date.'
+        : errMsg.includes('INVALID_PROFILE_DATE')
+          ? 'Use YYYY, YYYY-MM, or YYYY-MM-DD. An employment end date may be Present.'
+          : errMsg.includes('INVALID_PROFILE_LINK')
+            ? 'Use a full HTTP or HTTPS link without a username or password.'
+            : errMsg;
       setStatusMessage({
         type: 'error',
-        text: `Failed to save profile: ${errMsg}. Local edits have been preserved.`,
+        text: `Could not save your profile. ${detail} Your edits are still here.`,
       });
     } finally {
       setIsSaving(false);
@@ -206,22 +224,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
       <div className="section-card">
         <div className="section-header">
           <div>
-            <h2 className="section-title">Candidate Profile &amp; Verification</h2>
+            <h2 className="section-title">Your profile</h2>
             <div className="state-desc">
-              Structured candidate details used for deterministic matching and application tailoring.
+              Keep your professional details current. Review supporting claims in the Evidence Library.
             </div>
           </div>
-          <div style={{ textAlign: 'right' }}>
-            <span style={{ fontWeight: 700, fontSize: '16px' }} id="profile-completeness-badge">
-              {completenessPct}% Complete
+          <div className="profile-coverage">
+            <span id="profile-completeness-badge">
+              {completenessPct}% field coverage
             </span>
-            <div className="completeness-bar" style={{ width: '140px' }}>
+            <div className="completeness-bar" aria-hidden="true">
               <div
                 className="completeness-fill"
                 id="profile-completeness-fill"
                 style={{ width: `${completenessPct}%` }}
               />
             </div>
+            <small>Based on filled profile fields. Evidence is reviewed separately.</small>
           </div>
         </div>
 
@@ -250,7 +269,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
         {!loadedProfile && !loadError && <p role="status">Loading profile…</p>}
         {loadedProfile && <form id="candidate-profile-form" onSubmit={handleSubmit}>
           <div className="form-section-title">Identity &amp; Summary</div>
-          <div className="form-row" style={{ display: 'flex', gap: '16px' }}>
+          <div className="profile-field-grid">
             <div className="form-group" style={{ flex: 1 }}>
               <label htmlFor="prof-name" className="form-label">Full Name *</label>
               <input
@@ -286,7 +305,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
           </div>
 
           <div className="form-section-title">Contact &amp; Links</div>
-          <div className="form-row" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' }}>
+          <div className="profile-field-grid">
             <div className="form-group">
               <label htmlFor="prof-email" className="form-label">Email</label>
               <input
@@ -320,7 +339,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
             </div>
           </div>
 
-          <div className="form-row" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px', marginTop: '10px' }}>
+          <div className="profile-field-grid profile-field-grid-followup">
             <div className="form-group">
               <label htmlFor="prof-linkedin" className="form-label">LinkedIn URL</label>
               <input
@@ -369,35 +388,40 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
           <div id="prof-exp-container" className="prof-exp-list" style={{ marginTop: '10px' }}>
             {experiences.map((exp, idx) => (
               <div key={idx} className="prof-exp-item" style={{ border: '1px solid var(--jp-border)', padding: '12px', borderRadius: '6px', marginBottom: '10px' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '8px' }}>
+                <div className="profile-record-fields">
                   <input
                     className="form-input prof-exp-company"
+                    aria-label="Company"
                     placeholder="Company *"
                     value={textValue(exp?.company)}
                     onChange={(e) => handleUpdateExp(idx, 'company', e.target.value)}
                   />
                   <input
                     className="form-input prof-exp-role"
+                    aria-label="Role"
                     placeholder="Role *"
                     value={textValue(exp?.role)}
                     onChange={(e) => handleUpdateExp(idx, 'role', e.target.value)}
                   />
                   <input
                     className="form-input prof-exp-loc"
+                    aria-label="Location"
                     placeholder="Location"
                     value={textValue(exp?.location)}
                     onChange={(e) => handleUpdateExp(idx, 'location', e.target.value)}
                   />
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '8px', marginTop: '6px', alignItems: 'center' }}>
+                <div className="profile-record-fields">
                   <input
                     className="form-input prof-exp-start"
+                    aria-label="Start Date"
                     placeholder="Start Date (e.g. 2020-01)"
                     value={textValue(exp?.start_date)}
                     onChange={(e) => handleUpdateExp(idx, 'start_date', e.target.value)}
                   />
                   <input
                     className="form-input prof-exp-end"
+                    aria-label="End Date"
                     placeholder="End Date (e.g. Present)"
                     value={textValue(exp?.end_date)}
                     onChange={(e) => handleUpdateExp(idx, 'end_date', e.target.value)}
@@ -416,7 +440,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   className="form-input form-textarea prof-exp-desc"
                   rows={2}
                   style={{ marginTop: '6px' }}
-                  placeholder="Key achievements and technologies..."
+                  aria-label="Key achievements and technologies"
+                    placeholder="Key achievements and technologies..."
                   value={textValue(exp?.description)}
                   onChange={(e) => handleUpdateExp(idx, 'description', e.target.value)}
                 />
@@ -440,35 +465,40 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
           <div id="prof-edu-container" className="prof-edu-list" style={{ marginTop: '10px' }}>
             {educations.map((edu, idx) => (
               <div key={idx} className="prof-edu-item" style={{ border: '1px solid var(--jp-border)', padding: '12px', borderRadius: '6px', marginBottom: '10px' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '8px' }}>
+                <div className="profile-record-fields">
                   <input
                     className="form-input prof-edu-inst"
+                    aria-label="Institution"
                     placeholder="Institution *"
                     value={textValue(edu?.institution)}
                     onChange={(e) => handleUpdateEdu(idx, 'institution', e.target.value)}
                   />
                   <input
                     className="form-input prof-edu-deg"
+                    aria-label="Degree"
                     placeholder="Degree *"
                     value={textValue(edu?.degree)}
                     onChange={(e) => handleUpdateEdu(idx, 'degree', e.target.value)}
                   />
                   <input
                     className="form-input prof-edu-field"
+                    aria-label="Field of Study"
                     placeholder="Field of Study"
                     value={textValue(edu?.field_of_study)}
                     onChange={(e) => handleUpdateEdu(idx, 'field_of_study', e.target.value)}
                   />
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '8px', marginTop: '6px', alignItems: 'center' }}>
+                <div className="profile-record-fields">
                   <input
                     className="form-input prof-edu-start"
+                    aria-label="Start Year"
                     placeholder="Start Year"
                     value={textValue(edu?.start_year)}
                     onChange={(e) => handleUpdateEdu(idx, 'start_year', e.target.value)}
                   />
                   <input
                     className="form-input prof-edu-end"
+                    aria-label="End Year"
                     placeholder="End Year"
                     value={textValue(edu?.end_year)}
                     onChange={(e) => handleUpdateEdu(idx, 'end_year', e.target.value)}
@@ -503,21 +533,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
           <div id="prof-proj-container" className="prof-proj-list" style={{ marginTop: '10px' }}>
             {projects.map((proj, idx) => (
               <div key={idx} className="prof-proj-item" style={{ border: '1px solid var(--jp-border)', padding: '12px', borderRadius: '6px', marginBottom: '10px' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr auto', gap: '8px', alignItems: 'center' }}>
+                <div className="profile-record-fields">
                   <input
                     className="form-input prof-proj-title"
+                    aria-label="Project Title"
                     placeholder="Project Title *"
                     value={textValue(proj?.title)}
                     onChange={(e) => handleUpdateProj(idx, 'title', e.target.value)}
                   />
                   <input
                     className="form-input prof-proj-role"
+                    aria-label="Your Role"
                     placeholder="Your Role"
                     value={textValue(proj?.role)}
                     onChange={(e) => handleUpdateProj(idx, 'role', e.target.value)}
                   />
                   <input
                     className="form-input prof-proj-url"
+                    aria-label="Project URL"
                     placeholder="Project URL"
                     value={textValue(proj?.url)}
                     onChange={(e) => handleUpdateProj(idx, 'url', e.target.value)}
@@ -536,7 +569,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
                   className="form-input form-textarea prof-proj-desc"
                   rows={2}
                   style={{ marginTop: '6px' }}
-                  placeholder="Project description..."
+                  aria-label="Project description"
+                    placeholder="Project description..."
                   value={textValue(proj?.description)}
                   onChange={(e) => handleUpdateProj(idx, 'description', e.target.value)}
                 />
@@ -560,21 +594,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
           <div id="prof-cert-container" className="prof-cert-list" style={{ marginTop: '10px' }}>
             {certifications.map((cert, idx) => (
               <div key={idx} className="prof-cert-item" style={{ border: '1px solid var(--jp-border)', padding: '12px', borderRadius: '6px', marginBottom: '10px' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr auto', gap: '8px', alignItems: 'center' }}>
+                <div className="profile-record-fields">
                   <input
                     className="form-input prof-cert-name"
+                    aria-label="Certification Name"
                     placeholder="Certification Name *"
                     value={textValue(cert?.name)}
                     onChange={(e) => handleUpdateCert(idx, 'name', e.target.value)}
                   />
                   <input
                     className="form-input prof-cert-issuer"
+                    aria-label="Issuer"
                     placeholder="Issuer"
                     value={textValue(cert?.issuer)}
                     onChange={(e) => handleUpdateCert(idx, 'issuer', e.target.value)}
                   />
                   <input
                     className="form-input prof-cert-date"
+                    aria-label="Issue Date"
                     placeholder="Issue Date"
                     value={textValue(cert?.issue_date)}
                     onChange={(e) => handleUpdateCert(idx, 'issue_date', e.target.value)}
@@ -616,7 +653,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
             />
           </div>
 
-          <div style={{ marginTop: '24px' }}>
+          <div className="profile-save-row">
             <button
               type="submit"
               id="save-profile-btn"
@@ -626,6 +663,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
             >
               {isSaving ? 'Saving Profile...' : 'Save profile'}
             </button>
+            {hasUnsavedChanges && !isSaving && <span role="status">Unsaved changes</span>}
           </div>
         </form>}
       </div>

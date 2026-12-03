@@ -1015,12 +1015,14 @@ def test_load_candidate_evidence_bridges_projects_and_certifications(
     assert len(project_items) == 1
     assert project_items[0].fact_id == "profile_proj_0"
     assert project_items[0].value.get("name") == "Autonomous Agent Workspace"
-    assert project_items[0].verification_state == FactVerificationState.USER_VERIFIED.value
+    assert project_items[0].verification_state == FactVerificationState.UNREVIEWED.value
+    assert project_items[0].provenance == []
 
     assert len(cert_items) == 1
     assert cert_items[0].fact_id == "profile_cert_0"
     assert cert_items[0].value.get("name") == "AWS Certified Solutions Architect"
-    assert cert_items[0].verification_state == FactVerificationState.USER_VERIFIED.value
+    assert cert_items[0].verification_state == FactVerificationState.UNREVIEWED.value
+    assert cert_items[0].provenance == []
 
     # Verify that bridged projects and certifications match job requirements
     assessment = assess_job_match(

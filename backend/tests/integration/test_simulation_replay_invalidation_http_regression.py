@@ -26,6 +26,7 @@ from backend.app.db.models import (
     SubmissionPlanModel,
     TrackedApplication,
 )
+from backend.tests.evidence_fixtures import attach_text_source
 from backend.tests.integration.test_data_preservation_operational_acceptance import (
     IsolatedInstance,
     local_headers,
@@ -89,6 +90,8 @@ def _setup_approved_application(
                     verification_state="USER_VERIFIED",
                 )
                 session.add(fact)
+                session.flush()
+                attach_text_source(session, instance.app.state.evidence_storage, fact.id, "Distributed Systems")
             item = AnswerBankItem(
                 id=answer_id,
                 question="Why Hire-Steward?",

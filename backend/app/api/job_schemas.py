@@ -40,6 +40,7 @@ class JobIntakeResponse(PostingIdentity):
 
 
 class ObservedPosting(PostingIdentity):
+    employer_name: str | None = None
     first_observed_at: str
     last_observed_at: str
     targeting_status: str | None = None

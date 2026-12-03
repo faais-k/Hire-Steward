@@ -2,9 +2,8 @@
 .SYNOPSIS
     Performs comprehensive verification of the Hire-Steward personal workspace.
 .DESCRIPTION
-    Audits Docker health and uses the running app to verify PostgreSQL reachability, Alembic
-    revision head, dedicated evidence storage accessibility, loopback binding,
-    application health, and zero-spend AI provider configurations.
+    Checks the personal PostgreSQL target and migration head directly in read-only mode.
+    Separately checks the responding loopback application's health and AI safety status.
 #>
 
 [CmdletBinding()]
@@ -43,23 +42,17 @@ function Report-Check {
     }
 }
 
-# 1. Docker Status
-$dockerRunning = $false
+# 1. Check the personal target that the launcher would use.
+$identityPassed = $false
 try {
-    $dockerInfo = docker info 2>$null
-    if ($LASTEXITCODE -eq 0) { $dockerRunning = $true }
+    & (Join-Path $PSScriptRoot "start-workspace.ps1") -CheckOnly
+    $identityPassed = $true
 } catch {}
-Report-Check "Docker Engine running" $dockerRunning
+Report-Check "Personal PostgreSQL target and migration" $identityPassed `
+    "Read-only launcher preflight for jobpilot_workspace. This check is separate from the application endpoint checks."
+if (-not $identityPassed) { exit 1 }
 
-# 2. PostgreSQL Container
-$containerHealthy = $false
-try {
-    $health = docker inspect autonomous-job-search-agent-db-1 --format '{{.State.Health.Status}}' 2>$null
-    if ($health -eq "healthy") { $containerHealthy = $true }
-} catch {}
-Report-Check "PostgreSQL container healthy" $containerHealthy "Container: autonomous-job-search-agent-db-1"
-
-# 5. Application Liveness (/health)
+# 2. Application Liveness (/health)
 $livenessPassed = $false
 $livenessDetail = ""
 try {
@@ -68,46 +61,46 @@ try {
         $livenessPassed = $true
         $livenessDetail = "Liveness: ok"
     } else {
-        $livenessDetail = "Unexpected health response: $($healthResp | ConvertTo-Json -Compress)"
+        $livenessDetail = "Unexpected liveness response."
     }
 } catch {
-    $livenessDetail = "Could not reach $BaseUrl/health: $_"
+    $livenessDetail = "Could not reach $BaseUrl/health."
 }
 Report-Check "Application Liveness (/health)" $livenessPassed $livenessDetail
 
-# 6. Application Readiness (/ready)
+# 3. Application Readiness (/ready)
 $readinessPassed = $false
 $readinessDetail = ""
 try {
     $readyResp = Invoke-RestMethod -Uri "$BaseUrl/ready" -TimeoutSec 3 -MaximumRedirection 0 -ErrorAction Stop
     if ($readyResp.status -eq "ready") {
         $readinessPassed = $true
-        $readinessDetail = "Status: ready (Schema and migrations verified)"
+        $readinessDetail = "Status: ready for the database configured in the responding process."
     } else {
-        $readinessDetail = "Readiness degraded: $($readyResp | ConvertTo-Json -Compress)"
+        $readinessDetail = "The responding application reported degraded readiness."
     }
 } catch {
-    $readinessDetail = "Could not reach $BaseUrl/ready: $_"
+    $readinessDetail = "Could not reach a ready application at $BaseUrl/ready."
 }
 Report-Check "Application Readiness (/ready)" $readinessPassed $readinessDetail
 
-# 7. System Diagnostics & Loopback Enforcement (/api/v1/system/status)
+# 4. System Diagnostics & Loopback Enforcement (/api/v1/system/status)
 $sysPassed = $false
 $sysDetail = ""
 try {
     $sysResp = Invoke-RestMethod -Uri "$BaseUrl/api/v1/system/status" -TimeoutSec 3 -MaximumRedirection 0 -ErrorAction Stop
-    if ($sysResp.status -eq "healthy" -and $sysResp.loopback_enforced -eq $true) {
+    if ($sysResp.status -eq "healthy" -and $sysResp.loopback_enforced -eq $true -and $sysResp.storage.writable -eq $true) {
         $sysPassed = $true
         $sysDetail = "Status: healthy, Loopback: enforced, Storage: writable"
     } else {
-        $sysDetail = "Diagnostics: $($sysResp | ConvertTo-Json -Compress)"
+        $sysDetail = "Database health, loopback policy or evidence storage is degraded."
     }
 } catch {
-    $sysDetail = "Could not reach $BaseUrl/api/v1/system/status: $_"
+    $sysDetail = "Could not reach the application diagnostics."
 }
 Report-Check "System Diagnostics & Loopback Enforcement" $sysPassed $sysDetail
 
-# 8. AI Provider Safety & Zero-Spend Budget
+# 5. AI Provider Safety & Zero-Spend Budget
 $aiPassed = $false
 $aiDetail = ""
 try {
@@ -116,10 +109,10 @@ try {
         $aiPassed = $true
         $aiDetail = "Mode: OFFLINE_MOCK, Paid AI: False, Committed Spend: `$0.00"
     } else {
-        $aiDetail = "AI config not pinned to zero-spend: $($aiResp | ConvertTo-Json -Compress)"
+        $aiDetail = "Check AI & Usage for the current mode, authorization and spending summary."
     }
 } catch {
-    $aiDetail = "Could not reach $BaseUrl/api/v1/ai/status: $_"
+    $aiDetail = "Could not reach the AI status endpoint."
 }
 Report-Check "AI Safety & Zero-Spend Mock Guarantees" $aiPassed $aiDetail
 

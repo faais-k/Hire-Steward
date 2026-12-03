@@ -5,14 +5,18 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.app.api.routes.health import expected_migration_heads
 from backend.app.logging_config import JsonLogFormatter, RedactingFormatter, configure_logging, correlation_id_ctx
 from backend.app.main import create_app
 
@@ -34,6 +38,132 @@ def test_workspace_launcher_rejects_occupied_port_before_docker_or_database():
         capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows launcher acceptance")
+@pytest.mark.parametrize(("published_port", "probe_result", "message"), [
+    ("0.0.0.0:55432", "HEAD", "one IPv4 loopback binding"),
+    ("127.0.0.1:55432", "MISMATCH", "current migration head"),
+    ("127.0.0.1:55432", "HEAD", "READY FOR LAUNCH"),
+])
+def test_workspace_launcher_requires_a_read_only_identity_check(published_port, probe_result, message):
+    probe = r"""
+    $env:POSTGRES_PASSWORD = 'fixture-only'
+    $env:DATABASE_URL = 'postgresql+psycopg://other@127.0.0.1:5432/jobpilot'
+    $global:checkedDatabase = $false
+    function Get-NetTCPConnection { throw 'CheckOnly must not require a free port' }
+    function docker {
+        $global:LASTEXITCODE = 0
+        switch ($args[0]) {
+            'inspect' { 'running|healthy' }
+            'port' { '__PUBLISHED__' }
+            'exec' {
+                if ('jobpilot_workspace' -cnotin $args -or ($args -join ' ') -notmatch 'default_transaction_read_only=on') {
+                    throw 'Container verification must be read-only and target the workspace'
+                }
+                '7600012300012300012'
+            }
+            default { throw 'Unexpected Docker action' }
+        }
+    }
+    function uv {
+        if ($env:DATABASE_URL -cne 'postgresql+psycopg://jobpilot:fixture-only@127.0.0.1:55432/jobpilot_workspace' -or
+            $env:HIRE_STEWARD_EXPECTED_CLUSTER -cne '7600012300012300012' -or
+            '--no-env-file' -cnotin $args -or '--offline' -cnotin $args) {
+            throw 'Host verification did not use the confirmed personal configuration'
+        }
+        $source = $input | Out-String
+        if ($source -notmatch 'default_transaction_read_only=on' -or $source -match 'command\.upgrade') {
+            throw 'Host verification must be read-only'
+        }
+        $global:checkedDatabase = $true
+        $global:LASTEXITCODE = 0
+        '__PROBE__'
+    }
+    try {
+        & ./start-workspace.ps1 -CheckOnly
+        if ('__PROBE__' -cne 'HEAD' -or '__PUBLISHED__' -cnotlike '127.0.0.1:*' -or -not $global:checkedDatabase) { exit 2 }
+        if ($env:DATABASE_URL -cnotlike '*/jobpilot') { exit 3 }
+    } catch {
+        if ($_.Exception.Message -notlike '*__MESSAGE__*') { throw }
+        if ('__PROBE__' -ceq 'MISMATCH' -and -not $global:checkedDatabase) { exit 4 }
+        Write-Output $_.Exception.Message
+    }
+    """.replace("__PUBLISHED__", published_port).replace("__PROBE__", probe_result).replace("__MESSAGE__", message)
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", probe],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert message in result.stdout
+
+
+@pytest.mark.parametrize(("database", "schema", "cluster", "revision_state", "valid"), [
+    ("jobpilot_workspace", "public", "7600012300012300012", "current", True),
+    ("jobpilot", "public", "7600012300012300012", "current", False),
+    ("jobpilot_workspace", "staging", "7600012300012300012", "current", False),
+    ("jobpilot_workspace", "public", "7600012300012300013", "current", False),
+    ("jobpilot_workspace", "public", "7600012300012300012", "other", False),
+    ("jobpilot_workspace", "public", "7600012300012300012", "empty", False),
+])
+def test_workspace_host_probe_checks_database_cluster_schema_and_head(
+    monkeypatch, capsys, database, schema, cluster, revision_state, valid,
+):
+    # Exercise the embedded Python guard with a synthetic connection. No test
+    # opens a database under the name reserved for personal operation.
+    launcher = (Path(__file__).resolve().parents[3] / "start-workspace.ps1").read_text(encoding="utf-8")
+    source = launcher.split("$dbCheckScript = @'\n", 1)[1].split("\n'@", 1)[0]
+    revisions = {"current": expected_migration_heads(), "other": {"unexpected_fixture_revision"}, "empty": set()}
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.execute.side_effect = [
+        MagicMock(fetchone=MagicMock(return_value=(database, schema, cluster))),
+        [(head,) for head in revisions[revision_state]],
+    ]
+    connect = MagicMock(return_value=connection)
+    monkeypatch.setattr(psycopg, "connect", connect)
+    monkeypatch.setattr(os, "environ", {
+        "DATABASE_URL": "postgresql+psycopg://fixture@127.0.0.1:1/jobpilot_workspace",
+        "HIRE_STEWARD_EXPECTED_CLUSTER": "7600012300012300012",
+    })
+
+    if valid:
+        exec(compile(source, "personal workspace probe", "exec"), {})
+        assert capsys.readouterr().out.strip() == "HEAD"
+    else:
+        with pytest.raises(SystemExit) as mismatch:
+            exec(compile(source, "personal workspace probe", "exec"), {})
+        assert mismatch.value.code == 1
+        assert capsys.readouterr().out == ""
+    connect.assert_called_once_with(
+        "postgresql://fixture@127.0.0.1:1/jobpilot_workspace",
+        connect_timeout=5,
+        options="-c default_transaction_read_only=on",
+    )
+
+
+@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows operator acceptance")
+def test_workspace_verifier_does_not_probe_app_after_rejected_target():
+    probe = """
+    function docker {
+        $global:LASTEXITCODE = 0
+        if ($args[0] -eq 'inspect') { 'running|healthy' }
+        elseif ($args[0] -eq 'port') { '0.0.0.0:55432' }
+        else { throw 'Unexpected Docker action' }
+    }
+    function Invoke-RestMethod {
+        Write-Host 'UNEXPECTED_APPLICATION_PROBE'
+        throw 'This response cannot be attributed to the owner workspace'
+    }
+    & ./verify-workspace.ps1
+    exit $LASTEXITCODE
+    """
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", probe],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "UNEXPECTED_APPLICATION_PROBE" not in result.stdout
 
 
 def test_redacting_formatter_masks_secrets_and_pii() -> None:

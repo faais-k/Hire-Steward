@@ -177,6 +177,7 @@ def get_system_status(
 
     # 6. Task Queue Backlog
     queue_info = {
+        "counts_available": False,
         "pending_tasks": 0,
         "running_tasks": 0,
         "completed_tasks": 0,
@@ -198,6 +199,7 @@ def get_system_status(
                 if redis_runtime is not None:
                     redis_runtime.write_counts(counts)
             queue_info = {
+                "counts_available": True,
                 "pending_tasks": counts.get("PENDING", 0),
                 "running_tasks": counts.get("RUNNING", 0),
                 "completed_tasks": counts.get("COMPLETED", 0),
@@ -522,9 +524,17 @@ def cancel_task(
     }
 
 
-@router.get("/activity")
+def _activity_timestamp(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+@router.get("/activity", responses={503: DATABASE_UNAVAILABLE_RESPONSE})
 def get_activity_feed(
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=100),
     session: Session | None = Depends(get_optional_session),
 ) -> list[ActivityItem]:
     """Return recent immutable activity timeline from application tracking and documents."""
@@ -543,7 +553,7 @@ def get_activity_feed(
                     {
                         "id": h.id,
                         "type": "APPLICATION_STATUS_CHANGE",
-                        "timestamp": h.created_at.isoformat() if h.created_at else None,
+                        "timestamp": _activity_timestamp(h.created_at),
                         "title": f"Application status updated to {h.to_status}",
                         "detail": f"Application {h.application_id} transitioned from {h.from_status} to {h.to_status}. Notes: {h.transition_reason or 'None'}",
                         "metadata": {
@@ -563,14 +573,14 @@ def get_activity_feed(
                     {
                         "id": a.id,
                         "type": a.event_type,
-                        "timestamp": a.created_at.isoformat() if a.created_at else None,
+                        "timestamp": _activity_timestamp(a.created_at),
                         "title": f"Audit: {a.event_type}",
                         "detail": f"{a.entity_type} {a.entity_id} acted upon by {a.actor_type}:{a.actor_id}",
                         "metadata": a.payload_json or {},
                     }
                 )
-        except Exception:
-            pass
+        except SQLAlchemyError:
+            raise HTTPException(status_code=503, detail="DATABASE_UNAVAILABLE") from None
 
     feed.sort(key=lambda x: x["timestamp"] or "", reverse=True)
     return feed[:limit]

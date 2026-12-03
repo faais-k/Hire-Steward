@@ -1213,6 +1213,7 @@ def create_user_job_intake(
             id=str(uuid4()),
             source_name="manual_intake",
             employer_handle=employer_handle,
+            display_name=clean_employer if employer_handle != "user-provided" else None,
             is_enabled=False,
         )
         session.add(sub)

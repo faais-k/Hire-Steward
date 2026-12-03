@@ -107,7 +107,7 @@ def assert_operation_access_guards(contract_app):
     }
     assert routes.keys() == contract.keys()
     assert Counter(method for method, _ in contract) == {
-        "GET": 37, "POST": 44, "PATCH": 7, "PUT": 2, "DELETE": 1,
+        "GET": 38, "POST": 44, "PATCH": 7, "PUT": 2, "DELETE": 1,
     }
     assert len({operation["operationId"] for operation in contract.values()}) == len(contract)
 
@@ -234,13 +234,14 @@ def test_candidate_qa_reports_canonical_failure_without_storage_details(contract
     ("GET", "/api/v1/documents/{document_id}", {"document_id", "display_name"}, {404, 503}),
     ("POST", "/api/v1/documents/{document_id}/retire", {"document_id", "retired_at"}, {404, 503}),
     ("GET", "/api/v1/documents/{document_id}/versions", {"blob_hash", "media_type", "byte_size"}, {404, 503}),
+    ("GET", "/api/v1/profile/documents/{document_id}/versions/{version_id}/preview", {"document_version_id", "raw_text", "sections"}, {404, 409, 503}),
     ("POST", "/api/v1/documents/{document_id}/versions", {"blob_hash", "media_type", "byte_size"}, {404, 409, 413, 415, 422, 503}),
     ("GET", "/api/v1/facts", {"fact_id", "value", "verification_state"}, {503}),
     ("POST", "/api/v1/facts", {"fact_id", "value", "verification_state"}, {422, 503}),
     ("GET", "/api/v1/facts/{fact_id}", {"fact_id", "fact_type"}, {404, 503}),
     ("POST", "/api/v1/facts/{fact_id}/provenance", {"provenance_id", "byte_start", "evidence_hash"}, {404, 409, 422, 503}),
     ("GET", "/api/v1/facts/{fact_id}/provenance", {"provenance_id", "byte_start", "evidence_hash"}, {404, 503}),
-    ("POST", "/api/v1/facts/{fact_id}/verify", {"fact_id", "verification_state"}, {404, 503}),
+    ("POST", "/api/v1/facts/{fact_id}/verify", {"fact_id", "verification_state"}, {404, 422, 503}),
     ("POST", "/api/v1/facts/{fact_id}/reject", {"fact_id", "verification_state"}, {404, 503}),
     ("GET", "/api/v1/profile", {"profile", "completeness", "full_name", "skills_flat"}, {503}),
     ("PUT", "/api/v1/profile", {"profile", "completeness", "full_name", "skills_flat"}, {422, 503}),
@@ -481,6 +482,8 @@ def exercise_candidate_evidence(probe):
     wrong_document = {**version_path, "document_id": document["document_id"]}
     for artifact in ("original", "text-artifact"):
         call("GET", f"{file_path}/{artifact}", 404, path_params=wrong_document, detail="DOCUMENT_VERSION_NOT_FOUND")
+    call("GET", f"{file_path}/preview", 404, path_params=wrong_document, detail="DOCUMENT_VERSION_NOT_FOUND")
+    assert call("GET", f"{file_path}/preview", path_params=version_path) == parsed
     assert call("GET", f"{file_path}/original", path_params=version_path, media="text/plain") == resume
     extracted = call("GET", f"{file_path}/text-artifact", path_params=version_path, media="text/plain")
     assert b"Practiced Python" in extracted

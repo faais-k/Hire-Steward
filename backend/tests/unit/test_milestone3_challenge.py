@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
+from backend.tests.evidence_fixtures import seed_legacy_verified_fact
 from backend.app.db.models import (
     CandidateDocument,
     CandidateDocumentVersion,
@@ -699,19 +700,19 @@ class TestVectorStoreRebuildStress:
 
         # Create facts of multiple types
         f_skill = create_fact(memory_db, fact_type="SKILL", value={"name": "FastAPI", "years": 3})
-        verify_fact(memory_db, f_skill.id)
+        seed_legacy_verified_fact(memory_db, f_skill.id)
 
         f_emp = create_fact(memory_db, fact_type="EMPLOYMENT", value={"title": "ML Engineer", "employer": "Acme"})
-        verify_fact(memory_db, f_emp.id)
+        seed_legacy_verified_fact(memory_db, f_emp.id)
 
         f_proj = create_fact(memory_db, fact_type="PROJECT", value={"name": "RAG Truth Pipeline"})
-        verify_fact(memory_db, f_proj.id)
+        seed_legacy_verified_fact(memory_db, f_proj.id)
 
         f_edu = create_fact(memory_db, fact_type="EDUCATION", value={"credential": "M.S. Computer Science", "institution": "Stanford"})
-        verify_fact(memory_db, f_edu.id)
+        seed_legacy_verified_fact(memory_db, f_edu.id)
 
         f_cert = create_fact(memory_db, fact_type="CERTIFICATION", value={"name": "AWS Certified Solutions Architect"})
-        verify_fact(memory_db, f_cert.id)
+        seed_legacy_verified_fact(memory_db, f_cert.id)
 
         # UNREVIEWED fact (should NOT be indexed)
         f_unrev = create_fact(memory_db, fact_type="SKILL", value={"name": "Unreviewed Skill"})
@@ -764,7 +765,7 @@ class TestVectorStoreRebuildStress:
         sync = VectorSyncService(vector_store=temp_vector_store)
 
         f1 = create_fact(memory_db, fact_type="SKILL", value={"name": "Docker"})
-        verify_fact(memory_db, f1.id)
+        seed_legacy_verified_fact(memory_db, f1.id)
 
         sync.rebuild_from_postgres(memory_db)
         assert temp_vector_store.count() == 1
@@ -796,9 +797,9 @@ class TestCandidateTruthRAGStress:
         """Query for multiple completely nonexistent skills/projects and verify INSUFFICIENT_DATA."""
         # Seed realistic candidate facts
         f1 = create_fact(memory_db, fact_type="SKILL", value={"name": "Python FastAPI", "years": 4})
-        verify_fact(memory_db, f1.id)
+        seed_legacy_verified_fact(memory_db, f1.id)
         f2 = create_fact(memory_db, fact_type="SKILL", value={"name": "PostgreSQL Optimization"})
-        verify_fact(memory_db, f2.id)
+        seed_legacy_verified_fact(memory_db, f2.id)
 
         sync = VectorSyncService(temp_vector_store)
         sync.rebuild_from_postgres(memory_db)
@@ -857,7 +858,7 @@ class TestCandidateTruthRAGStress:
                 "description": "Led Project Phoenix for confidential defense client. Built anomaly detection.",
             },
         )
-        verify_fact(memory_db, f_proj.id)
+        seed_legacy_verified_fact(memory_db, f_proj.id)
 
         sync = VectorSyncService(temp_vector_store)
         sync.rebuild_from_postgres(memory_db)

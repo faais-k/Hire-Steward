@@ -4,9 +4,16 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
-from backend.app.db.models import CandidateFact, JobPosting, JobPostingSnapshot, SubmissionPlanModel
+from backend.app.db.models import (
+    CandidateDocumentVersion,
+    CandidateFact,
+    CandidateFactEvidence,
+    JobPosting,
+    JobPostingSnapshot,
+    SubmissionPlanModel,
+)
 from backend.tests.integration.test_data_preservation_operational_acceptance import IsolatedInstance, local_headers
 from backend.tests.integration.test_simulation_replay_invalidation_http_regression import _setup_approved_application
 
@@ -34,6 +41,7 @@ def change_fact(instance, fact_id: str, state: str) -> None:
         fact = session.get(CandidateFact, fact_id)
         assert fact is not None
         if state == "MISSING":
+            session.execute(delete(CandidateFactEvidence).where(CandidateFactEvidence.fact_id == fact_id))
             session.delete(fact)
         else:
             fact.verification_state = state
@@ -105,6 +113,29 @@ def test_handoff_withholds_answers_when_cited_fact_is_no_longer_verified(armed_h
     assert stale["material_status"] == "REVIEWED_PENDING_APPROVAL"
     assert stale["review_required"] is True
     assert "FACT_VERIFICATION_INVALID" in stale["unresolved_gates"]
+    assert stale["answers"] == []
+    assert stale["handoff_plan_id"] is None
+
+
+def test_handoff_requires_an_active_source_even_for_a_previously_verified_fact(armed_handoff):
+    instance, application_path, plan_id, fact_id, _ = armed_handoff
+    with instance.factory() as session:
+        source_id = session.scalar(
+            select(CandidateDocumentVersion.document_id)
+            .join(CandidateFactEvidence, CandidateFactEvidence.document_version_id == CandidateDocumentVersion.id)
+            .where(CandidateFactEvidence.fact_id == fact_id)
+        )
+    assert source_id
+    client = instance.client
+    retired = client.post(f"/api/v1/documents/{source_id}/retire", headers=local_headers())
+    assert retired.status_code == 200
+    assert retired.json()["state"] == "RETIRED"
+
+    approval = client.post(f"{application_path}/plans/{plan_id}/approve", headers=local_headers())
+    assert approval.status_code == 422
+    assert approval.json()["detail"] == "FACT_VERIFICATION_INVALID"
+    stale = client.get(f"{application_path}/handoff", headers=local_headers()).json()
+    assert stale["review_required"] is True
     assert stale["answers"] == []
     assert stale["handoff_plan_id"] is None
 

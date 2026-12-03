@@ -510,6 +510,6 @@ test.describe('Tier 4: Journey 01 - Canonical 26-Step Master End-User Journey (C
     await page.goto('/workbench');
     await page.click('#nav-portability-btn');
     await expect(page.locator('#portability-view')).toBeVisible();
-    await expect(page.locator('#portability-view button:has-text("Export Complete Backup")')).toBeVisible();
+    await expect(page.locator('#portability-view button:has-text("Export JSON bundle")')).toBeVisible();
   });
 });

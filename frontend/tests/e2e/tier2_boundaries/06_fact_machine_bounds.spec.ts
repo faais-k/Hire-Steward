@@ -1,3 +1,4 @@
+import { attachSyntheticFactSource } from '../helpers/evidence';
 import { test, expect } from '@playwright/test';
 import { LOOPBACK_AUTH_HEADERS } from '../helpers/auth_headers';
 
@@ -34,6 +35,7 @@ test.describe('Feature 06: Candidate Fact State Machine Boundaries', () => {
     expect(factRes.status()).toBe(201);
     const fact = await factRes.json();
 
+    await attachSyntheticFactSource(request, fact.fact_id, JSON.stringify(fact.value));
     const verifyRes = await request.post(`/api/v1/facts/${fact.fact_id}/verify`, {
       headers: LOOPBACK_AUTH_HEADERS,
     });
@@ -70,6 +72,8 @@ test.describe('Feature 06: Candidate Fact State Machine Boundaries', () => {
     });
     expect(factRes.status()).toBe(201);
     const fact = await factRes.json();
+
+    await attachSyntheticFactSource(request, fact.fact_id, JSON.stringify(fact.value));
 
     // Verify first time
     const res1 = await request.post(`/api/v1/facts/${fact.fact_id}/verify`, {

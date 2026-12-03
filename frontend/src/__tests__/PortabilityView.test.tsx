@@ -64,7 +64,7 @@ describe('PortabilityView', () => {
     const file = new File([payload], 'backup.json', { type: 'application/json' });
     Object.defineProperty(file, 'text', { value: async () => payload });
 
-    fireEvent.change(screen.getByLabelText('Open backup JSON file'), { target: { files: [file] } });
+    fireEvent.change(screen.getByLabelText('Open workspace JSON file'), { target: { files: [file] } });
 
     const input = await screen.findByDisplayValue(payload);
     expect(input).toHaveValue(payload);

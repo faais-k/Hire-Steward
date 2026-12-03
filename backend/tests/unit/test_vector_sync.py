@@ -11,6 +11,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend.tests.evidence_fixtures import seed_legacy_verified_fact
 from backend.app.db.models import CandidateDocument, CandidateDocumentVersion, CandidateFact, CandidateFactEvidence
 from backend.app.domain.candidate_evidence import FactType, FactVerificationState
 from backend.app.services.candidate_evidence import create_fact, verify_fact, reject_fact
@@ -171,7 +172,7 @@ def test_vector_sync_service_lifecycle(temp_vector_store: PersistentVectorStore,
     assert temp_vector_store.count() == 0
 
     # 2. Verify fact -> sync_fact indexes verified fact
-    verify_fact(db_session, fact1.id)
+    seed_legacy_verified_fact(db_session, fact1.id)
     indexed2 = sync_service.sync_fact(db_session, fact1.id)
     assert indexed2 is True
     assert temp_vector_store.count() == 1
@@ -193,10 +194,10 @@ def test_full_rebuild_from_postgres(temp_vector_store: PersistentVectorStore, db
 
     # Create 3 facts: 2 verified, 1 unreviewed
     f1 = create_fact(db_session, fact_type="SKILL", value={"name": "Kubernetes"})
-    verify_fact(db_session, f1.id)
+    seed_legacy_verified_fact(db_session, f1.id)
 
     f2 = create_fact(db_session, fact_type="EMPLOYMENT", value={"title": "Staff Engineer", "employer": "Acme Corp"})
-    verify_fact(db_session, f2.id)
+    seed_legacy_verified_fact(db_session, f2.id)
 
     f3 = create_fact(db_session, fact_type="PROJECT", value={"name": "Autonomous Search Agent"})
     # f3 remains UNREVIEWED
@@ -218,7 +219,7 @@ def test_rebuild_recovers_damaged_native_index(
 ) -> None:
     store = temp_vector_store
     fact = create_fact(db_session, fact_type="SKILL", value={"name": "PostgreSQL"})
-    verify_fact(db_session, fact.id)
+    seed_legacy_verified_fact(db_session, fact.id)
     ids = [f"fixture-{index}" for index in range(1100)]
     vector = generate_deterministic_embedding("Synthetic fixture")
     store.add(ids=ids, documents=["Synthetic fixture"] * len(ids), embeddings=[vector] * len(ids))
@@ -262,7 +263,7 @@ def test_rebuild_rolls_back_failed_index_write(
 ) -> None:
     temp_vector_store.add(ids=["prior"], documents=["Last indexed fact"])
     fact = create_fact(db_session, fact_type="SKILL", value={"name": "PostgreSQL"})
-    verify_fact(db_session, fact.id)
+    seed_legacy_verified_fact(db_session, fact.id)
     def fail_write(*args, **kwargs):
         raise VectorIndexUnavailable("fixture write failure")
 

@@ -154,7 +154,7 @@ export const AnswersView: React.FC<AnswersViewProps> = ({ onAnswersUpdated, isAc
             </label>
 
             <button type="submit" className="btn-primary" disabled={isCreating}>
-              {isCreating ? 'Saving...' : '+ Add Question &amp; Answer'}
+              {isCreating ? 'Saving…' : 'Add question and answer'}
             </button>
           </div>
         </form>

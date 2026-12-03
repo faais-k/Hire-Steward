@@ -1,5 +1,6 @@
 """Integration tests for resume parser and candidate evidence workflow (P0 Remediation)."""
 
+from dataclasses import replace
 import io
 from pathlib import Path
 import shutil
@@ -12,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
+from backend.app.api.routes import candidate_profile as profile_routes
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.domain.candidate_evidence import storage_key_for_hash
 from backend.app.main import create_app
@@ -85,6 +87,45 @@ def test_unicode_filename_round_trips_through_both_artifact_downloads(client: Te
         assert header.isascii()
         assert header.endswith(f"filename*=UTF-8''{quote(filename + suffix)}")
         assert downloaded.content == (original if endpoint == "original" else b"Python evidence\n")
+
+
+def test_saved_document_preview_preserves_utf8_coordinates_without_making_facts(client: TestClient):
+    uploaded = client.post(
+        "/api/v1/profile/parse-document",
+        headers={**local_headers(), "x-filename": "resume.md"},
+        content="# Skills\r\nExemple café and PostgreSQL\r\n".encode(),
+    )
+    assert uploaded.status_code == 200
+    document = uploaded.json()
+    path = f"/api/v1/profile/documents/{document['document_id']}/versions/{document['document_version_id']}/preview"
+    preview = client.get(path)
+    assert preview.status_code == 200
+    assert preview.headers["cache-control"] == "no-store"
+    assert preview.json() == document
+    assert client.get("/api/v1/facts").json() == []
+    assert len(client.get("/api/v1/documents").json()) == 1
+    assert len(client.get(f"/api/v1/documents/{document['document_id']}/versions").json()) == 1
+
+
+def test_saved_preview_refuses_coordinates_when_extracted_text_changes(client: TestClient, monkeypatch):
+    uploaded = client.post(
+        "/api/v1/profile/parse-document",
+        headers={**local_headers(), "x-filename": "resume.txt"},
+        content=b"Python evidence\r\n",
+    )
+    assert uploaded.status_code == 200
+    document = uploaded.json()
+    parse = profile_routes.parse_document_file
+
+    def changed_parser(filename, body):
+        return replace(parse(filename, body), raw_text="Different text\n")
+
+    monkeypatch.setattr(profile_routes, "parse_document_file", changed_parser)
+    path = f"/api/v1/profile/documents/{document['document_id']}/versions/{document['document_version_id']}/preview"
+    preview = client.get(path)
+    assert preview.status_code == 409
+    assert preview.json() == {"detail": "DOCUMENT_PREVIEW_TEXT_MISMATCH"}
+    assert client.get("/api/v1/facts").json() == []
 
 
 @pytest.mark.parametrize("filename", ["UTF-8''%XX.txt", "UTF-8''%FF.txt", "UTF-8''%00.txt", "utf16.txt", ""])

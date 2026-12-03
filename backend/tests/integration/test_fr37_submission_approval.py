@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, select
 
+from backend.tests.evidence_fixtures import attach_http_text_source
 from backend.app.db.models import ApplicationAttempt, CandidateFact, JobPosting, JobPostingSnapshot, JobSource, SubmissionPlanModel
 from backend.app.domain.compensation_provenance import capture_ashby_compensation, verify_ashby_compensation
 from backend.app.evidence_config import EvidenceSettings
@@ -238,6 +239,7 @@ def _consented_fact(workspace):
     created = client.post("/api/v1/facts", headers=headers, json={"fact_type": "SKILL", "value": {"name": "Python"}})
     assert created.status_code == 201, created.text
     fact_id = created.json()["fact_id"]
+    attach_http_text_source(client, fact_id, "Python", headers)
     verified = client.post(f"/api/v1/facts/{fact_id}/verify", headers=headers)
     assert verified.status_code == 200, verified.text
     answer = client.post("/api/v1/answers", headers=headers, json={
@@ -299,6 +301,7 @@ def test_generated_document_fact_is_rechecked_at_approval(approved_source):
     })
     assert created.status_code == 201, created.text
     fact_id = created.json()["fact_id"]
+    attach_http_text_source(client, fact_id, "Python", headers)
     verified = client.post(f"/api/v1/facts/{fact_id}/verify", headers=headers)
     assert verified.status_code == 200, verified.text
     generated = client.post("/api/v1/preparation/tailor", headers=headers, json={

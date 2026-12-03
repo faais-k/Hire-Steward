@@ -19,10 +19,10 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import sessionmaker
 
-from backend.app.db.models import BackgroundTask, BackgroundTaskRun
+from backend.app.db.models import ApplicationStatusHistory, AuditEvent, BackgroundTask, BackgroundTaskRun
 from backend.app.db.models import BackgroundWorker as WorkerRow
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
@@ -78,6 +78,7 @@ def test_system_status_telemetry(client_and_factory):
     assert "scheduler" in data
     assert "queue" in data
 
+    assert data["queue"]["counts_available"] is True
     assert data["queue"]["pending_tasks"] == 0
     assert data["queue"]["running_tasks"] == 0
     assert data["queue"]["completed_tasks"] == 0
@@ -92,6 +93,63 @@ def test_system_status_telemetry(client_and_factory):
     data2 = resp2.json()
     assert data2["queue"]["pending_tasks"] == 1
     assert data2["queue"]["pending"] == 1
+
+
+def test_system_status_marks_unavailable_backlog(client_and_factory):
+    client, factory = client_and_factory
+    with factory() as session:
+        BackgroundTask.__table__.drop(session.connection())
+        session.commit()
+
+    response = client.get("/api/v1/system/status", headers=local_headers())
+    assert response.status_code == 200
+    assert response.json()["queue"]["counts_available"] is False
+
+
+def test_activity_feed_uses_utc_and_merges_recent_sources(client_and_factory):
+    client, factory = client_and_factory
+    assert client.post("/api/v1/jobs/seed-fixtures", headers=local_headers()).status_code == 200
+    tracked = client.post(
+        "/api/v1/applications/track", json={"job_posting_id": "syn_py_backend_01"}, headers=local_headers(),
+    )
+    assert tracked.status_code == 201
+    audit_time = datetime(2099, 12, 2, 4, 0, 0, 1, tzinfo=timezone.utc)
+    with factory.begin() as session:
+        history = session.scalars(select(ApplicationStatusHistory)).one()
+        history.created_at = audit_time.replace(microsecond=0)
+        history_id = history.id
+        session.add(AuditEvent(
+            id="fixture-audit", event_type="FACT_VERIFIED", entity_type="fact", entity_id="fixture-fact",
+            created_at=audit_time,
+        ))
+
+    response = client.get("/api/v1/system/activity?limit=2", headers=local_headers())
+    assert response.status_code == 200
+    feed = response.json()
+    assert [(item["id"], item["type"], item["timestamp"]) for item in feed] == [
+        ("fixture-audit", "FACT_VERIFIED", audit_time.isoformat()),
+        (history_id, "APPLICATION_STATUS_CHANGE", audit_time.replace(microsecond=0).isoformat()),
+    ]
+    assert client.get("/api/v1/system/activity?limit=1", headers=local_headers()).json() == feed[:1]
+
+
+@pytest.mark.parametrize("limit", [0, -1, 101])
+def test_activity_feed_rejects_unbounded_limits(client_and_factory, limit):
+    client, _ = client_and_factory
+    assert client.get(f"/api/v1/system/activity?limit={limit}", headers=local_headers()).status_code == 422
+
+
+def test_activity_feed_distinguishes_a_database_error_from_no_activity(client_and_factory):
+    client, factory = client_and_factory
+    path = "/api/v1/system/activity"
+    assert client.get(path, headers=local_headers()).json() == []
+
+    with factory.begin() as session:
+        session.execute(text("DROP TABLE audit_events"))
+
+    response = client.get(path, headers=local_headers())
+    assert response.status_code == 503
+    assert response.json() == {"detail": "DATABASE_UNAVAILABLE"}
 
 
 def test_worker_lifecycle_reports_unavailable_without_a_running_worker(client_and_factory):

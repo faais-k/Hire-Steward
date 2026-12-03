@@ -55,6 +55,17 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
     expect(error.message).toContain('disabled in Settings');
   });
 
+  it('opening handoff for an untracked job never creates an application', async () => {
+    vi.spyOn(api, 'getApplications').mockResolvedValueOnce([]);
+    const create = vi.spyOn(api, 'createApplication');
+    render(<PreparationView jobs={mockJobs} selectedJobId="job-101" onSelectJob={() => {}} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open manual handoff' }));
+
+    expect(await screen.findByText(/Track this opportunity and approve/)).toBeVisible();
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it('preserves the edited draft when generation has insufficient evidence', async () => {
     vi.spyOn(api, 'generateTailoredDraft').mockResolvedValueOnce({
       tailored_resume: '',

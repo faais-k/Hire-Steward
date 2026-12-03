@@ -50,6 +50,8 @@ def test_revisions_preserve_sections_and_rollback_a_failed_write(profile_db):
     initial = {"projects": [entry], "contact_info": {"email": "fixture@example.test", "local_extra": "local"}}
     saved = client.put("/api/v1/profile", json=initial).json()["profile"]
     assert saved["revision"] == 1
+    assert saved["updated_at"].endswith("+00:00")
+    assert client.get("/api/v1/profile").json()["profile"] == saved
     changed = client.put("/api/v1/profile", json={"phone": "555-0100"}).json()["profile"]
     assert changed["revision"] == 2
     assert changed["projects"] == [entry]
@@ -149,10 +151,66 @@ def test_logical_export_of_legacy_profile_imports_into_clean_workspace():
             assert "email" not in restored.contact_info
             assert restored.projects == [current_project]
             assert restored.skills == ["Python", current_skill]
-            assert "Not evidence" not in str(load_candidate_evidence(session))
+            evidence = load_candidate_evidence(session)
+            assert "Not evidence" not in str(evidence)
+            python = next(item for item in evidence if item.display_label == "Python")
+            assert python.verification_state == "UNREVIEWED"
+            assert python.provenance == []
             exported_again = export_dataset(session)["candidate_profile"]
             for section in ("contact_info", "projects", "skills"):
                 assert exported_again[section] == bundle["candidate_profile"][section]
     finally:
         source.dispose()
         destination.dispose()
+
+
+@pytest.mark.parametrize(("payload", "code"), [
+    ({"employment": [{"company": "Example", "role": "Engineer", "start_date": "2025-02-29"}]},
+     "INVALID_PROFILE_DATE"),
+    ({"education": [{"institution": "Example", "degree": "BS", "start_year": "2024-01"}]},
+     "INVALID_PROFILE_DATE"),
+    ({"employment": [{"company": "Example", "role": "Engineer", "start_date": "2026-01", "end_date": "2025"}]},
+     "PROFILE_DATE_RANGE_INVALID"),
+    ({"certifications": [{"name": "Example", "issuer": "Example", "issue_date": "Present"}]},
+     "INVALID_PROFILE_DATE"),
+    ({"portfolio_url": "ftp://example.test/private-input"}, "INVALID_PROFILE_LINK"),
+    ({"contact_info": {"github": "https://private-input@example.test/path"}}, "INVALID_PROFILE_LINK"),
+    ({"projects": [{"title": "Example", "url": "https://example.test:99999"}]}, "INVALID_PROFILE_LINK"),
+])
+def test_interactive_profile_rejects_new_invalid_dates_and_links(profile_db, payload, code):
+    client, _ = profile_db
+    original = client.get("/api/v1/profile").json()["profile"]
+    response = client.put("/api/v1/profile", json=payload)
+    assert (response.status_code, response.json()) == (422, {"detail": code})
+    assert client.get("/api/v1/profile").json()["profile"] == original
+
+
+def test_interactive_profile_preserves_legacy_values_during_unrelated_edits(profile_db):
+    client, engine = profile_db
+    first_job = {"company": "Example", "role": "Engineer", "start_date": "Summer 2024", "end_date": "Present"}
+    second_job = {"company": "Other lab", "role": "Intern", "start_date": "2020-02-29", "end_date": "2020"}
+    old_project = {"title": "Imported project", "url": "Legacy reference code"}
+    with Session(engine) as session, session.begin():
+        update_profile(session, {
+            "employment": [first_job, second_job], "projects": [old_project],
+            "contact_info": {"portfolio": "Legacy reference code"},
+        })
+
+    edited = client.put("/api/v1/profile", json={
+        "employment": [second_job, {**first_job, "description": "Review source before reuse."}],
+        "projects": [{**old_project, "description": "Existing project"}],
+        "location": "Fixture location",
+    })
+    assert edited.status_code == 200, edited.text
+    saved = edited.json()["profile"]
+    assert saved["employment"][1]["start_date"] == first_job["start_date"]
+    assert saved["projects"][0]["url"] == old_project["url"]
+    assert saved["contact_info"]["portfolio"] == "Legacy reference code"
+
+    corrected = client.put("/api/v1/profile", json={
+        "employment": [second_job, {**saved["employment"][1], "start_date": "2024-06"}],
+        "projects": [{**old_project, "url": "https://example.test/project"}],
+        "portfolio_url": "https://example.test/portfolio",
+    })
+    assert corrected.status_code == 200, corrected.text
+    assert client.get("/api/v1/profile").json()["profile"] == corrected.json()["profile"]

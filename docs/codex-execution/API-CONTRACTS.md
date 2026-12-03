@@ -1,5 +1,9 @@
 # API contract verification
 
+### Saved evidence preview and 92 mounted operations
+
+The offline parser and mounted API verification exited 0 with 76 passes in 11.33 seconds and one PostgreSQL-only deselection. The mounted workflow checked all 92 operations, including a persisted saved-document preview, rejection of mismatched document and version IDs, and local-only access. Separate parser cases verified the extracted UTF-8 coordinates, preserved document and fact counts, and rejection when regenerated text differs from the saved artifact. This run used SQLite and disposable evidence storage.
+
 ### Frozen packet review and 91 mounted operations
 
 The offline journey and contract selection passed 70 tests in 32.14 seconds with exit 0. One PostgreSQL case was deselected. The mounted API used a migrated in-memory SQLite database, disposable evidence storage and the local Chroma index. Source observations used synthetic salary provenance with a dedicated posting and snapshot. No hosted endpoints were called. [Transcript](../../test-results/codex-fr37-journeys-fixture.log)

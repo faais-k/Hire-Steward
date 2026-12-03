@@ -10,6 +10,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend.tests.evidence_fixtures import seed_legacy_verified_fact
 from backend.app.db.models import (
     CandidateDocument,
     CandidateDocumentVersion,
@@ -18,7 +19,7 @@ from backend.app.db.models import (
     CandidateProfile,
 )
 from backend.app.domain.candidate_evidence import FactType, FactVerificationState
-from backend.app.services.candidate_evidence import create_fact, reject_fact, verify_fact
+from backend.app.services.candidate_evidence import create_fact, reject_fact
 from backend.app.services.rag_retrieval import (
     CandidateTruthRAG,
     RAGResponse,
@@ -89,7 +90,7 @@ def test_rag_zero_hallucination_on_ungrounded_query(temp_vector_store: Persisten
     """Verify RAG returns INSUFFICIENT_DATA and explicit evidence gaps for ungrounded topic."""
     # Seed verified facts on Python and Databases
     f1 = create_fact(rag_session, fact_type="SKILL", value={"name": "Python Programming"})
-    verify_fact(rag_session, f1.id)
+    seed_legacy_verified_fact(rag_session, f1.id)
 
     sync_service = VectorSyncService(temp_vector_store)
     sync_service.rebuild_from_postgres(rag_session)
@@ -120,7 +121,7 @@ def test_rag_grounded_query_with_coordinate_provenance(temp_vector_store: Persis
         fact_type="SKILL",
         value={"name": "FastAPI", "years": 4, "text": "Architected high-throughput REST APIs with FastAPI"},
     )
-    verify_fact(rag_session, fact.id)
+    seed_legacy_verified_fact(rag_session, fact.id)
 
     # 2. Attach coordinate provenance
     ev = CandidateFactEvidence(
@@ -174,7 +175,7 @@ def test_rag_confidential_project_protection(temp_vector_store: PersistentVector
             "technologies": ["Python", "Kafka"],
         },
     )
-    verify_fact(rag_session, fact.id)
+    seed_legacy_verified_fact(rag_session, fact.id)
 
     sync_service = VectorSyncService(temp_vector_store)
     sync_service.rebuild_from_postgres(rag_session)
@@ -197,14 +198,14 @@ def test_rag_reconciles_missing_and_same_size_index(
     temp_vector_store: PersistentVectorStore, rag_session: Session,
 ) -> None:
     prior = create_fact(rag_session, fact_type="SKILL", value={"name": "Docker"})
-    verify_fact(rag_session, prior.id)
+    seed_legacy_verified_fact(rag_session, prior.id)
     rag = CandidateTruthRAG(store=temp_vector_store)
 
     assert rag.query_and_synthesize(rag_session, "Docker").fact_ids == [prior.id]
     assert temp_vector_store.get()["ids"] == [prior.id]
 
     replacement = create_fact(rag_session, fact_type="SKILL", value={"name": "Kubernetes"})
-    verify_fact(rag_session, replacement.id)
+    seed_legacy_verified_fact(rag_session, replacement.id)
     reject_fact(rag_session, prior.id)
 
     assert rag.query_and_synthesize(rag_session, "Docker").status == "INSUFFICIENT_DATA"
@@ -230,7 +231,7 @@ def test_rag_uses_canonical_facts_when_derived_store_is_unavailable(
     temp_vector_store: PersistentVectorStore, rag_session: Session, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fact = create_fact(rag_session, fact_type="SKILL", value={"name": "PostgreSQL"})
-    verify_fact(rag_session, fact.id)
+    seed_legacy_verified_fact(rag_session, fact.id)
 
     def fail_to_open():
         raise VectorIndexUnavailable("unable to open database file")
@@ -247,9 +248,9 @@ def test_rag_uses_index_order_before_limiting_verified_claims(
     early = create_fact(rag_session, fact_type="SKILL", value={
         "name": "PostgreSQL backup archival snapshot retention restore policy and storage operations",
     })
-    verify_fact(rag_session, early.id)
+    seed_legacy_verified_fact(rag_session, early.id)
     nearest = create_fact(rag_session, fact_type="SKILL", value={"name": "PostgreSQL"})
-    verify_fact(rag_session, nearest.id)
+    seed_legacy_verified_fact(rag_session, nearest.id)
 
     response = CandidateTruthRAG(store=temp_vector_store).query_and_synthesize(
         rag_session, "Skill: PostgreSQL", top_k=1,
@@ -276,7 +277,7 @@ def test_rag_rebuilds_same_count_embedding_corruption(
     temp_vector_store: PersistentVectorStore, rag_session: Session, corruption: str,
 ) -> None:
     fact = create_fact(rag_session, fact_type="SKILL", value={"name": "PostgreSQL"})
-    verify_fact(rag_session, fact.id)
+    seed_legacy_verified_fact(rag_session, fact.id)
     VectorSyncService(temp_vector_store).rebuild_from_postgres(rag_session)
     embedding = temp_vector_store.get()["embeddings"][0]
     invalid = ([2 * value for value in embedding] if corruption == "unnormalized"

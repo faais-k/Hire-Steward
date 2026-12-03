@@ -4,11 +4,12 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from conftest import upgrade
+from backend.tests.evidence_fixtures import attach_http_text_source
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 from backend.app.db.models import (
     AnswerBankItem,
     ApplicationStatusHistory,
@@ -37,20 +38,9 @@ def portability_sessions(request):
         yield database.session_factory
         return
 
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"autocommit": False, "check_same_thread": False},
-        poolclass=StaticPool,
-    )
+    engine = create_migrated_sqlite_engine()
     try:
-        CandidateProfile.__table__.create(engine)
-        CandidateProfileRevision.__table__.create(engine)
-        AnswerBankItem.__table__.create(engine)
-        AuditEvent.__table__.create(engine)
-        CandidateFact.__table__.create(engine)
-        CompensationPreference.__table__.create(engine)
-        CompensationAssessment.__table__.create(engine)
-        yield sessionmaker(bind=engine)
+        yield sessionmaker(bind=engine, expire_on_commit=False)
     finally:
         engine.dispose()
 
@@ -148,7 +138,9 @@ def test_portable_restore_cannot_reactivate_rejected_fact(portability_client):
     client = portability_client
     created = client.post("/api/v1/facts", json={"fact_type": "SKILL", "value": {"name": "Synthetic archived skill"}})
     assert created.status_code == 201, created.text
-    fact_url = f"/api/v1/facts/{created.json()['fact_id']}"
+    fact_id = created.json()["fact_id"]
+    fact_url = f"/api/v1/facts/{fact_id}"
+    attach_http_text_source(client, fact_id, "Synthetic archived skill")
     verified = client.post(f"{fact_url}/verify")
     assert verified.status_code == 200, verified.text
     bundle = _export(client)
@@ -167,6 +159,7 @@ def test_portable_restore_rejects_a_fact_with_a_stale_digest(portability_client,
     created = client.post("/api/v1/facts", json={"fact_type": "SKILL", "value": original})
     assert created.status_code == 201, created.text
     fact_id = created.json()["fact_id"]
+    attach_http_text_source(client, fact_id, original["name"])
     assert client.post(f"/api/v1/facts/{fact_id}/verify").status_code == 200
 
     with portability_sessions.begin() as session:

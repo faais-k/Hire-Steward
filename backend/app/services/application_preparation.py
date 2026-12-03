@@ -186,7 +186,7 @@ def prepare_application_draft(
     if snapshot is None:
         raise ApplicationPreparationError(f"No snapshot found for posting '{posting_id}'", "SNAPSHOT_NOT_FOUND")
 
-    candidate_evidence = load_candidate_evidence(session, fact_ids=fact_ids, include_profile=not use_local_model)
+    candidate_evidence = load_candidate_evidence(session, fact_ids=fact_ids, include_profile=False)
     if use_local_model:
         candidate_evidence = _select_evidence_locally(session, snapshot, candidate_evidence)
 
@@ -231,9 +231,8 @@ def prepare_recruiter_message(
 
     profile = session.scalar(select(CandidateProfile).limit(1))
     candidate_name = profile.name if profile and profile.name else "Candidate"
-    candidate_headline = profile.headline if profile and profile.headline else ""
 
-    candidate_evidence = load_candidate_evidence(session, fact_ids=fact_ids)
+    candidate_evidence = load_candidate_evidence(session, fact_ids=fact_ids, include_profile=False)
 
     return build_recruiter_message(
         job_posting_id=posting.id,
@@ -241,7 +240,6 @@ def prepare_recruiter_message(
         employer_handle=employer_handle,
         candidate_evidence=candidate_evidence,
         candidate_name=candidate_name,
-        candidate_headline=candidate_headline,
         tone=tone,
     )
 
@@ -298,7 +296,7 @@ def check_application_readiness(
     is_cooldown = not eligibility.is_cooldown_clear
 
     # Check candidate evidence state counts
-    evidence = load_candidate_evidence(session)
+    evidence = load_candidate_evidence(session, include_profile=False)
     unreviewed = sum(1 for e in evidence if e.verification_state == "UNREVIEWED")
     conflicted = sum(1 for e in evidence if e.is_conflicted or e.verification_state == "CONFLICTED")
 

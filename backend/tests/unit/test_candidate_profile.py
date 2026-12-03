@@ -37,6 +37,7 @@ def test_completeness_scoring_progression() -> None:
     })
     assert step1_report.score == 0.30
     assert step1_report.percentage == 30
+    assert step1_report.strengths == ["Full name provided", "Contact information provided"]
 
     # 3. Add Headline & Summary
     step2_report = calculate_profile_completeness({
@@ -79,6 +80,19 @@ def test_completeness_scoring_progression() -> None:
     assert complete_report.percentage == 100
     assert len(complete_report.missing_elements) == 0
     assert len(complete_report.strengths) >= 5
+
+
+def test_duplicate_profile_entries_do_not_inflate_field_presence() -> None:
+    report = calculate_profile_completeness({
+        "employment": [
+            {"company": "Example Systems", "role": "Engineer", "start_date": "2024-07"},
+            {"company": " example systems ", "role": "ENGINEER", "start_date": "2024-07"},
+        ],
+        "skills": ["Python", {"name": "python"}, " PYTHON ", "SQL", {"name": " sql"}],
+    })
+    assert report.percentage == 30
+    assert "1 work experience recorded" in report.strengths
+    assert "Add up to 5 distinct relevant skills to complete this section" in report.missing_elements
 
 
 def test_candidate_profile_service_sqlite() -> None:
@@ -142,6 +156,7 @@ def test_candidate_profile_api_endpoints() -> None:
     data = resp.json()
     assert "profile" in data
     assert "completeness" in data
+    assert data["completeness"]["basis"] == "FIELD_PRESENCE"
     assert data["profile"]["id"] == "default"
 
     # 2. PUT profile
@@ -157,6 +172,7 @@ def test_candidate_profile_api_endpoints() -> None:
     res_data = put_resp.json()
     assert res_data["profile"]["name"] == "Sarah Connor"
     assert res_data["completeness"]["score"] > 0.40
+    assert res_data["completeness"]["basis"] == "FIELD_PRESENCE"
 
     for field, limit in (("name", 255), ("full_name", 255), ("headline", 500)):
         rejected = client.put(
@@ -174,6 +190,7 @@ def test_candidate_profile_api_endpoints() -> None:
     assess_resp = client.post("/api/v1/profile/completeness", json={"name": "Only Name"}, headers=local_headers())
     assert assess_resp.status_code == 200
     assert assess_resp.json()["score"] == 0.10
+    assert assess_resp.json()["basis"] == "FIELD_PRESENCE"
 
     # 4. POST /api/v1/profile/parse-document
     resume_text = "# Sarah Connor\n\nExperienced Architect.\n\n## Skills\n- Python\n- Rust"

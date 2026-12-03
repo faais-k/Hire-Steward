@@ -92,6 +92,7 @@ def test_job_intake_api_success_and_downstream_interoperability(api_client: Test
     matched_item = next((item for item in items if item["id"] == posting_id), None)
     assert matched_item is not None
     assert matched_item["title"] == "Principal Python Systems Architect"
+    assert matched_item["employer_name"] == payload["company"]
     assert matched_item["is_user_entered"] is True
     assert matched_item["source_type"] == "USER_INTAKE"
     assert matched_item["source_verification_status"] == "UNVERIFIED_USER_SUPPLIED"
@@ -102,6 +103,7 @@ def test_job_intake_api_success_and_downstream_interoperability(api_client: Test
     assert detail_res.status_code == 200
     detail_data = detail_res.json()
     assert detail_data["posting"]["id"] == posting_id
+    assert detail_data["posting"]["employer_name"] == payload["company"]
     assert detail_data["posting"]["is_user_entered"] is True
     assert detail_data["posting"]["source_type"] == "USER_INTAKE"
     assert detail_data["posting"]["source_verification_status"] == "UNVERIFIED_USER_SUPPLIED"
@@ -340,6 +342,8 @@ def test_job_intake_employer_handle_boundary_cases_at_api(api_client: TestClient
         ("!@#$%^ Special", "special"),
         ("---Hyphens---", "hyphens"),
         ("123 Tech Solutions", "123-tech-solutions"),
+        ("東京", "user-provided"),
+        ("大阪", "user-provided"),
     ]
 
     for company_name, expected_handle in cases:
@@ -352,3 +356,6 @@ def test_job_intake_employer_handle_boundary_cases_at_api(api_client: TestClient
         assert res.status_code == 201, f"Failed for {company_name}: {res.text}"
         data = res.json()
         assert data["employer_handle"] == expected_handle
+
+    fallback_detail = api_client.get(f"/api/v1/jobs/{data['id']}", headers=local_headers())
+    assert fallback_detail.json()["posting"]["employer_name"] == "user-provided"

@@ -459,9 +459,11 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         appId = allApps.find((a) => a.job_posting_id === currentJobId)?.id;
       }
       if (!appId) {
-        // Create an application to track this opportunity
-        const created = await api.createApplication({ job_posting_id: currentJobId });
-        appId = created.id;
+        setCurrentError(parseActionError(
+          new ApiError(409, 'Track this opportunity and approve its reviewed packet before opening handoff.'), 'plan',
+          handleExportHandoff,
+        ));
+        return;
       }
       setTargetHandoffAppId(appId);
       setIsHandoffModalOpen(true);
@@ -642,7 +644,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             disabled={!currentJobId || isOpeningHandoff}
             title="Export full manual submission kit with safety gates"
           >
-            {isOpeningHandoff ? 'Preparing Packet...' : '📦 7. Export Manual Handoff Packet'}
+            {isOpeningHandoff ? 'Opening handoff…' : 'Open manual handoff'}
           </button>
         </div>
 
@@ -911,7 +913,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         <div className="section-header">
           <div>
             <h3 className="section-title">Grounding Ledger &amp; Fact Verification</h3>
-            <div className="state-desc">Traceability from tailored statements back to verified evidence.</div>
+            <div className="state-desc">Review each claim, its verification state, and its linked source passages.</div>
           </div>
         </div>
         <div id="prep-claims-list">

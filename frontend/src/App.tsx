@@ -21,6 +21,36 @@ import { ActivityView } from './views/ActivityView';
 import { SystemView } from './views/SystemView';
 import { InterviewView } from './views/InterviewView';
 
+const pageTitles: Record<string, string> = {
+  overview: 'Overview',
+  opportunities: 'Opportunities',
+  pipeline: 'Pipeline',
+  preparation: 'Preparation',
+  interview: 'Interview Prep',
+  profile: 'Candidate Profile',
+  evidence: 'Evidence Library',
+  answers: 'Answer Bank',
+  sources: 'Source Registry',
+  ai: 'AI & Usage',
+  settings: 'Settings & Policy',
+  portability: 'Export & Import',
+  activity: 'Activity Log',
+  system: 'System Health',
+};
+
+function WorkspaceView({ active, children, split = false }: React.PropsWithChildren<{ active: boolean; split?: boolean }>) {
+  const [opened, setOpened] = useState(active);
+  useEffect(() => {
+    if (active) setOpened(true);
+  }, [active]);
+
+  return <div className="view-wrapper" style={{
+    display: active ? (split ? 'flex' : 'block') : 'none',
+    flex: split ? 1 : undefined,
+    minHeight: split ? 0 : undefined,
+  }}>{active || opened ? children : null}</div>;
+}
+
 export const App: React.FC = () => {
   const [currentView, setCurrentView] = useState<string>('overview');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
@@ -36,6 +66,7 @@ export const App: React.FC = () => {
   const [lastIntakeId, setLastIntakeId] = useState<string | null>(null);
 
   const [factsCount, setFactsCount] = useState(0);
+  const [verifiedFactsCount, setVerifiedFactsCount] = useState(0);
   const [profileScore, setProfileScore] = useState(0);
   const [answersCount, setAnswersCount] = useState(0);
 
@@ -43,6 +74,10 @@ export const App: React.FC = () => {
   const mainContent = useRef<HTMLDivElement>(null);
   const previousView = useRef(currentView);
   const activeViewId = currentView === 'opportunities' ? 'workbench-view' : `${currentView}-view`;
+  const updateFactCounts = useCallback((count: number, verified: number) => {
+    setFactsCount(count);
+    setVerifiedFactsCount(verified);
+  }, []);
 
   const focusActiveView = useCallback(() => {
     const view = document.getElementById(activeViewId);
@@ -107,12 +142,14 @@ export const App: React.FC = () => {
     loadJobs();
     loadApplications();
 
-    api.getFacts().then((f) => setFactsCount(f.length)).catch(() => {});
+    api.getFacts().then((facts) => updateFactCounts(
+      facts.length, facts.filter((fact) => fact.verification_state === 'USER_VERIFIED').length,
+    )).catch(() => {});
     api.getAnswers().then((a) => setAnswersCount(a.length)).catch(() => {});
     api.getProfile().then((p) => {
-      if (p?.completeness?.percentage) setProfileScore(p.completeness.percentage);
+      if (typeof p?.completeness?.percentage === 'number') setProfileScore(p.completeness.percentage);
     }).catch(() => {});
-  }, [loadJobs, loadApplications]);
+  }, [loadJobs, loadApplications, updateFactCounts]);
 
   // Keep the initial Tab stop available, then announce view changes by moving focus.
   useEffect(() => {
@@ -213,6 +250,7 @@ export const App: React.FC = () => {
 
       <div className="main-content" id="main-content" ref={mainContent}>
         <Topbar
+          pageTitle={pageTitles[currentView] ?? 'Hire-Steward'}
           onToggleSidebar={() => setIsSidebarOpen(true)}
           isSidebarOpen={isSidebarOpen}
           searchQuery={searchQuery}
@@ -226,18 +264,20 @@ export const App: React.FC = () => {
         />
 
         {/* View 1: Overview Dashboard */}
-        <div className="view-wrapper" style={{ display: currentView === 'overview' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'overview'}>
           <OverviewView
+            active={currentView === 'overview'}
             onNavigate={setCurrentView}
             opportunitiesCount={opportunitiesCount}
             pipelineCount={trackedApplications.length}
             factsCount={factsCount}
+            verifiedFactsCount={verifiedFactsCount}
             profileScore={profileScore}
           />
-        </div>
+        </WorkspaceView>
 
         {/* View 2: Opportunities Workbench */}
-        <div className="view-wrapper" style={{ display: currentView === 'opportunities' ? 'flex' : 'none', flex: 1, minHeight: 0 }}>
+        <WorkspaceView active={currentView === 'opportunities'} split>
           <OpportunitiesView
             key={lastIntakeId}
             jobs={jobs}
@@ -247,10 +287,10 @@ export const App: React.FC = () => {
             onTrackJob={handleTrackJob}
             searchQuery={searchQuery}
           />
-        </div>
+        </WorkspaceView>
 
         {/* View 3: Application Pipeline */}
-        <div className="view-wrapper" style={{ display: currentView === 'pipeline' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'pipeline'}>
           <PipelineView
             applications={trackedApplications}
             onTransitionStatus={handleTransitionStatus}
@@ -260,65 +300,65 @@ export const App: React.FC = () => {
               setCurrentView('preparation');
             }}
           />
-        </div>
+        </WorkspaceView>
 
         {/* View 4: Preparation */}
-        <div className="view-wrapper" style={{ display: currentView === 'preparation' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'preparation'}>
           <PreparationView
             jobs={jobs}
             selectedJobId={selectedJobId}
             onSelectJob={setSelectedJobId}
             applications={trackedApplications}
           />
-        </div>
+        </WorkspaceView>
 
         {/* View 5: Candidate Profile */}
-        <div className="view-wrapper" style={{ display: currentView === 'profile' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'profile'}>
           <ProfileView onProfileUpdated={setProfileScore} />
-        </div>
+        </WorkspaceView>
 
         {/* View 6: Evidence Library */}
-        <div className="view-wrapper" style={{ display: currentView === 'evidence' ? 'block' : 'none' }}>
-          <EvidenceView onFactsUpdated={setFactsCount} />
-        </div>
+        <WorkspaceView active={currentView === 'evidence'}>
+          <EvidenceView onFactsUpdated={updateFactCounts} />
+        </WorkspaceView>
 
         {/* View 7: Answer Bank */}
-        <div className="view-wrapper" style={{ display: currentView === 'answers' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'answers'}>
           <AnswersView isActive={currentView === 'answers'} onAnswersUpdated={setAnswersCount} />
-        </div>
+        </WorkspaceView>
 
         {/* View 8: Source Registry */}
-        <div className="view-wrapper" style={{ display: currentView === 'sources' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'sources'}>
           <SourcesView onDiscoveryChanged={loadJobs} />
-        </div>
+        </WorkspaceView>
 
         {/* View 9: AI & Usage */}
-        <div className="view-wrapper" style={{ display: currentView === 'ai' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'ai'}>
           <AiView isActive={currentView === 'ai'} />
-        </div>
+        </WorkspaceView>
 
         {/* View 10: Settings & Policy */}
-        <div className="view-wrapper" style={{ display: currentView === 'settings' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'settings'}>
           <SettingsView />
-        </div>
+        </WorkspaceView>
 
         {/* View 11: Export & Import */}
-        <div className="view-wrapper" style={{ display: currentView === 'portability' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'portability'}>
           <PortabilityView />
-        </div>
+        </WorkspaceView>
 
         {/* View 12: Activity Log */}
-        <div className="view-wrapper" style={{ display: currentView === 'activity' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'activity'}>
           <ActivityView />
-        </div>
+        </WorkspaceView>
 
         {/* View 13: System Health */}
-        <div className="view-wrapper" style={{ display: currentView === 'system' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'system'}>
           <SystemView />
-        </div>
+        </WorkspaceView>
 
         {/* View 14: Interview Preparation & Simulator */}
-        <div className="view-wrapper" style={{ display: currentView === 'interview' ? 'block' : 'none' }}>
+        <WorkspaceView active={currentView === 'interview'}>
           <InterviewView
             jobs={jobs}
             selectedJobId={selectedJobId}
@@ -328,7 +368,7 @@ export const App: React.FC = () => {
               setAnswersCount((count) => count + 1);
             }}
           />
-        </div>
+        </WorkspaceView>
       </div>
 
       <AddJobModal

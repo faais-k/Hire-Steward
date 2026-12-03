@@ -229,7 +229,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             </div>
           </div>
         ) : (
-          <div className="pipeline-table-container">
+          <div className="pipeline-table-container" role="region" aria-label="Tracked applications" tabIndex={0}>
             <table className="data-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid var(--jp-border)', textAlign: 'left' }}>

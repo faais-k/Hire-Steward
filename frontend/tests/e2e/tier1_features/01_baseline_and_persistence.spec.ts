@@ -1,3 +1,4 @@
+import { attachSyntheticFactSource } from '../helpers/evidence';
 import { test, expect } from '@playwright/test';
 import { LOOPBACK_AUTH_HEADERS } from '../helpers/auth_headers';
 
@@ -37,12 +38,14 @@ test.describe('Tier 1: Feature 1 - Master Product Baseline', () => {
     await expect(brandName).toHaveText('Hire-Steward');
   });
 
-  test('T1.01.5: Verify runtime environment configuration displays single-user local-first mode in sidebar notice', async ({ page }) => {
+  test('T1.01.5: Verify the sidebar identifies the local workspace and System Health reports loopback enforcement', async ({ page }) => {
     await page.goto('/workbench');
     const notice = page.locator('#app-sidebar .fixture-notice');
     await expect(notice).toBeVisible();
-    await expect(notice).toContainText('Local-First Mode');
-    await expect(notice).toContainText('Loopback enforced');
+    await expect(notice).toContainText('Local workspace');
+    await page.locator('#nav-system-btn').click();
+    const loopback = page.locator('#system-view .kpi-card').filter({ hasText: 'Loopback Enforced' });
+    await expect(loopback).toContainText('127.0.0.1');
   });
 });
 
@@ -202,6 +205,7 @@ test.describe('Tier 1: Feature 6 - Candidate Fact State Machine', () => {
 
   test('T1.06.2: Transition fact to USER_VERIFIED via verify endpoint', async ({ request }) => {
     expect(skillFactId).toBeDefined();
+    await attachSyntheticFactSource(request, skillFactId, "Synthetic evidence for the baseline skill.");
     const verifyRes = await request.post(`/api/v1/facts/${skillFactId}/verify`, {
       headers: LOOPBACK_AUTH_HEADERS,
     });

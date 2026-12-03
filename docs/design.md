@@ -1,6 +1,18 @@
 # Hire-steward — Visual Design System
 
-**Status:** Fully implemented and verified across all 13 application views using React 18, TypeScript strict mode (`tsconfig.json`), and Vite. All styles use the semantic design tokens in `frontend/src/index.css` and compiled assets (`dist/`). All 13 views and interactive modals are verified compliant with contrast, keyboard navigation, and responsive desktop layout in headless Chrome over CDP.
+**Current workbench:** 14 React views, with shared layout and semantic tokens in `frontend/app.css`. See the [onboarding verification](product/PERSONAL_ONBOARDING.md) for measured results and remaining checks.
+
+## Creative direction
+
+| Direction | Benefits | Trade-offs |
+| --- | --- | --- |
+| Evidence Ledger | A filing surface with a readable queue, saved sources, and stable approval steps. Strong fit for daily source and claim review. | Requires consistent document, fact and review language throughout the app. |
+| Review Inbox | A split list and detail view suits rapid triage and keyboard review. | A persistent split view takes space from forms and makes narrow layouts harder. |
+| Application Timeline | Excellent for handoff history and following an application through its stages. | Leaves profile setup, consent and evidence preparation harder to find. |
+
+Use the **Evidence Ledger** for navigation and source review, with the **Fieldwork** theme from the supplied Hire-Steward UI/UX Design Atlas. Linear's filtered queues inform action-focused navigation. GitHub's line-specific review informs passage-based provenance and separate approval. Retool's data views inform compact record lists. [Linear views](https://linear.app/docs/custom-views) · [GitHub review](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/reviewing-proposed-changes-in-a-pull-request) · [Retool apps](https://docs.retool.com/build/apps/quickstart).
+
+The atlas visual system (p. 3) supplies the forest rail, moss accent, warm canvas and semantic tints. Its mobile example (p. 5) informs the Opportunities list-to-detail flow. Its Overview example (p. 6) informs the compact metrics and side-by-side decision queue and service status. Metrics and queue entries use current API data. The rail retains the existing workflow groups and the toolbar names the active screen. Forms use visible control edges, full-width textareas and a rule between ledger rows. Evidence and approval states use readable text alongside color. Reduced-motion preferences disable decorative transitions. `frontend/app.css` defines the live tokens.
 
 ## 1. Design intent
 
@@ -18,30 +30,23 @@ Hire-steward should feel like a calm professional workbench, not a flashy AI dem
 
 ## 2. Color system
 
-Use semantic tokens rather than scattered color values. Proposed hex values are initial design decisions and must be contrast-tested across actual components. Dark theme can be implemented after the light theme's information hierarchy is stable.
+Use semantic tokens and verify contrast in the actual component. The forest rail has its own contrast and focus tokens.
 
 ### Light theme
 
 | Token | Value | Use |
 |---|---|---|
-| `--jp-bg` | `#F6F8FB` | App canvas |
-| `--jp-surface` | `#FFFFFF` | Main panels and cards |
-| `--jp-surface-muted` | `#EEF2F7` | Subtle secondary surfaces |
-| `--jp-text` | `#172033` | Primary text |
-| `--jp-text-muted` | `#566176` | Secondary text; check contrast |
-| `--jp-border` | `#D8DFE9` | Dividers and control borders |
-| `--jp-primary` | `#2357D9` | Primary navigation/action accent |
-| `--jp-primary-hover` | `#1947B8` | Hover/focus treatment |
-| `--jp-primary-soft` | `#E8EEFF` | Selected states and quiet highlights |
-| `--jp-success` | `#177245` | Confirmed success only |
-| `--jp-success-soft` | `#E8F6EE` | Success background |
-| `--jp-warning` | `#8A5200` | Needs attention / review |
-| `--jp-warning-soft` | `#FFF4D6` | Warning background |
-| `--jp-danger` | `#B42332` | Blocking error / destructive action |
-| `--jp-danger-soft` | `#FDECEE` | Error background |
-| `--jp-info` | `#245EA8` | Informational state |
-| `--jp-info-soft` | `#EAF3FF` | Informational background |
-| `--jp-focus` | `#111827` | Strong focus outline or dedicated high-contrast focus token |
+| `--ground` | `#F1EFE8` | App canvas |
+| `--surface` | `#FFFFFF` | Main panels and cards |
+| `--raised` | `#EDF1ED` | Secondary surfaces |
+| `--text`, `--muted` | `#182E28`, `#4D625A` | Primary and secondary text |
+| `--border`, `--control` | `#D5DED7`, `#778780` | Dividers and control boundaries |
+| `--primary` | `#176B56` | Primary actions and surface focus |
+| `--forest`, `--forest-focus` | `#17362F`, `#D3EAA4` | Sidebar and sidebar focus |
+| `--positive-ink`, `--positive-bg` | `#14532D`, `#E0F0E7` | Confirmed success |
+| `--warning-ink`, `--warning-bg` | `#78350F`, `#FCEDD8` | Needs review |
+| `--negative-ink`, `--negative-bg` | `#7F1D1D`, `#FBE9E5` | Blocking status |
+| `--partial-ink`, `--partial-bg` | `#0C4A6E`, `#E0F2FE` | Informational status |
 
 Do not apply green to high matching scores that still have unresolved policy gates. “Match,” “eligibility,” “confidence,” and “submission status” are separate semantics and need separate labels.
 
@@ -53,26 +58,22 @@ Add only after the light theme is accepted. Define a complete alternate semantic
 
 ### Font family
 
-Preferred system stack for reliable local performance and no remote font dependency:
+The app bundles Lato Regular and Bold as local WOFF2 files with their OFL license. The browser loads them from the same origin. [Lato files and license](https://github.com/google/fonts/tree/main/ofl/lato).
 
 ```css
-font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
-  "Segoe UI", sans-serif;
+font-family: Lato, "Segoe UI", system-ui, sans-serif;
 ```
 
-If Inter is included in the application, verify its license and ship only the required weights. A system stack is acceptable for the MVP. Use a monospace stack only for IDs, timestamps in diagnostic views, structured JSON and code.
+Use a monospace stack only for IDs, timestamps in diagnostic views, structured JSON and code.
 
 ### Type scale
 
 | Token | Size / line height | Intended use |
 |---|---|---|
-| `--jp-type-xs` | 12px / 16px | Compact metadata; not essential instructions |
-| `--jp-type-sm` | 14px / 20px | Secondary text and dense table cells |
-| `--jp-type-md` | 16px / 24px | Default body and form text |
-| `--jp-type-lg` | 18px / 28px | Subsection lead, card title |
-| `--jp-type-xl` | 22px / 30px | Page section heading |
-| `--jp-type-2xl` | 28px / 36px | Page title |
-| `--jp-type-3xl` | 34px / 42px | Sparse dashboard headline only |
+| `--fs-small` | 12px | Compact metadata |
+| `--fs-body` | 14px | Body, forms and dense table cells |
+| `--fs-section` | 18px | Section and panel titles |
+| `--fs-title`, `--fs-kpi` | 24px | Page titles and metric values |
 
 Use semibold weight for headings, regular for body, and medium/semibold for labels. Avoid large text on dense data tables. Do not use font size alone to communicate status.
 
@@ -104,7 +105,7 @@ Use a 4px base spacing scale: 4, 8, 12, 16, 20, 24, 32, 40, 48, 64px. Prefer con
 
 ### Overview page
 
-Top row: current system state, last scheduled run, next run time, and a safe stop/pause control. Main content: new relevant jobs, waiting for user, applications with uncertain outcomes, source failures and recent activity. Keep system health distinct from job-match quality.
+The top row shows saved postings, tracked applications, candidate facts, profile field coverage and the remaining AI budget. The decision queue links to profile, evidence and opportunities. Agent activity shows the worker, scheduler and pending tasks, with a link to system health. Recent activity follows the decision panels. The two panels stack at narrow widths.
 
 ### Job list
 

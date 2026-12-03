@@ -87,7 +87,7 @@ def load_candidate_evidence(
             )
         )
 
-    # When querying broad candidate evidence, also incorporate user-verified items from CandidateProfile
+    # Profile declarations can inform matching while remaining separate from verified facts.
     if include_profile and fact_ids is None:
         profile = session.scalar(select(CandidateProfile).limit(1))
         if profile is not None:
@@ -103,7 +103,7 @@ def load_candidate_evidence(
                             fact_id=f"profile_skill_{i}",
                             fact_type="SKILL",
                             value={"name": s_name},
-                            verification_state=FactVerificationState.USER_VERIFIED.value,
+                            verification_state=FactVerificationState.UNREVIEWED.value,
                             is_active=True,
                             is_conflicted=False,
                             provenance=[],
@@ -125,7 +125,7 @@ def load_candidate_evidence(
                             fact_id=f"profile_emp_{i}",
                             fact_type="EMPLOYMENT",
                             value=emp_val,
-                            verification_state=FactVerificationState.USER_VERIFIED.value,
+                            verification_state=FactVerificationState.UNREVIEWED.value,
                             is_active=True,
                             is_conflicted=False,
                             provenance=[],
@@ -146,7 +146,7 @@ def load_candidate_evidence(
                             fact_id=f"profile_edu_{i}",
                             fact_type="EDUCATION",
                             value=edu_val,
-                            verification_state=FactVerificationState.USER_VERIFIED.value,
+                            verification_state=FactVerificationState.UNREVIEWED.value,
                             is_active=True,
                             is_conflicted=False,
                             provenance=[],
@@ -168,7 +168,7 @@ def load_candidate_evidence(
                             fact_id=f"profile_proj_{i}",
                             fact_type="PROJECT",
                             value=proj_val,
-                            verification_state=FactVerificationState.USER_VERIFIED.value,
+                            verification_state=FactVerificationState.UNREVIEWED.value,
                             is_active=True,
                             is_conflicted=False,
                             provenance=[],
@@ -189,7 +189,7 @@ def load_candidate_evidence(
                             fact_id=f"profile_cert_{i}",
                             fact_type="CERTIFICATION",
                             value=cert_val,
-                            verification_state=FactVerificationState.USER_VERIFIED.value,
+                            verification_state=FactVerificationState.UNREVIEWED.value,
                             is_active=True,
                             is_conflicted=False,
                             provenance=[],

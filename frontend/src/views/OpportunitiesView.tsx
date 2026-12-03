@@ -172,13 +172,12 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
           <div className="jobs-count">
             <span id="total-visible" className="num">{filteredJobs.length}</span> opportunities
           </div>
-          <div className="tier-pills" role="tablist" aria-label="Filter by match tier">
+          <div className="tier-pills" role="group" aria-label="Filter by match tier">
             <button
               type="button"
               className={`pill-btn tier-filter-pill ${selectedTier === 'all' ? 'active' : ''}`}
               data-tier="all"
-              role="tab"
-              aria-selected={selectedTier === 'all'}
+              aria-pressed={selectedTier === 'all'}
               onClick={() => setSelectedTier('all')}
             >
               All
@@ -187,8 +186,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               type="button"
               className={`pill-btn tier-filter-pill ${selectedTier === 'Strong' ? 'active' : ''}`}
               data-tier="Strong"
-              role="tab"
-              aria-selected={selectedTier === 'Strong'}
+              aria-pressed={selectedTier === 'Strong'}
               onClick={() => setSelectedTier(selectedTier === 'Strong' ? 'all' : 'Strong')}
             >
               Strong
@@ -197,8 +195,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               type="button"
               className={`pill-btn tier-filter-pill ${selectedTier === 'Partial' ? 'active' : ''}`}
               data-tier="Partial"
-              role="tab"
-              aria-selected={selectedTier === 'Partial'}
+              aria-pressed={selectedTier === 'Partial'}
               onClick={() => setSelectedTier(selectedTier === 'Partial' ? 'all' : 'Partial')}
             >
               Partial
@@ -207,8 +204,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               type="button"
               className={`pill-btn tier-filter-pill ${selectedTier === 'Weak' ? 'active' : ''}`}
               data-tier="Weak"
-              role="tab"
-              aria-selected={selectedTier === 'Weak'}
+              aria-pressed={selectedTier === 'Weak'}
               onClick={() => setSelectedTier(selectedTier === 'Weak' ? 'all' : 'Weak')}
             >
               Weak
@@ -217,8 +213,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               type="button"
               className={`pill-btn tier-filter-pill ${selectedTier === 'Blocked' ? 'active' : ''}`}
               data-tier="Blocked"
-              role="tab"
-              aria-selected={selectedTier === 'Blocked'}
+              aria-pressed={selectedTier === 'Blocked'}
               onClick={() => setSelectedTier(selectedTier === 'Blocked' ? 'all' : 'Blocked')}
             >
               Blocked

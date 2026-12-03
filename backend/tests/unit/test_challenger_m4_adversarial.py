@@ -27,6 +27,7 @@ from backend.app.adapters.simulated_ats import (
     SimulatedSubmissionResult,
     VALID_SIMULATION_MODES,
 )
+from backend.app.adapters.storage import EvidenceStorage
 from backend.app.db.models import (
     AnswerBankItem,
     ApplicationAttempt,
@@ -52,6 +53,7 @@ from backend.app.domain.submission_plan import (
     SubmissionPlan,
     compute_hash,
 )
+from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
@@ -69,6 +71,7 @@ from backend.app.services.submission_eligibility import (
     evaluate_same_company_cooldown,
     evaluate_submission_eligibility,
 )
+from backend.tests.evidence_fixtures import attach_text_source
 from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 from backend.tests.trusted_compensation_fixtures import seed_trusted_compensation
 
@@ -86,6 +89,11 @@ def session_factory():
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     yield factory
     engine.dispose()
+
+
+@pytest.fixture
+def evidence_storage(tmp_path):
+    return EvidenceStorage(EvidenceSettings(storage_root=tmp_path / "evidence"))
 
 
 @pytest.fixture
@@ -357,7 +365,7 @@ def test_fr37_approval_prerequisites_fail_on_active_cooldown(db_session):
     assert exc_info.value.code == "POLICY_BLOCKED"
 
 
-def test_fr37_approval_prerequisites_fail_on_conflicted_or_rejected_facts(db_session):
+def test_fr37_approval_prerequisites_fail_on_conflicted_or_rejected_facts(db_session, evidence_storage):
     """FR-37: Simulation fails closed if candidate facts cited in plan become REJECTED or CONFLICTED."""
     posting, app, _ = _seed_basic_pipeline(db_session)
 
@@ -381,6 +389,7 @@ def test_fr37_approval_prerequisites_fail_on_conflicted_or_rejected_facts(db_ses
     )
     db_session.add(answer_item)
     db_session.commit()
+    attach_text_source(db_session, evidence_storage, fact.id, "Distributed Tracing")
 
     ans_obj = SubmissionAnswer(
         question=answer_item.question,
@@ -449,7 +458,7 @@ def test_fr37_approval_prerequisites_fail_on_conflicted_or_rejected_facts(db_ses
 # 2. Adversarial Test FR-38: 4-Gate Simulation Replay Invalidation
 # ===========================================================================
 
-def test_fr38_four_gates_replay_invalidation_and_anti_stale_success(db_session):
+def test_fr38_four_gates_replay_invalidation_and_anti_stale_success(db_session, evidence_storage):
     """FR-38: Prove all 4 gates invalidate replay and an old receipt is NEVER returned."""
     posting, app, _ = _seed_basic_pipeline(db_session)
 
@@ -473,6 +482,7 @@ def test_fr38_four_gates_replay_invalidation_and_anti_stale_success(db_session):
     )
     db_session.add_all([fact, ans])
     db_session.commit()
+    attach_text_source(db_session, evidence_storage, fact.id, "Fault Injection")
 
     ans_obj = SubmissionAnswer(
         question=ans.question,

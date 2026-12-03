@@ -1,5 +1,13 @@
 # Execution constraints and blockers
 
+## December 2 personal onboarding candidate
+
+- The initial Docker Desktop blocker was resolved. A new isolated Redis service passed two standalone and five PostgreSQL-backed cases. The candidate has its own results in the onboarding ledger.
+- The personal workspace passed read-only preflight before candidate testing. The onboarding candidate has no owner deployment evidence. Automatic review blocked an additional read-only locale probe against the protected owner database. Isolated PostgreSQL used its own confirmed UTF-8 locale.
+- The candidate's current employment, training classification, portfolio link and measurable achievements require factual confirmation before profile changes. Live discovery, external submission and paid inference have no verification results for this candidate.
+
+## Previous release work
+
 The December 1 release instruction authorizes a normal fast-forward after first-use acceptance. The whole-database recovery drill passed on new disposable clusters with synthetic fixtures. Owner deployment is unverified. Hosted drafting remains disabled pending provider privacy, credentials and spend approval. The T480s has no installed Ollama runtime or model and had 0.56–0.60 GiB available physical memory at preflight. The optional `llama3.2:1b` was left uninstalled. No live inference measurement is available on this machine. Use deterministic drafting on this host.
 
 On Nov 30 the owner explicitly kept whole-database restore out of scope. No additional recovery database was created. The supported recovery check restores into an isolated schema and verifies the encrypted archive, files and canonical data. The operator's full-database restore entry point remains disabled.

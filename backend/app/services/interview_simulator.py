@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app.db.models import CandidateFact, JobPosting, JobPostingSnapshot
+from backend.app.db.models import CandidateFact, EmployerSubscription, JobPosting, JobPostingSnapshot
 from backend.app.domain.candidate_evidence import FactVerificationState
 
 
@@ -285,7 +285,8 @@ def generate_interview_questions(
             )
             if snapshot is not None:
                 job_title = snapshot.title
-                company = posting.subscription_id or "the hiring company"
+                subscription = session.get(EmployerSubscription, posting.subscription_id)
+                company = (subscription.display_name if subscription else None) or "the hiring company"
 
                 # Create job-grounded questions specific to this opportunity
                 job_grounded_questions.append({

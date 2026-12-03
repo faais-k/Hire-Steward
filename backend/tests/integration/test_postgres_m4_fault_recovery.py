@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from backend.app.adapters.storage import EvidenceStorage
+from backend.tests.evidence_fixtures import attach_text_source
 from backend.app.db.models import (
     BackgroundTask,
     BackgroundTaskRun,
@@ -230,7 +231,9 @@ def test_postgres_vector_sync_rebuild_from_postgres_drill(
             fact_type="SKILL",
             value={"name": "PostgreSQL High Availability", "level": "Expert"},
         )
-        verify_fact(session, f1.id)
+        storage = EvidenceStorage(EvidenceSettings(storage_root=tmp_path / "evidence"))
+        attach_text_source(session, storage, f1.id, "PostgreSQL High Availability")
+        verify_fact(session, f1.id, storage)
 
         # Document-supported employment fact
         f2 = create_fact(

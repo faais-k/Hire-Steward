@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import timezone
 import hashlib
 import re
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 from unicodedata import normalize
 from urllib.parse import quote, unquote_to_bytes
 
@@ -15,9 +16,10 @@ from sqlalchemy.orm import Session
 from backend.app.adapters.storage import EvidenceStorage
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
+from backend.app.db.models import CandidateDocumentBlob, CandidateDocumentVersion
 from backend.app.domain.candidate_evidence import CandidateEvidenceError, FactType, FactVerificationState
 from backend.app.domain.candidate_profile import (
-    ProfileUpdateRequest, calculate_profile_completeness, normalized_profile_fields,
+    CompletenessReport, ProfileEditError, ProfileUpdateRequest, calculate_profile_completeness, normalized_profile_fields,
 )
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.services import candidate_evidence
@@ -25,6 +27,7 @@ from backend.app.services import candidate_profile as profile_service
 from backend.app.services.document_parser import (
     ALLOWED_MEDIA_TYPES,
     DocumentParserError,
+    ParsedDocumentResult,
     parse_document_file,
     sanitize_filename_safe,
 )
@@ -100,6 +103,7 @@ class ProfileView(TypedDict):
 
 
 class CompletenessView(TypedDict):
+    basis: Literal["FIELD_PRESENCE"]
     score: float
     percentage: int
     missing_elements: list[str]
@@ -144,8 +148,21 @@ class MappedFactView(TypedDict):
     document_version_id: str | None
 
 
-def _profile_to_dict(profile: Any) -> ProfileView:
+def _completeness_to_dict(report: CompletenessReport) -> CompletenessView:
+    return {
+        "basis": "FIELD_PRESENCE",
+        "score": report.score,
+        "percentage": report.percentage,
+        "missing_elements": report.missing_elements,
+        "strengths": report.strengths,
+    }
+
+
+def _profile_to_dict(profile: Any, completeness_score: float) -> ProfileView:
     contact = profile.contact_info or {}
+    updated_at = profile.updated_at
+    if updated_at is not None and updated_at.utcoffset() is None:
+        updated_at = updated_at.replace(tzinfo=timezone.utc)
     skills_list = profile.skills or []
     flat_skills: list[str] = [
         s["name"] if isinstance(s, dict) and "name" in s else str(s)
@@ -175,8 +192,8 @@ def _profile_to_dict(profile: Any) -> ProfileView:
         "skills": profile.skills,
         "skills_flat": flat_skills,
         "certifications": profile.certifications,
-        "completeness_score": profile.completeness_score,
-        "updated_at": profile.updated_at.isoformat() if profile.updated_at else None,
+        "completeness_score": completeness_score,
+        "updated_at": updated_at.astimezone(timezone.utc).isoformat() if updated_at else None,
     }
 
 
@@ -187,39 +204,32 @@ def get_profile(
     """Retrieve candidate profile and completeness assessment."""
     profile = profile_service.get_or_create_profile(session)
     report = profile_service.get_profile_report(session)
-    profile_dict = _profile_to_dict(profile)
+    profile_dict = _profile_to_dict(profile, report.score)
     return {
         "profile": profile_dict,
-        "completeness": {
-            "score": report.score,
-            "percentage": report.percentage,
-            "missing_elements": report.missing_elements,
-            "strengths": report.strengths,
-        },
+        "completeness": _completeness_to_dict(report),
         **profile_dict,
     }
 
 
-@router.put("", responses={503: DATABASE_UNAVAILABLE_RESPONSE})
+@router.put("", responses={422: error_response("Invalid profile field, date or link."), 503: DATABASE_UNAVAILABLE_RESPONSE})
 def update_profile(
     payload: ProfileUpdateRequest,
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
 ) -> ProfileResponse:
     """Update profile fields, persist changes, and refresh completeness."""
-    with session.begin():
-        profile = profile_service.update_profile(session, payload)
-        report = profile_service.get_profile_report(session)
+    try:
+        with session.begin():
+            profile = profile_service.update_profile(session, payload, validate_user_input=True)
+            report = profile_service.get_profile_report(session)
+    except ProfileEditError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
 
-    profile_dict = _profile_to_dict(profile)
+    profile_dict = _profile_to_dict(profile, report.score)
     return {
         "profile": profile_dict,
-        "completeness": {
-            "score": report.score,
-            "percentage": report.percentage,
-            "missing_elements": report.missing_elements,
-            "strengths": report.strengths,
-        },
+        "completeness": _completeness_to_dict(report),
         **profile_dict,
     }
 
@@ -231,13 +241,7 @@ def assess_completeness(
 ) -> CompletenessView:
     """Assess completeness report for given profile payload without saving."""
     data = normalized_profile_fields(payload)
-    report = calculate_profile_completeness(data)
-    return {
-        "score": report.score,
-        "percentage": report.percentage,
-        "missing_elements": report.missing_elements,
-        "strengths": report.strengths,
-    }
+    return _completeness_to_dict(calculate_profile_completeness(data))
 
 
 class MapFactRequest(BaseModel):
@@ -373,12 +377,21 @@ async def parse_uploaded_resume(
             session.rollback()
             raise HTTPException(status_code=500, detail="STORAGE_PERSISTENCE_FAILED") from exc
 
+    return _parsed_document_view(parsed, hashlib.sha256(body).hexdigest(), document_id, document_version_id)
+
+
+def _parsed_document_view(
+    parsed: ParsedDocumentResult,
+    original_sha256: str,
+    document_id: str | None,
+    document_version_id: str | None,
+) -> ParsedDocumentView:
     return {
         "document_id": document_id,
         "document_version_id": document_version_id,
         "filename": parsed.filename,
         "media_type": parsed.media_type,
-        "original_sha256": hashlib.sha256(body).hexdigest(),
+        "original_sha256": original_sha256,
         "char_count": parsed.char_count,
         "sections_count": len(parsed.sections),
         "sections": [
@@ -482,6 +495,61 @@ def map_fact(
     }
 
 
+def _saved_document_version(session: Session, document_id: str, version_id: str) -> CandidateDocumentVersion:
+    version = session.get(CandidateDocumentVersion, version_id)
+    if version is None or version.document_id != document_id:
+        raise HTTPException(status_code=404, detail="DOCUMENT_VERSION_NOT_FOUND")
+    return version
+
+
+def _read_saved_blob(
+    session: Session, request: Request, content_hash: str, missing_code: str,
+) -> tuple[CandidateDocumentBlob, bytes]:
+    blob = session.get(CandidateDocumentBlob, content_hash)
+    if blob is None:
+        raise HTTPException(status_code=404, detail=missing_code)
+    storage: EvidenceStorage | None = getattr(request.app.state, "evidence_storage", None)
+    if storage is None:
+        raise HTTPException(status_code=503, detail="EVIDENCE_STORAGE_UNAVAILABLE")
+    try:
+        return blob, storage.read_verified_bytes(blob.storage_key, content_hash, blob.byte_size)
+    except CandidateEvidenceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
+
+
+@router.get(
+    "/documents/{document_id}/versions/{version_id}/preview",
+    responses={
+        404: error_response("The document version or an associated blob was not found."),
+        409: error_response("Stored extraction is unavailable or the current parser produced different source bytes."),
+        503: STORAGE_UNAVAILABLE,
+    },
+)
+def get_saved_document_preview(
+    document_id: str,
+    version_id: str,
+    request: Request,
+    response: Response,
+    session: Session = Depends(get_session),
+) -> ParsedDocumentView:
+    """Reconstruct preview coordinates from a verified, previously extracted version."""
+    version = _saved_document_version(session, document_id, version_id)
+    if version.extraction_status != "EXTRACTED":
+        raise HTTPException(status_code=409, detail="DOCUMENT_PREVIEW_NOT_EXTRACTED")
+    _, original = _read_saved_blob(session, request, version.blob_hash, "DOCUMENT_BLOB_NOT_FOUND")
+    text_hash = version.text_artifact_hash or version.blob_hash
+    if text_hash != version.blob_hash:
+        _read_saved_blob(session, request, text_hash, "TEXT_ARTIFACT_BLOB_NOT_FOUND")
+    try:
+        parsed = parse_document_file(version.original_filename, original)
+    except DocumentParserError:
+        raise HTTPException(status_code=409, detail="DOCUMENT_PREVIEW_UNAVAILABLE") from None
+    if hashlib.sha256(parsed.raw_text.encode("utf-8")).hexdigest() != text_hash:
+        raise HTTPException(status_code=409, detail="DOCUMENT_PREVIEW_TEXT_MISMATCH")
+    response.headers["Cache-Control"] = "no-store"
+    return _parsed_document_view(parsed, version.blob_hash, document_id, version_id)
+
+
 @router.get(
     "/documents/{document_id}/versions/{version_id}/original",
     response_class=Response,
@@ -499,24 +567,8 @@ def get_original_binary_document(
     session: Session = Depends(get_session),
 ) -> Response:
     """Download the preserved original binary file (PDF/DOCX/TXT/MD)."""
-    from backend.app.db.models import CandidateDocumentVersion, CandidateDocumentBlob
-
-    version = session.get(CandidateDocumentVersion, version_id)
-    if version is None or version.document_id != document_id:
-        raise HTTPException(status_code=404, detail="DOCUMENT_VERSION_NOT_FOUND")
-
-    blob = session.get(CandidateDocumentBlob, version.blob_hash)
-    if blob is None:
-        raise HTTPException(status_code=404, detail="DOCUMENT_BLOB_NOT_FOUND")
-
-    storage: EvidenceStorage | None = getattr(request.app.state, "evidence_storage", None)
-    if storage is None:
-        raise HTTPException(status_code=503, detail="EVIDENCE_STORAGE_UNAVAILABLE")
-
-    try:
-        raw_bytes = storage.read_verified_bytes(blob.storage_key, blob.content_hash, blob.byte_size)
-    except CandidateEvidenceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
+    version = _saved_document_version(session, document_id, version_id)
+    blob, raw_bytes = _read_saved_blob(session, request, version.blob_hash, "DOCUMENT_BLOB_NOT_FOUND")
 
     return Response(
         content=raw_bytes,
@@ -537,25 +589,9 @@ def get_extracted_text_artifact(
     session: Session = Depends(get_session),
 ) -> Response:
     """Download the extracted normalized UTF-8 text artifact."""
-    from backend.app.db.models import CandidateDocumentVersion, CandidateDocumentBlob
-
-    version = session.get(CandidateDocumentVersion, version_id)
-    if version is None or version.document_id != document_id:
-        raise HTTPException(status_code=404, detail="DOCUMENT_VERSION_NOT_FOUND")
-
-    target_hash = getattr(version, "text_artifact_hash", None) or version.blob_hash
-    blob = session.get(CandidateDocumentBlob, target_hash)
-    if blob is None:
-        raise HTTPException(status_code=404, detail="TEXT_ARTIFACT_BLOB_NOT_FOUND")
-
-    storage: EvidenceStorage | None = getattr(request.app.state, "evidence_storage", None)
-    if storage is None:
-        raise HTTPException(status_code=503, detail="EVIDENCE_STORAGE_UNAVAILABLE")
-
-    try:
-        raw_bytes = storage.read_verified_bytes(blob.storage_key, blob.content_hash, blob.byte_size)
-    except CandidateEvidenceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
+    version = _saved_document_version(session, document_id, version_id)
+    target_hash = version.text_artifact_hash or version.blob_hash
+    _, raw_bytes = _read_saved_blob(session, request, target_hash, "TEXT_ARTIFACT_BLOB_NOT_FOUND")
 
     return Response(
         content=raw_bytes,

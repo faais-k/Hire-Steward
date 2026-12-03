@@ -145,6 +145,22 @@ export interface ParsedDocumentResult {
   }> };
 }
 
+export interface EvidenceDocument {
+  document_id: string;
+  display_name: string;
+  state: 'ACTIVE' | 'RETIRED';
+  created_at: string;
+  retired_at: string | null;
+}
+
+export interface EvidenceDocumentVersion {
+  document_version_id: string;
+  document_id: string;
+  version_number: number;
+  filename: string;
+  extraction_status: string;
+}
+
 export interface ApplicationHistory {
   from_status: string | null;
   to_status: string;
@@ -277,6 +293,7 @@ export interface SystemStatus {
     next_run?: string;
   };
   queue?: {
+    counts_available: boolean;
     pending: number;
     failed: number;
   };
@@ -288,10 +305,11 @@ export interface SystemStatus {
 }
 
 export interface ActivityEvent {
-  event_type: string;
-  entity_type: string;
-  entity_id?: string;
-  created_at: string;
+  id: string | number;
+  type: string;
+  title: string;
+  detail: string;
+  timestamp: string | null;
   metadata?: Record<string, unknown>;
 }
 

@@ -31,6 +31,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend.tests.evidence_fixtures import attach_http_text_source
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
 from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
@@ -164,6 +165,7 @@ Senior Engineer at CloudCorp leading database migrations.
     )
     assert f_emp_res.status_code == 201
     for fact in (f_skill_res.json(), f_emp_res.json()):
+        attach_http_text_source(api_client, fact["fact_id"], str(fact["value"]), local_headers())
         verified = api_client.post(f"/api/v1/facts/{fact['fact_id']}/verify", headers=local_headers())
         assert verified.status_code == 200, verified.text
 
