@@ -248,6 +248,31 @@ export async function executeForm(browser, input, authorize = async () => true) 
     : { status: 'ACTION_NEEDED', reason: 'BROWSER_FORM_UNAVAILABLE' };
 }
 
+const traceBrowser = process.env.HIRE_STEWARD_TEST_BROWSER_TRACE === '1';
+
+function traceExecutor(stage, category, started) {
+  if (traceBrowser) {
+    const elapsed = Math.min(999_999, Math.round(performance.now() - started));
+    process.stderr.write(`HS_BROWSER_TRACE ${stage} ${category} ${elapsed}\n`);
+  }
+}
+
+function launchFailure(error) {
+  // Use known signatures to select a fixed category. Never emit the message,
+  // which can contain Chrome command lines, paths or page data.
+  const message = typeof error?.message === 'string' ? error.message.slice(0, 8192) : '';
+  if (/error while loading shared libraries|host system is missing dependencies|cannot open shared object file/i.test(message)) {
+    return 'shared_library_missing';
+  }
+  if (/distribution .* is not found|executable (?:doesn't exist|not found)|\bENOENT\b/i.test(message)) {
+    return 'executable_unavailable';
+  }
+  if (/no usable sandbox|sandbox_linux|setuid sandbox|running as root without --no-sandbox|failed to move to new namespace/i.test(message)) {
+    return 'sandbox_failed';
+  }
+  return error?.name === 'TimeoutError' ? 'launch_timeout' : 'launch_failed';
+}
+
 async function main() {
   const channel = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const messages = channel[Symbol.asyncIterator]();
@@ -256,7 +281,17 @@ async function main() {
     if (typeof value !== 'string' || value.length > maxUpload * 3) throw new Error('Invalid input');
     const input = JSON.parse(value);
     permittedUrl(input.url);
-    const browser = await chromium.launch({ channel: 'chrome', headless: true, timeout: 8_000 });
+    const launchStarted = performance.now();
+    traceExecutor('chrome_launch', 'started', launchStarted);
+    let browser;
+    try {
+      browser = await chromium.launch({ channel: 'chrome', headless: true, timeout: 8_000 });
+    } catch (error) {
+      if (traceBrowser) traceExecutor('chrome_launch', launchFailure(error), launchStarted);
+      throw error;
+    }
+    traceExecutor('chrome_launch', 'ready', launchStarted);
+    const sessionStarted = performance.now();
     let result;
     try {
       result = await executeForm(browser, input, async () => {
@@ -265,8 +300,17 @@ async function main() {
         const until = Number(decision.value);
         return !decision.done && Number.isSafeInteger(until) && Date.now() < until;
       });
+    } catch (error) {
+      traceExecutor('browser_session', 'session_failed', sessionStarted);
+      throw error;
     } finally {
-      await browser.close();
+      const closeStarted = performance.now();
+      try {
+        await browser.close();
+      } catch (error) {
+        traceExecutor('chrome_close', 'close_failed', closeStarted);
+        throw error;
+      }
     }
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } finally {

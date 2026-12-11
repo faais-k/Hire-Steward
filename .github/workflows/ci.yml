@@ -71,7 +71,29 @@ jobs:
       - name: Install the frontend and browser executor dependencies
         run: npm ci --prefix frontend
 
+      - name: Record browser runtime prerequisites without launching Chrome
+        run: |
+          node --version 2>/dev/null || printf 'Node version unavailable\n'
+          node -p 'require("./frontend/node_modules/@playwright/test/package.json").version' 2>/dev/null ||
+            printf 'Playwright package version unavailable\n'
+          dpkg-query -W -f='Chrome package: ${Version}\n' google-chrome-stable 2>/dev/null ||
+            printf 'System Chrome package version unavailable\n'
+          printf 'HOME set: %s; Node on PATH: %s\n' "$([[ -n "$HOME" ]] && echo yes || echo no)" \
+            "$(command -v node >/dev/null && echo yes || echo no)"
+          if [[ -x /opt/google/chrome/chrome ]]; then
+            printf 'Expected Chrome executable is present\n'
+            ldd /opt/google/chrome/chrome 2>/dev/null |
+              awk '$2 == "=>" && $3 == "not" && $4 == "found" && $1 ~ /^[A-Za-z0-9_.-]+$/ { print "Missing Chrome library:", $1 }' ||
+              printf 'Chrome library inventory unavailable\n'
+          else
+            printf 'Expected Chrome executable is absent\n'
+          fi
+          printf 'Logical CPUs: %s; open-file limit: %s; process limit: %s\n' "$(nproc)" "$(ulimit -n)" "$(ulimit -u)"
+          awk '/^MemAvailable:/ { print "Available memory:", $2, $3 }' /proc/meminfo
+
       - name: Run unit, SQLite, and PostgreSQL tests
+        env:
+          HIRE_STEWARD_TEST_BROWSER_DIAGNOSTICS: "true"
         run: uv run --locked pytest -q
 
       - name: Install and verify the frontend

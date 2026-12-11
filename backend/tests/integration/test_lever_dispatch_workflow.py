@@ -7,6 +7,7 @@ from email import policy
 from email.parser import BytesParser
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 import sqlite3
 from threading import Thread
 from uuid import uuid4
@@ -136,7 +137,9 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
     "interactive-reopen", "reaped-before-intent",
     "interactive-expired-lease", "storage-unavailable",
 ])
-def test_browser_executor_persists_loopback_employer_receipt(controlled_lever_plan, isolated_browser_employer, monkeypatch, tmp_path, outcome):
+def test_browser_executor_persists_loopback_employer_receipt(
+    controlled_lever_plan, isolated_browser_employer, monkeypatch, tmp_path, outcome, capsys,
+):
     client, factory, path, lever_review = controlled_lever_plan
     def forbid_lever_transport(*args, **kwargs):
         pytest.fail("A conflicting channel reached the employer transport")
@@ -245,11 +248,12 @@ def test_browser_executor_persists_loopback_employer_receipt(controlled_lever_pl
     base = f"/api/v1/integrations/browser/plans/{plan_id}"
     executor = browser_dispatch._run
     inspection_key = (interactive, target, posting_id)
+    diagnostics = [] if os.getenv("HIRE_STEWARD_TEST_BROWSER_DIAGNOSTICS") == "true" else None
 
     def inspect_identical_form(packet):
         if inspection_key in previews and outcome not in {"confirmed", "interactive-resume"}:
             return previews[inspection_key]
-        preview = executor(packet)
+        preview = executor(packet, diagnostics=diagnostics)
         if preview.get("status") == "PREVIEW":
             previews[inspection_key] = preview
         return preview
@@ -259,6 +263,10 @@ def test_browser_executor_persists_loopback_employer_receipt(controlled_lever_pl
     with monkeypatch.context() as setup:
         setup.setattr(browser_dispatch, "_run", inspect_identical_form)
         preview = client.post(f"{base}/review", headers=local_headers())
+    if diagnostics:
+        with capsys.disabled():
+            backend = factory.kw["bind"].dialect.name
+            print(f"Browser preview [{backend}-{outcome}] {' | '.join(diagnostics)}", flush=True)
     assert preview.status_code == 200, preview.text
     if outcome == "interactive-resume":
         assert preview.json() == {"status": "ACTION_NEEDED", "reason": "BROWSER_SESSION_EXPIRED",

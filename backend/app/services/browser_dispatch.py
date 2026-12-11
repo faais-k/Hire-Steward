@@ -17,6 +17,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Thread
 import time
+from typing import BinaryIO
 from uuid import uuid4
 
 from sqlalchemy import select, update
@@ -45,6 +46,16 @@ _TARGET = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})(/[A-Za-z0-9/_-]{1,2
 _EXECUTOR_ENV = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"}
 _BROWSER_SLOT = BoundedSemaphore(1)
 _POST_BUDGET = 8
+_TRACE_BYTES = 16_384
+_TRACE_EVENT = re.compile(
+    rb"HS_BROWSER_TRACE (chrome_launch|browser_session|chrome_close) "
+    rb"(started|ready|executable_unavailable|shared_library_missing|sandbox_failed|launch_timeout|"
+    rb"launch_failed|session_failed|close_failed) ([0-9]{1,6})"
+)
+_MODULE_FAILURE = re.compile(
+    rb"^Error \[(?:ERR_MODULE_NOT_FOUND|ERR_PACKAGE_PATH_NOT_EXPORTED|ERR_UNKNOWN_FILE_EXTENSION|"
+    rb"ERR_UNSUPPORTED_DIR_IMPORT|ERR_REQUIRE_ESM)\]:", re.MULTILINE,
+)
 _ASSISTANCE_REASONS = frozenset({
     "BROWSER_LOGIN_REQUIRED", "BROWSER_SESSION_EXPIRED", "BROWSER_MFA_REQUIRED", "BROWSER_OTP_REQUIRED", "BROWSER_CAPTCHA_REQUIRED",
 })
@@ -134,48 +145,116 @@ def _prepare(session: Session, plan_id: str, *, claim_id: str | None = None) -> 
     )
 
 
-def _run(packet: BrowserPacket, form_sha256: str | None = None, authorize: Callable[[], int] | None = None) -> dict:
+def _drain_test_stderr(stream: BinaryIO, captured: bytearray) -> None:
+    # Keep a small prefix in memory and drain the rest so the child cannot
+    # block on a full pipe. The prefix is never returned or logged.
+    try:
+        while block := os.read(stream.fileno(), 4096):
+            captured.extend(block[:_TRACE_BYTES - len(captured)])
+    except (OSError, ValueError):
+        pass
+
+
+def _append_executor_trace(diagnostics: list[str], captured: bytearray) -> None:
+    events = 0
+    for line in captured.splitlines():
+        match = _TRACE_EVENT.fullmatch(line)
+        if match:
+            stage, category, elapsed = (value.decode("ascii") for value in match.groups())
+            diagnostics.append(f"stage={stage} category={category} elapsed_ms={elapsed}")
+            events += 1
+            if events == 8:
+                break
+    # Node's static module loader can exit before the executor emits a marker.
+    if events == 0 and (_MODULE_FAILURE.search(captured) or
+                        (b"\nSyntaxError:" in captured and b"node:internal/modules/esm/" in captured)):
+        diagnostics.append("stage=node_module category=module_load_failed")
+
+
+def _run(
+    packet: BrowserPacket,
+    form_sha256: str | None = None,
+    authorize: Callable[[], int] | None = None,
+    *,
+    diagnostics: list[str] | None = None,
+) -> dict:
     if not _BROWSER_SLOT.acquire(blocking=False):
         return {"status": "ACTION_NEEDED", "reason": "BROWSER_EXECUTOR_BUSY"}
     inputs = {**packet.inputs, "form_sha256": form_sha256}
     may_have_posted = False
+    started = time.monotonic() if diagnostics is not None else 0.0
+    captured = bytearray() if diagnostics is not None else None
+    phase = "scratch"
+    category = "protocol_unavailable"
+    process: subprocess.Popen[bytes] | None = None
     try:
         with TemporaryDirectory(prefix="hire-steward-browser-") as scratch, ExitStack() as resources:
             env = {name: value for name, value in os.environ.items() if name.upper() in _EXECUTOR_ENV}
             env.update(TMPDIR=scratch, TEMP=scratch, TMP=scratch)
+            if captured is not None:
+                env["HIRE_STEWARD_TEST_BROWSER_TRACE"] = "1"
+            phase = "spawn"
             process = resources.enter_context(subprocess.Popen(
-                ["node", str(_EXECUTOR)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+                ["node", str(_EXECUTOR)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if captured is not None else subprocess.DEVNULL, env=env,
             ))
+            phase = "process_setup"
             resources.enter_context(fence_browser_process(process.pid))
             assert process.stdin is not None and process.stdout is not None
-            messages: Queue[bytes] = Queue()
+            stdout = process.stdout
+            messages: Queue[bytes | str] = Queue()
 
             def read_executor() -> None:
-                assert process.stdout is not None
-                while line := process.stdout.readline(65537):
-                    if len(line) > 65536:
-                        break
-                    messages.put(line)
-                messages.put(b"")
+                try:
+                    while line := stdout.readline(65_537):
+                        if len(line) > 65_536:
+                            messages.put("malformed_protocol_response")
+                            return
+                        messages.put(line)
+                except (OSError, ValueError):
+                    messages.put("process_io_failed")
+                    return
+                messages.put("no_protocol_response")
 
             deadline = time.monotonic() + 32
+
+            def read_response():
+                nonlocal category
+                line = messages.get(timeout=max(0, deadline - time.monotonic()))
+                if isinstance(line, str):
+                    category = line
+                    return None
+                category = "malformed_protocol_response"
+                return json.loads(line)
+
             reader = Thread(target=read_executor, daemon=True)
-            reader.start()
+            readers = [reader]
+            if captured is not None:
+                assert process.stderr is not None
+                readers.append(Thread(target=_drain_test_stderr, args=(process.stderr, captured), daemon=True))
+            for thread in readers:
+                thread.start()
             try:
+                phase = "write_input"
                 process.stdin.write(json.dumps(inputs).encode() + b"\n")
                 process.stdin.flush()
-                data = json.loads(messages.get(timeout=max(0, deadline - time.monotonic())))
+                phase = "read_preview" if form_sha256 is None else "read_ready"
+                data = read_response()
                 if isinstance(data, dict) and data.get("status") == "READY_TO_POST" and authorize:
                     try:
                         until = authorize()
                     except BrowserDispatchError as exc:
+                        category = "authorization_denied"
                         return {"status": "ACTION_NEEDED", "reason": exc.code}
                     may_have_posted = True
+                    phase = "write_permit"
                     process.stdin.write(f"{until}\n".encode())
                     process.stdin.flush()
-                    data = json.loads(messages.get(timeout=max(0, deadline - time.monotonic())))
+                    phase = "read_receipt"
+                    data = read_response()
                 if isinstance(data, dict) and data.get("status") in {"PREVIEW", "ACTION_NEEDED", "CONFIRMED", "CONFIRMATION_UNKNOWN"}:
                     if data["status"] != "CONFIRMED" or may_have_posted:
+                        category = "response_received"
                         return data
             finally:
                 try:
@@ -187,11 +266,27 @@ def _run(packet: BrowserPacket, form_sha256: str | None = None, authorize: Calla
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-                reader.join(timeout=1)
-    except (Empty, OSError, subprocess.SubprocessError, ValueError):
-        pass
+                join_until = time.monotonic() + 1
+                for thread in readers:
+                    thread.join(timeout=max(0, join_until - time.monotonic()))
+    except Empty:
+        category = "protocol_timeout"
+    except (OSError, subprocess.SubprocessError):
+        category = "node_spawn_failed" if phase == "spawn" else "process_io_failed"
+    except ValueError:
+        if phase.startswith("read_"):
+            category = "malformed_protocol_response"
+        else:
+            category = "process_io_failed"
     finally:
         _BROWSER_SLOT.release()
+        if diagnostics is not None and captured is not None:
+            _append_executor_trace(diagnostics, captured)
+            exit_code = process.returncode if process is not None else None
+            if category == "no_protocol_response" and exit_code not in (None, 0):
+                category = "process_exit_before_response"
+            elapsed = round((time.monotonic() - started) * 1000)
+            diagnostics.append(f"stage={phase} category={category} elapsed_ms={elapsed} exit_code={exit_code}")
     return {"status": "CONFIRMATION_UNKNOWN" if may_have_posted else "ACTION_NEEDED", "reason": "BROWSER_EXECUTOR_UNAVAILABLE"}
 
 
