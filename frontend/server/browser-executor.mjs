@@ -285,7 +285,9 @@ async function main() {
     traceExecutor('chrome_launch', 'started', launchStarted);
     let browser;
     try {
-      browser = await chromium.launch({ channel: 'chrome', headless: true, timeout: 8_000 });
+      // Cold Chrome on Linux CI can exceed eight seconds before a preview.
+      // Keep the dispatch launch limit and the parent's total deadline unchanged.
+      browser = await chromium.launch({ channel: 'chrome', headless: true, timeout: input.form_sha256 ? 8_000 : 18_000 });
     } catch (error) {
       if (traceBrowser) traceExecutor('chrome_launch', launchFailure(error), launchStarted);
       throw error;

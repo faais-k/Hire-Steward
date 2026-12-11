@@ -40,6 +40,11 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1; action.yml uses node24
 
+      - name: Verify runner checkout identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'Verified checkout SHA: %s\n' "$GITHUB_SHA"
+
       - name: Install uv and Python
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
@@ -69,6 +74,7 @@ jobs:
           echo "$tools_dir" >> "$GITHUB_PATH"
 
       - name: Install the frontend and browser executor dependencies
+        id: frontend_deps
         run: npm ci --prefix frontend
 
       - name: Record browser runtime prerequisites without launching Chrome
@@ -97,21 +103,45 @@ jobs:
         run: uv run --locked pytest -q
 
       - name: Install and verify the frontend
+        if: ${{ !cancelled() && steps.frontend_deps.outcome == 'success' }}
+        id: frontend_verify
         working-directory: frontend
         run: |
           npm test
           npm run build
 
       - name: Exercise the offline browser submission rehearsal
+        if: ${{ !cancelled() && steps.frontend_deps.outcome == 'success' }}
         run: node --test frontend/tests/browser-rehearsal/run.node.mjs
 
       - name: Exercise real loopback employer delivery
+        if: ${{ !cancelled() && steps.frontend_deps.outcome == 'success' }}
         run: node --test frontend/tests/browser-executor.node.mjs
 
       - name: Exercise browser journeys on a separate CI database
+        if: ${{ !cancelled() && steps.frontend_verify.outcome == 'success' }}
         env:
           CI_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
           JOBPILOT_E2E_DATABASE_URL: postgresql+psycopg://jobpilot@127.0.0.1:5432/jobpilot_e2e
         run: |
           docker exec "$CI_POSTGRES_CONTAINER" createdb -U jobpilot jobpilot_e2e
           npm run test:e2e --prefix frontend -- --project=chromium
+
+  compose-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          python-version: "3.12"
+          version: "0.13.5"
+      - name: Verify authenticated Compose services and recovery
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'Verified checkout SHA: %s\n' "$GITHUB_SHA"
+          uv run --locked --no-env-file python -m backend.tests.compose_recovery_probe
