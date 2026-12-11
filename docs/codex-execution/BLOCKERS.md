@@ -1,5 +1,15 @@
 # Execution constraints and blockers
 
+## Stage 0 current verification — December 12
+
+- **No outstanding mandatory Stage 0 gates.** The amended Windows functional gate passed on `fc60fc2` in 181.253 s, with 1,708 passes and exit 0. The fast gate, full hosted CI and actual Compose gates pass on the same source. [Current acceptance matrix](STAGE_0_FINAL_ACCEPTANCE.md#final-gate-matrix).
+- **Nonblocking performance work.** The full Windows target remains 240 seconds. A repeatable current baseline and numerical regression trigger are pending calibration. [Performance backlog](PERFORMANCE_BACKLOG.md).
+
+## Historical Stage 0 verification before the FR-46 amendment — December 11
+
+- **Windows FR-46 full — FAIL on the latest accepted measurements.** The frozen final candidate's two acceptance runs are **NOT RUN**. Both reference-laptop preflights failed the existing resource checks. Use a sufficiently quiet Windows reference window and the unchanged full-suite command twice. The newest spot sample continued to show 2,674 MiB available memory below the 3,072 MiB preflight threshold. The fast gate passed in 3.827 s. [Final performance evidence](STAGE_0_FINAL_ACCEPTANCE.md#performance-evidence).
+- **Windows Docker Desktop — unavailable.** Its engine socket could not be opened. The mandatory Compose configuration and recovery were independently verified on the isolated GitHub-hosted Linux runner with Redis 7.4.12 and PostgreSQL 17.11. [Actual Compose result](https://github.com/faais-k/Hire-Steward/actions/runs/48842890174/job/150187338913).
+
 ## Stage 4A stabilization — December 11
 
 - **FR-46 full release timing — FAIL.** The latest fast result passed in 6.310 seconds. The complete suite ran to exit 0 twice but missed 240 seconds at 347.327 and 346.747 seconds. The prior pass at 238.236 seconds and the 309.116- and 300.767-second misses remain recorded. The next benchmark needs a quiet Windows reference window with comparable host counters. [Timing assessment](STAGE_4_READINESS.md#fr-46-assessment).

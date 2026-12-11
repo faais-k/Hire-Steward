@@ -1,0 +1,9 @@
+# ADR-0046 — FR-46 Windows release and performance requirements
+
+Accepted by the owner on 2026-12-11. This amends the Windows full-suite timing rule accepted on 2026-11-28.
+
+The November rule used 1,282 passes with two Redis-only skips and a 172.673-second uninstrumented Windows baseline. Its 240-second cap provided about 39% headroom. Stage 0B passed 1,698 tests with three skips twice, at 310.874 and 283.111 seconds. Both timings failed the policy in force. Stage 0 observed limited available RAM, paging, disk transfer and bursts of CPU activity across different preflights. Profiles also measured time in setup, native browser processes, isolated PDF extraction, cryptography and migrations. The test count and the host observations do not establish how much of the wall-time increase came from any one source. [Original evidence and both policies](../codex-execution/FR-46-PROPOSAL.md) · [Stage 0 timing evidence](../codex-execution/STAGE_0_FINAL_ACCEPTANCE.md#performance-evidence).
+
+Keep the under-15-second Windows fast-feedback gate and require the full offline Windows suite to pass on the final candidate. Require full hosted CI and applicable PostgreSQL, Redis, Chroma, API, frontend, browser, security and recovery checks. Preserve the approved selection, documented skip rules and isolation controls. Retain 240 seconds as a measured optimization target, with comparable profiling on the reference machine. The full functional gate admits a safe run even when its timing is unsuitable for baseline comparison. A quantitative regression threshold needs repeated comparable samples before adoption. [Monitoring requirement](../codex-execution/PERFORMANCE_BACKLOG.md).
+
+This local FR-46 decision is evaluated for Stage 0 on the exact published verification commit. Release publication, deployment and Stage 1 require their own decisions.

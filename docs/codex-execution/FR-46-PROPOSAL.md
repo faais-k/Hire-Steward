@@ -1,8 +1,20 @@
-# FR-46 timing amendment
+# FR-46 release and performance contract
 
-**Accepted on 2026-11-28.** The owner approved separate command-wall limits for feedback and full regression. Both commands must pass on the final release snapshot.
+## Current policy — accepted on 2026-12-11
 
-## Evidence
+The owner approved retiring the 240-second Windows full-suite limit as a release gate. It remains the performance target. Record command wall time and the result against that target for every full Windows acceptance run. Earlier timing failures retain their original status.
+
+- **Fast feedback.** The pinned selection below must exit 0 in under 15 seconds of command wall time on the documented Windows reference environment.
+- **Full Windows functional acceptance.** Run `uv run --offline --locked --no-env-file pytest -m 'not postgres' -q -rs --durations=20` on the final release candidate. Require exit 0, zero failures, the complete approved selection, justified skips, and clean isolation. Exercise service-only skips in their dedicated suites. Record the candidate commit, matching source fingerprints before and after, counts, wall time and artifacts.
+- **Other required gates.** Full hosted CI must pass on the exact candidate. PostgreSQL, Redis, Chroma, frontend, browser and API contract checks remain mandatory where applicable. Security, authorization, isolation, integrity and recovery requirements retain their existing acceptance criteria.
+
+The controlled host preflight qualifies timings for comparison. A safe functional run may proceed even when its timing cannot qualify for comparison. Keep release acceptance, performance observations and performance regression investigations separate. [Owner-approved decision](../decisions/ADR-0046-fr-46-windows-release-and-performance.md) · [Monitoring requirement](PERFORMANCE_BACKLOG.md).
+
+## Historical policy — accepted on 2026-11-28
+
+The owner approved separate command-wall limits for feedback and full regression. Both commands were required to pass on the final release snapshot under this policy.
+
+### Original evidence
 
 | Check | Restored snapshot `f4f05fef77ab` |
 | --- | --- |
@@ -13,7 +25,7 @@
 
 An earlier profile counted 294 migration calls. Reusing a migration-built SQLite image for eligible fixtures reduced repeated setup while preserving independent databases and direct migration coverage. Test bodies still exercise real cryptographic derivation, Chroma persistence and corruption recovery, loopback transport contracts, and durable approval workflows. Eliminating every remaining measured migration call would save about 30 s on this observed serial run. [Verification ledger](EVIDENCE.md).
 
-## Approved Tier 1 timing criterion
+### Original Tier 1 timing criterion
 
 1. The fast-feedback selection must exit 0 in **under 15 seconds command wall time** on the documented Windows development reference environment. Run the pinned selection from the repository root.
 

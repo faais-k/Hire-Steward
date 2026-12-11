@@ -1,5 +1,19 @@
 # Execution evidence
 
+## FR-46 amendment and Windows functional verification
+
+The December 11 owner approval retains the 240-second full-suite target and retires its release cutoff. The 15-second fast gate and every functional and safety gate remain mandatory. The original 1,282-test, 172.673-second baseline and prior timing misses remain archived. [FR-46 contract](FR-46-PROPOSAL.md) · [Decision](../decisions/ADR-0046-fr-46-windows-release-and-performance.md) · [Performance monitoring](PERFORMANCE_BACKLOG.md).
+
+The first full Windows run on `fc60fc2` recorded 1,703 passes, three skips, 125 PostgreSQL deselections and five fixture setup errors, with exit 1 at 279.130 s command wall. Portability evidence setup attempted a native Windows rename to a 261-character destination within the harness-created temporary root. The source and fingerprint matched before and after, and no scoped test process was left running. The local harness was adjusted to use a shorter disposable temporary directory. The candidate, test selection and assertions were preserved. First functional run (local archive) · First run identity and process check (local archive).
+
+The corrected harness passed all five portability cases in 6.280 s wall, exit 0. The unchanged full Windows command passed 1,708 with three skips, 125 PostgreSQL deselections and exit 0. It ran for 175.37 s in pytest and 181.253 s command wall. Native source `ee1dd6138c68b4ef2a1367819d9eeb97bc0f96d21d01ee74176c8157abd4ac76` matched on both sides of the final run, and the scoped leak check was empty. Two Redis skips passed in the exact-commit Compose job. The POSIX permission test runs in hosted Linux. The final GitHub workflow, both job heads and the already-recorded native fast result were checked against `fc60fc2`. Focused portability (local archive) · Full Windows log and slowest phases (local archive) · Identity and timings (local archive) · Exact hosted metadata (local archive).
+
+## Stage 0 final verification — December 11
+
+The three CI-only publications were `0f2ee755e388a4e4532cffcf3713ea96432be188`, `0bf8cb273f7407cf081a70fc990a5cd694823f5d` and `fc60fc2bc0d5a336f4f06569b5f125dca11e9aad`. The diagnostics captured the hosted Chrome launch deadline failure. A controlled delayed Chrome run reproduced the failure and passed with the preview-only launch fix. Actual Compose recovery succeeded at the last commit after a runner CLI compatibility correction. [Final acceptance and complete command record](STAGE_0_FINAL_ACCEPTANCE.md).
+
+The final Windows fingerprint `ee1dd6138c68b4ef2a1367819d9eeb97bc0f96d21d01ee74176c8157abd4ac76` passed fast FR-46 in 3.827 s, with 50 passed, one POSIX-only skip and exit 0. Windows subprocess diagnostics passed 11 cases. The Windows preflights excluded full timing, so prior misses at 310.874 s and 283.111 s remain recorded. Windows fast (local archive) · Native process tests (local archive) · Final host preflight (local archive).
+
 ## Stage 4A stabilization — December 11
 
 The starting instrumented `a557d94ab542` offline selection passed 1,696 with three expected skips and exit 0. It took 342.318 seconds of diagnostic wall time. Instrumentation and imports took 8.005 seconds, collection 4.253, setup 64.110, calls 257.519 and teardown 2.644. Additional overlapping spans measured 17 browser executions at 37.153 seconds, 55 Alembic upgrades at 27.473, 55 archive key derivations at 9.585, 18 PDF parses at 7.172, 481 FastAPI constructions at 2.628, 638 SQLite schema-image operations at 0.726, and 57 child launches at 0.434. Retain the diagnostic report separately from the uninstrumented FR-46 measurements. [Complete diagnostic](../../test-results/stage4a-a557d94ab542-instrumented.log).

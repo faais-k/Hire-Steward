@@ -544,7 +544,7 @@
 - **Description:** Comprehensive 4-tier automated test harness comprising fast unit tests (SQLite), PostgreSQL integration tests (`jobpilot_test`), contract tests, and browser acceptance suites.
 - **Authoritative Sources:** `docs/testing-evaluation.md`, `docs/phases.md` §1, `backend/tests/`
 - **Acceptance Criteria:**
-  - On the Windows reference environment, the pinned fast-feedback suite must pass in under 15 seconds and the complete offline suite (`pytest -m "not postgres"`) must pass in under 240 seconds of command wall time. Service-only skips must pass against their dedicated services. See the [approved timing decision](codex-execution/FR-46-PROPOSAL.md).
+  - On the Windows reference environment, the pinned fast-feedback suite must pass in under 15 seconds of command wall time. The complete offline suite (`pytest -m "not postgres"`) must pass functionally on the final candidate and its command wall time must be recorded. Under the owner-approved December 11 amendment, 240 seconds is a nonblocking performance target. Service-only skips must pass against their dedicated services. Full hosted CI and the applicable service, frontend and browser checks remain required. [Approved FR-46 contract](codex-execution/FR-46-PROPOSAL.md).
   - Tier 2: Dedicated PostgreSQL integration tests (`pytest -m postgres`) execute against isolated per-test schemas.
   - Tier 3: API contract tests validate all 79 mapped routes against OpenAPI specifications.
   - Zero synthetic rows created in `jobpilot_workspace`.
