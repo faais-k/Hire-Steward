@@ -28,8 +28,6 @@ from uuid import uuid4
 from decimal import Decimal
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -53,6 +51,7 @@ from backend.app.domain.data_portability import DataPortabilityError
 from backend.app.services.data_portability import commit_import_dataset
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 
 
 def local_headers() -> dict[str, str]:
@@ -66,10 +65,7 @@ def isolated_app():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as conn:
-        config.attributes["connection"] = conn
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = Path(tempfile.gettempdir()) / f"hs-e2e-12j-{uuid4().hex}"
@@ -488,10 +484,7 @@ def test_journey_10_data_export_and_backup(isolated_app):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    cfg = Config("backend/alembic.ini")
-    with target_engine.connect() as conn:
-        cfg.attributes["connection"] = conn
-        command.upgrade(cfg, "head")
+    load_migrated_sqlite_schema(target_engine)
 
     target_factory = sessionmaker(bind=target_engine, expire_on_commit=False)
     target_storage = Path(tempfile.gettempdir()) / f"hs-restore-{uuid4().hex}"

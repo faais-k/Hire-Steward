@@ -21,8 +21,7 @@ from backend.app.logging_config import JsonLogFormatter, RedactingFormatter, con
 from backend.app.main import create_app
 
 
-@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows launcher acceptance")
-@pytest.mark.parametrize(("arguments", "message"), [
+UNSAFE_LAUNCH_CASES = [
     ("-EnableLiveDiscovery", "requires -EnableBackgroundServices"),
     ("-EnableBackgroundServices -EnableLiveDiscovery", "requires -LiveDiscoveryBoards"),
     ("-LiveDiscoveryBoards greenhouse/example", "requires -EnableLiveDiscovery"),
@@ -33,26 +32,47 @@ from backend.app.main import create_app
      "Choose either -ProviderConfigFile or -ImportProviderKeysFromDotEnv"),
     ("-EnableGmailSend", "requires an explicit HIRE_STEWARD_GMAIL_RECIPIENTS"),
     ("-EnableLeverSubmission", "requires live discovery, an authorized Lever board"),
-])
-def test_workspace_launcher_rejects_unsafe_opt_in_before_docker_or_database(arguments, message):
-    probe = f"""
+]
+
+
+@pytest.fixture(scope="module")
+def rejected_launcher_cases(tmp_path_factory):
+    # Each call has its own scope. A failed guard reaches only the synthetic
+    # launcher directory and the intercepted listener and database commands.
+    launcher = tmp_path_factory.mktemp("launcher_guards") / "start-workspace.ps1"
+    shutil.copyfile("start-workspace.ps1", launcher)
+    cases = "\n".join(
+        f"& {{ try {{ & $env:FIXTURE_LAUNCHER {arguments} 6>$null; 'UNEXPECTED_LAUNCH' }} "
+        "catch { $_.Exception.Message } }"
+        for arguments, _ in UNSAFE_LAUNCH_CASES
+    )
+    probe = """
     $env:HIRE_STEWARD_GMAIL_RECIPIENTS = ''
-    function Get-NetTCPConnection {{ throw 'Unexpected listener lookup' }}
-    function docker {{ throw 'Unexpected Docker invocation' }}
-    function uv {{ throw 'Unexpected database invocation' }}
-    try {{ & ./start-workspace.ps1 {arguments}; exit 2 }}
-    catch {{ Write-Output $_.Exception.Message; exit 0 }}
+    function Get-NetTCPConnection { throw 'Unexpected listener lookup' }
+    function docker { throw 'Unexpected Docker invocation' }
+    function uv { throw 'Unexpected database invocation' }
     """
     result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", probe],
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command",
+         probe + cases],
+        env={**os.environ, "FIXTURE_LAUNCHER": str(launcher)},
         capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert message in result.stdout
+    results = result.stdout.splitlines()
+    assert len(results) == len(UNSAFE_LAUNCH_CASES), result.stdout + result.stderr
+    return dict(zip((arguments for arguments, _ in UNSAFE_LAUNCH_CASES), results, strict=True))
 
 
 @pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows launcher acceptance")
-@pytest.mark.parametrize(("content", "valid"), [
+@pytest.mark.parametrize(("arguments", "message"), UNSAFE_LAUNCH_CASES)
+def test_workspace_launcher_rejects_unsafe_opt_in_before_docker_or_database(
+    rejected_launcher_cases, arguments, message,
+):
+    assert message in rejected_launcher_cases[arguments]
+
+
+PROVIDER_ENV_CASES = [
     (
         "DATABASE_URL=fixture-database\nHIRE_STEWARD_ENABLE_GMAIL_SEND=true\n"
         "HIRE_STEWARD_ENABLE_HOSTED_DRAFTS=true\nHIRE_STEWARD_LEVER_SUBMISSION_KEY=fixture-ats\n"
@@ -65,10 +85,15 @@ def test_workspace_launcher_rejects_unsafe_opt_in_before_docker_or_database(argu
     ("HIRE_STEWARD_GROQ_API_KEY=${EXPAND_ME}\n", False),
     ("HIRE_STEWARD_GROQ_API_KEY='contains whitespace'\n", False),
     ("OTHER='starts\\'\nHIRE_STEWARD_GROQ_API_KEY=inside-a-quoted-value\n", False),
-])
-def test_workspace_dotenv_provider_import_is_narrow_and_literal(tmp_path, content, valid):
-    fixture = tmp_path / ".env"
-    fixture.write_text(content, encoding="utf-8")
+]
+
+
+@pytest.fixture(scope="module")
+def provider_env_results(tmp_path_factory):
+    # Parse the real PowerShell function once, then give each case its own file.
+    root = tmp_path_factory.mktemp("provider_env")
+    for index, (content, _) in enumerate(PROVIDER_ENV_CASES):
+        (root / f"{index}.env").write_text(content, encoding="utf-8")
     probe = """
     $ErrorActionPreference = 'Stop'
     $ast = [System.Management.Automation.Language.Parser]::ParseFile(
@@ -81,23 +106,33 @@ def test_workspace_dotenv_provider_import_is_narrow_and_literal(tmp_path, conten
     }, $false)
     if (-not $definition) { throw 'Provider key import function is missing' }
     . ([scriptblock]::Create($definition.Extent.Text))
-    try { $keys = Read-DotEnvProviderKeys -Path $env:FIXTURE_PROVIDER_ENV }
-    catch {
-        if ($_.Exception.Message -cne 'The .env provider key assignments are invalid or duplicated.') { throw }
-        Write-Output 'REJECTED'
-        exit 0
+    foreach ($index in 0..([int]$env:FIXTURE_ENV_COUNT - 1)) {
+        try { $keys = Read-DotEnvProviderKeys -Path (Join-Path $env:FIXTURE_ENV_ROOT "$index.env") }
+        catch {
+            if ($_.Exception.Message -cne 'The .env provider key assignments are invalid or duplicated.') { throw }
+            Write-Output 'REJECTED'
+            continue
+        }
+        if ($keys.Count -cne 2 -or $keys['HIRE_STEWARD_GROQ_API_KEY'] -cne 'fixture-groq' -or
+            $keys['HIRE_STEWARD_GEMINI_API_KEY'] -cne 'fixture-gemini') { exit 2 }
+        Write-Output 'PARSED'
     }
-    if ($keys.Count -cne 2 -or $keys['HIRE_STEWARD_GROQ_API_KEY'] -cne 'fixture-groq' -or
-        $keys['HIRE_STEWARD_GEMINI_API_KEY'] -cne 'fixture-gemini') { exit 2 }
-    Write-Output 'PARSED'
     """
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", probe],
-        env={**os.environ, "FIXTURE_PROVIDER_ENV": str(fixture)},
+        env={**os.environ, "FIXTURE_ENV_ROOT": str(root), "FIXTURE_ENV_COUNT": str(len(PROVIDER_ENV_CASES))},
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.strip() == ("PARSED" if valid else "REJECTED")
+    results = result.stdout.splitlines()
+    assert len(results) == len(PROVIDER_ENV_CASES), result.stdout + result.stderr
+    return dict(zip((content for content, _ in PROVIDER_ENV_CASES), results, strict=True))
+
+
+@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows launcher acceptance")
+@pytest.mark.parametrize(("content", "valid"), PROVIDER_ENV_CASES)
+def test_workspace_dotenv_provider_import_is_narrow_and_literal(provider_env_results, content, valid):
+    assert provider_env_results[content] == ("PARSED" if valid else "REJECTED")
 
 
 @pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows launcher acceptance")

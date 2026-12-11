@@ -265,7 +265,8 @@ def test_browser_executor_persists_loopback_employer_receipt(controlled_lever_pl
                                   "action_url": f"http://127.0.0.1:{employer.server_port}/apply?step=assistance"}
         assert httpx.get(preview.json()["action_url"], trust_env=False, timeout=3).status_code == 200
         preview = client.post(f"{base}/review", headers=local_headers())
-    assert preview.json()["status"] == "PREVIEW"
+    preview_result = preview.json()
+    assert preview_result["status"] == "PREVIEW", preview_result.get("reason", "No safe browser reason returned")
     background = outcome != "authorization-revoked"
     approval = {"confirm_send": True, "review_token": preview.json()["review_token"], "background": background}
     if outcome == "authorization-revoked":

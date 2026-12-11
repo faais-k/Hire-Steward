@@ -14,8 +14,6 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import uuid
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -58,6 +56,7 @@ from backend.app.services.data_portability import (
     export_dataset,
     preview_import_dataset,
 )
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 
 
 def local_headers() -> dict[str, str]:
@@ -74,10 +73,7 @@ def populated_engine(tmp_path, monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as conn:
-        config.attributes["connection"] = conn
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory() as session:
@@ -404,10 +400,7 @@ def test_fresh_instance_full_round_trip_restore(populated_engine, tmp_path):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with clean_engine.connect() as conn:
-        config.attributes["connection"] = conn
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(clean_engine)
 
     clean_factory = sessionmaker(bind=clean_engine, expire_on_commit=False)
     restored_storage_root = tmp_path / "restored_evidence"

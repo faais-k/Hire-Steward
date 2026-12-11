@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -20,6 +18,7 @@ from backend.app.domain.data_portability import (
 from backend.app.main import create_app
 from backend.app.services import answer_bank as answer_service
 from backend.app.services import candidate_profile as profile_service
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 
 
 def local_headers() -> dict[str, str]:
@@ -45,10 +44,7 @@ def test_export_preview_commit_roundtrip_api() -> None:
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     session: Session = factory()
@@ -114,9 +110,7 @@ def test_export_preview_commit_roundtrip_api() -> None:
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    with engine2.connect() as conn2:
-        config.attributes["connection"] = conn2
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine2)
 
     factory2 = sessionmaker(bind=engine2, expire_on_commit=False)
     app2 = create_app(session_factory=factory2)

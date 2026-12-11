@@ -298,18 +298,14 @@ def test_consent_required_error_defined_and_raised_on_reuse() -> None:
 
 def test_preparation_plan_attaches_consented_answers_and_excludes_unconsented(tmp_path) -> None:
     """Verify POST /api/v1/preparation/plan attaches consented answers and excludes unconsented ones."""
-    from alembic.config import Config
-    from alembic import command
+    from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 
     engine = create_engine(
         "sqlite+pysqlite://",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
 
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     storage_root = tmp_path / "evidence_prep_answers"

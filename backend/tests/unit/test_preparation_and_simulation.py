@@ -16,8 +16,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
-from alembic import command
-from alembic.config import Config
 
 from backend.app.api.dependencies import get_session
 from backend.app.db.models import (
@@ -33,6 +31,7 @@ from backend.app.db.models import (
 from backend.app.domain.application_tracking import ApplicationStatus
 from backend.app.domain.submission_plan import SubmissionPlan
 from backend.app.main import create_app
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 from backend.tests.trusted_compensation_fixtures import (
     review_frozen_test_packet,
     seed_matching_posting_descriptions,
@@ -51,10 +50,7 @@ def test_db():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    cfg = Config("backend/alembic.ini")
-    with engine.connect() as conn:
-        cfg.attributes["connection"] = conn
-        command.upgrade(cfg, "head")
+    load_migrated_sqlite_schema(engine)
 
     session_maker = sessionmaker(bind=engine)
     with session_maker() as sess:

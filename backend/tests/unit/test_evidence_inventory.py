@@ -11,10 +11,11 @@ import pytest
 
 @pytest.fixture
 def tmp_path():
-    # The managed Windows runner denies its restricted user access to mode-0700 temporary directories.
-    parent = Path(tempfile.gettempdir()).resolve()
+    # Inventory intentionally rejects every path under /tmp. On Windows, keep
+    # the existing temporary root and its inherited permissions.
+    parent = Path(tempfile.gettempdir() if os.name == "nt" else Path.home()).resolve()
     root = parent / f"hire-steward-inventory-test-{uuid4().hex}"
-    root.mkdir()
+    root.mkdir(mode=0o777 if os.name == "nt" else 0o700)
     try:
         yield root
     finally:
@@ -207,12 +208,20 @@ def test_legacy_manifest_is_usable_only_for_original_root_scope(tmp_path):
         preview_inventory(tmp_path, prior_manifest=manifest, segment="One")
 
 
-@pytest.mark.parametrize("segment", ["../personal", "One/../Two", "C:/personal", "company", "One/.git", "Swarm-Lens"])
+@pytest.mark.parametrize("segment", ["../personal", "One/../Two", "C:/personal", "company", "One/.git", "Swarm-Lens", "tmp"])
 def test_segment_rejects_unsafe_selection(tmp_path, segment):
     from backend.app.evidence_inventory import preview_inventory
 
     with pytest.raises(ValueError, match="INVALID_SELECTION"):
         preview_inventory(tmp_path, segment=segment)
+
+
+def test_preview_rejects_an_excluded_root_component(tmp_path):
+    from backend.app.evidence_inventory import preview_inventory
+
+    root = _write(tmp_path, "tmp/Personal/README.md", b"unreadable by policy").parent
+    with pytest.raises(ValueError, match="^EXCLUDED_PATH$"):
+        preview_inventory(root)
 
 
 def test_selected_file_rechecks_same_manifest_bytes_without_printing_details(tmp_path, capsys):

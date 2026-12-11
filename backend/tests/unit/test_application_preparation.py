@@ -21,8 +21,6 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from alembic import command
-from alembic.config import Config
 
 from backend.app.db.models import (
     CandidateDocument,
@@ -51,6 +49,7 @@ from backend.app.domain.application_preparation import (
     generate_tailored_resume,
 )
 from backend.app.services.application_preparation import prepare_application_draft
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 
 
 @pytest.fixture
@@ -61,10 +60,7 @@ def sqlite_session() -> Session:
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
 
     session = Session(engine)
     try:

@@ -16,8 +16,6 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -42,6 +40,7 @@ from backend.app.services.background_worker import (
     renew_task_lease,
 )
 from backend.app.services.scheduler import LocalScheduler, ScheduledJobDefinition
+from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 
 
 @pytest.fixture
@@ -52,10 +51,7 @@ def session_factory():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    config = Config("backend/alembic.ini")
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    load_migrated_sqlite_schema(engine)
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     yield factory
