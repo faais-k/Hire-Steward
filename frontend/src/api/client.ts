@@ -12,6 +12,8 @@ import type {
   EvidenceSuggestionSelection,
   AnswerBankItem,
   SourceConnectorConfig,
+  SourceCapability,
+  PostingIdentityEvidence,
   SourceSubscription,
   SourceSyncResult,
   AiStatus,
@@ -89,6 +91,8 @@ type RequirementEvaluation = {
 };
 
 export interface JobDetail {
+  job_identity?: PostingIdentityEvidence | null;
+  capabilities?: SourceCapability[];
   snapshot: { description_plain: string | null; canonical_url: string | null };
   assessment: {
     overall_explanation?: string;

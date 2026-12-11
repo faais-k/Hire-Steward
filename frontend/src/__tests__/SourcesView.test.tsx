@@ -80,4 +80,17 @@ describe('Sources view', () => {
     expect(await screen.findByText(/requires operator permission/)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Sync board' })).toBeDisabled();
   });
+
+  it('explains exact operation revocation independently of the board switch', async () => {
+    vi.mocked(api.getSources).mockResolvedValue([{ ...connector, is_enabled: true, live_fetching_enabled: true }]);
+    vi.mocked(api.getSourceSubscriptions).mockResolvedValue([{
+      ...board, capabilities: [{ operation: 'DISCOVER_LIST', principal: 'LOCAL_OPERATOR', channel: 'PUBLIC_API',
+        tier: 4, state: 'DISABLED', reason: 'SOURCE_OPERATION_REVOKED', tenant: board.employer_handle }],
+    }]);
+    render(<SourcesView />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+    expect(await screen.findByText('Permission was revoked for this operation.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Sync board' })).toBeDisabled();
+    expect(api.syncSource).not.toHaveBeenCalled();
+  });
 });

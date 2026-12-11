@@ -13,6 +13,7 @@ from backend.app.adapters.greenhouse_form import GREENHOUSE_FORM_INVALID, GREENH
 from backend.app.adapters.source_registry import (
     SourceDisabledError,
     is_live_discovery_enabled,
+    last_read_permission,
     open_public_source,
     require_public_board_authorization,
 )
@@ -28,7 +29,8 @@ from backend.app.domain.job_posting import (
     SourceRateLimitError,
     SourceTimeoutError,
 )
-from backend.app.services.job_discovery import get_recent_public_observation, verify_source_authorization_gate
+from backend.app.domain.provider_capabilities import Operation
+from backend.app.services.job_discovery import get_recent_public_observation, verify_discovery_read_permission, verify_source_authorization_gate
 from backend.app.services.source_request_budget import SourceRequestBudget
 
 
@@ -101,7 +103,8 @@ def preview_application_questions(
                 raise HTTPException(status_code=409, detail="SOURCE_POSTING_CHANGED")
 
         budget = SourceRequestBudget(
-            session.get_bind(), GREENHOUSE_SOURCE_NAME, target.subscription_id, validate_request=verify_current,
+            session.get_bind(), GREENHOUSE_SOURCE_NAME, target.subscription_id,
+            validate_request=verify_current, operation=Operation.READ_QUESTIONS,
         )
         with open_public_source(
             GREENHOUSE_SOURCE_NAME, budget,
@@ -110,6 +113,9 @@ def preview_application_questions(
         ) as adapter:
             assert isinstance(adapter, GreenhouseAdapter)
             form = adapter.fetch_application_questions(target.employer_handle, target.provider_job_id)
+            stamp = last_read_permission(adapter)
+        if stamp is not None:
+            verify_discovery_read_permission(session, stamp)
         observed_at = datetime.now(timezone.utc)
         verify_current(session)
     except SourceRateLimitError as exc:

@@ -569,6 +569,86 @@ class JobPosting(Base):
     public_snapshot_observation: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True)
 
 
+class WorkspaceIdentity(Base):
+    __tablename__ = "workspace_identity"
+    __table_args__ = (CheckConstraint("singleton = 1", name="ck_workspace_identity_singleton"),)
+
+    singleton: Mapped[int] = mapped_column(Integer, primary_key=True)
+    id: Mapped[str] = mapped_column(String(36), unique=True, nullable=False)
+
+
+class CanonicalJob(Base):
+    __tablename__ = "canonical_jobs"
+    __table_args__ = (
+        UniqueConstraint("id", "workspace_id", name="uq_canonical_job_workspace"),
+        UniqueConstraint("workspace_id", "provider", "region", "tenant_key", "native_posting_id", name="uq_canonical_job_native"),
+        UniqueConstraint("workspace_id", "identity_key", name="uq_canonical_job_key"),
+        CheckConstraint(
+            "(provider IS NULL AND region IS NULL AND tenant_key IS NULL AND native_posting_id IS NULL "
+            "AND identity_key IS NULL AND provenance_hash IS NULL) OR "
+            "(provider IS NOT NULL AND region IS NOT NULL AND tenant_key IS NOT NULL AND native_posting_id IS NOT NULL "
+            "AND identity_key IS NOT NULL AND provenance_hash IS NOT NULL)", name="ck_canonical_job_identity",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspace_identity.id", ondelete="RESTRICT"))
+    provider: Mapped[str | None] = mapped_column(String(32))
+    region: Mapped[str | None] = mapped_column(String(16))
+    tenant_key: Mapped[str | None] = mapped_column(String(128))
+    native_posting_id: Mapped[str | None] = mapped_column(String(128))
+    identity_key: Mapped[str | None] = mapped_column(String(64))
+    provenance_hash: Mapped[str | None] = mapped_column(String(64))
+
+
+class JobIdentityAlias(Base):
+    __tablename__ = "job_identity_aliases"
+    __table_args__ = (
+        ForeignKeyConstraint(["canonical_job_id", "workspace_id"], ["canonical_jobs.id", "canonical_jobs.workspace_id"],
+                             name="fk_job_alias_workspace", ondelete="RESTRICT"),
+        CheckConstraint("state IN ('UNRESOLVED', 'POSSIBLE', 'VERIFIED', 'REJECTED')", name="ck_job_alias_state"),
+        CheckConstraint("version >= 1", name="ck_job_alias_version"),
+        Index("ix_job_alias_canonical", "workspace_id", "canonical_job_id"),
+    )
+
+    posting_id: Mapped[str] = mapped_column(ForeignKey("job_postings.id", ondelete="CASCADE"), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    canonical_job_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    possible_key: Mapped[str | None] = mapped_column(String(64))
+    witness_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+
+
+class CapabilityPermission(Base):
+    __tablename__ = "capability_permissions"
+    __table_args__ = (
+        CheckConstraint("operation IN ('DISCOVER_LIST', 'READ_QUESTIONS')", name="ck_capability_read_only"),
+        CheckConstraint("channel = 'PUBLIC_API' AND principal = 'LOCAL_OPERATOR' AND method = 'GET'",
+                        name="ck_capability_read_authority"),
+        CheckConstraint("expires_at >= approved_at AND revision >= 1", name="ck_capability_window"),
+        Index("ix_capability_provider", "provider"),
+    )
+
+    subscription_id: Mapped[str] = mapped_column(ForeignKey("employer_subscriptions.id", ondelete="CASCADE"), primary_key=True)
+    operation: Mapped[str] = mapped_column(String(32), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspace_identity.id", ondelete="RESTRICT"))
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    region: Mapped[str] = mapped_column(String(16), nullable=False)
+    tenant_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    channel: Mapped[str] = mapped_column(String(24), nullable=False)
+    contract_version: Mapped[str] = mapped_column(String(24), nullable=False)
+    endpoint: Mapped[str] = mapped_column(String(512), nullable=False)
+    method: Mapped[str] = mapped_column(String(8), nullable=False)
+    principal: Mapped[str] = mapped_column(String(24), nullable=False)
+    review_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+
+
 class InterviewAttempt(Base):
     __tablename__ = "interview_attempts"
     __table_args__ = (

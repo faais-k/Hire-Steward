@@ -33,6 +33,8 @@ from backend.app.domain.job_posting import (
 )
 from backend.app.adapters.job_sources import FixtureJobSourceAdapter
 from backend.app.adapters.lever import LeverPostingsAdapter
+from backend.app.adapters.source_registry import public_read_scope
+from backend.app.domain.provider_capabilities import Operation
 from backend.app.services.job_discovery import (
     orchestrate_discovery_run,
     begin_discovery_run,
@@ -49,7 +51,8 @@ from backend.app.services.source_request_budget import SourceRequestBudget
 pytestmark = pytest.mark.postgres
 
 
-def test_one_source_request_permit_across_concurrent_postgres_connections(postgres_database):
+def test_one_source_request_permit_across_concurrent_postgres_connections(postgres_database, monkeypatch):
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "lever/budget-first,lever/budget-second")
     upgrade(postgres_database)
     with postgres_database.session_factory() as session:
         source = session.get(JobSource, "lever")
@@ -63,16 +66,19 @@ def test_one_source_request_permit_across_concurrent_postgres_connections(postgr
         ids = (first.id, second.id)
         session.commit()
 
-    def claim(subscription_id: str) -> bool:
+    def claim(target: tuple[str, str]) -> bool:
+        subscription_id, board = target
         budget = SourceRequestBudget(postgres_database.engine, "lever", subscription_id)
+        scope = public_read_scope("lever", board, Operation.DISCOVER_LIST)
+        assert scope is not None
         try:
-            budget.claim()
+            budget.claim(scope)
         except SourceRateLimitError:
             return False
         return True
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        assert sorted(executor.map(claim, ids)) == [False, True]
+        assert sorted(executor.map(claim, zip(ids, ("budget-first", "budget-second")))) == [False, True]
     with postgres_database.session_factory() as session:
         assert len(session.get(JobSourceRequestState, "lever").request_times) == 1
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { test, expect } from '@playwright/test';
 import { LOOPBACK_AUTH_HEADERS } from '../helpers/auth_headers';
 
@@ -52,5 +53,31 @@ test.describe('Feature 19: Source Registry & Terms Freshness Boundaries', () => 
       await sourcesNav.click();
       await expect(page.locator('.view-wrapper:visible').first()).toBeVisible();
     }
+  });
+
+  test('Sources and Preparation explain permissions and unverified manual references', async ({ page, request }) => {
+    const created = await request.post('/api/v1/jobs/intake', {
+      headers: LOOPBACK_AUTH_HEADERS,
+      data: {
+        title: 'Backend Engineer', company: 'Stage 1 fixture',
+        description: 'Build FastAPI and PostgreSQL services for internal synthetic workflows.',
+        url: `https://jobs.lever.co/synthetic-board/${randomUUID()}`,
+      },
+    });
+    expect(created.status()).toBe(201);
+    const { id: postingId } = await created.json();
+    expect(postingId).toBeTruthy();
+
+    await page.goto('/workbench');
+    await page.locator('#nav-sources-btn').click();
+    await expect(page.getByText('Public posting discovery', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText('Requires an employer credential and separate approval for the exact posting.')).toBeVisible();
+
+    await page.locator('#nav-preparation-btn').click();
+    await page.locator('#prep-job-select').selectOption(postingId);
+    await page.getByRole('button', { name: 'Show source and channel details' }).click();
+    await expect(page.getByText('Possible duplicate — review the original posting.')).toBeVisible();
+    const details = page.getByRole('region', { name: 'Source and channel details' });
+    await expect(details.getByText('The candidate completes the application.')).toBeVisible();
   });
 });

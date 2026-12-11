@@ -23,7 +23,7 @@ from backend.app.db.models import (
 from backend.app.adapters.candidate_handoff import exact_candidate_application_url
 from backend.app.adapters.job_sources import JobSourceAdapter
 from backend.app.adapters.source_registry import (
-    BOARD_NOT_ALLOWED, SourceDisabledError, is_verified_public_adapter, require_public_board_authorization,
+    BOARD_NOT_ALLOWED, SourceDisabledError, is_verified_public_adapter, last_read_permission, require_public_board_authorization,
 )
 from backend.app.domain.job_posting import (
     AntiBotChallengeError,
@@ -53,6 +53,9 @@ from backend.app.domain.job_posting import (
     validate_reference_url,
 )
 from backend.app.domain.public_job_observation import public_job_digest
+from backend.app.domain.provider_capabilities import Operation, ReadPermissionStamp
+from backend.app.services.job_identity import identity_from_reference, observe_identity
+from backend.app.services.source_permissions import TERMS_REVIEW_MAX_AGE_SECONDS, reviewed_window, verify_read_stamp
 from backend.app.domain.user_settings import (
     CANONICAL_TARGET_ROLES,
     is_role_taxonomy_compliant,
@@ -70,8 +73,6 @@ def filter_postings_by_taxonomy(
 
 # Hire-Steward internal policy: source terms reviews must be reassessed within 365 days.
 # This is an internal freshness discipline, not a statutory or third-party requirement.
-TERMS_REVIEW_MAX_AGE_DAYS: int = 365
-TERMS_REVIEW_MAX_AGE_SECONDS: int = TERMS_REVIEW_MAX_AGE_DAYS * 86400
 THROTTLED_RUN_MAX_AGE = timedelta(hours=24)
 
 
@@ -135,7 +136,7 @@ def verify_source_authorization_gate(
     1. Source capability status must be VERIFIED_READ_ONLY.
     2. Source must be globally enabled.
     3. Source terms review must be present, documented, non-future, and not older
-       than TERMS_REVIEW_MAX_AGE_DAYS (365 days; Hire-Steward internal policy).
+       than the configured review window (365 days; Hire-Steward internal policy).
     4. If subscription_id is provided: subscription must be enabled.
     5. If subscription_id is provided: circuit breaker must not be tripped.
 
@@ -156,16 +157,7 @@ def verify_source_authorization_gate(
         )
 
     now = _get_db_wall_clock(session)
-    terms_reviewed_at = source.terms_reviewed_at
-    if terms_reviewed_at is not None and terms_reviewed_at.tzinfo is None:
-        terms_reviewed_at = terms_reviewed_at.replace(tzinfo=timezone.utc)
-
-    if (
-        terms_reviewed_at is None
-        or not (source.terms_review_reference or "").strip()
-        or terms_reviewed_at > now
-        or (now - terms_reviewed_at).total_seconds() > TERMS_REVIEW_MAX_AGE_SECONDS
-    ):
+    if reviewed_window(source, now) is None:
         raise SourceTermsReviewStaleError(
             f"Source '{source_name}' has stale, future, or missing terms review"
         )
@@ -173,7 +165,7 @@ def verify_source_authorization_gate(
     subscription: EmployerSubscription | None = None
     if subscription_id is not None:
         subscription = session.get(EmployerSubscription, subscription_id)
-        if subscription is None:
+        if subscription is None or subscription.source_name != source_name:
             raise SubscriptionDisabledError(
                 f"Employer subscription '{subscription_id}' does not exist"
             )
@@ -189,6 +181,18 @@ def verify_source_authorization_gate(
             )
 
     return source, subscription
+
+
+def verify_discovery_read_permission(session: Session, stamp: ReadPermissionStamp) -> None:
+    """Recheck the exact committed read permit before persisting a fetched page or preview."""
+    session.get(JobSource, stamp.scope.provider, with_for_update={"read": True}, populate_existing=True)
+    session.get(EmployerSubscription, stamp.subscription_id, with_for_update=True, populate_existing=True)
+    try:
+        source, subscription = verify_source_authorization_gate(session, stamp.scope.provider, stamp.subscription_id)
+    except JobDiscoveryError:
+        raise JobDiscoveryError("Read permission changed while the request was in flight", "SOURCE_OPERATION_REVOKED") from None
+    assert subscription is not None
+    verify_read_stamp(session, source, subscription, stamp, _get_db_wall_clock(session))
 
 
 def get_recent_public_observation(
@@ -389,7 +393,9 @@ def begin_discovery_run(
                 latest is not None
                 and (expected_run_id is None or latest.id == expected_run_id)
                 and (
-                    (latest.status == DiscoveryRunStatus.FAILED and latest.error_code == "RATE_LIMIT_EXCEEDED")
+                    (latest.status == DiscoveryRunStatus.FAILED and latest.error_code in {
+                        "RATE_LIMIT_EXCEEDED", "SOURCE_OPERATION_REVOKED", "SOURCE_OPERATION_EXPIRED",
+                    })
                     or (expected_run_id is not None and latest.status == DiscoveryRunStatus.RUNNING)
                 )
                 and (latest.items_seen_count > 0 or expected_run_id is not None)
@@ -482,6 +488,7 @@ def fenced_page_commit(
     page_limit: int,
     *,
     verified_public_source: bool = False,
+    read_permission: ReadPermissionStamp | None = None,
 ) -> PageCommitResult:
     """Atomically commit a page of discovered postings with strict lease fencing.
 
@@ -494,6 +501,10 @@ def fenced_page_commit(
     6. Rejects silent resurrection of CLOSED_CONFIRMED postings.
     """
     with session.begin_nested() if session.in_transaction() else session.begin():
+        if read_permission is not None:
+            if read_permission.subscription_id != subscription_id or read_permission.scope.operation != Operation.DISCOVER_LIST:
+                raise JobDiscoveryError("Read scope does not match this page", "SOURCE_OPERATION_NOT_ALLOWED")
+            verify_discovery_read_permission(session, read_permission)
         sub_stmt = (
             select(EmployerSubscription)
             .where(EmployerSubscription.id == subscription_id)
@@ -667,6 +678,12 @@ def fenced_page_commit(
                         existing.lifecycle_status = PostingLifecycleStatus.ACTIVE
                     items_duplicate += 1
 
+            observe_identity(
+                session, existing if existing is not None else new_posting, sub,
+                posting.canonical_url, posting.apply_url, now,
+                authoritative_witness=observation["digest"] if observation is not None else None,
+            )
+
         run.current_skip = skip
         run.current_page_index = page_index
         run.page_limit = page_limit
@@ -693,6 +710,7 @@ def complete_discovery_run(
     seen_posting_ids: set[str],
     *,
     infer_absence: bool = True,
+    read_permission: ReadPermissionStamp | None = None,
 ) -> DiscoveryRun:
     """Finalize a successful discovery run, handle absence detection, and release lease.
 
@@ -702,6 +720,10 @@ def complete_discovery_run(
     - Checkpoint consecutive_failure_count is reset to 0.
     """
     with session.begin_nested() if session.in_transaction() else session.begin():
+        if read_permission is not None:
+            if read_permission.subscription_id != subscription_id or read_permission.scope.operation != Operation.DISCOVER_LIST:
+                raise JobDiscoveryError("Read scope does not match this run", "SOURCE_OPERATION_NOT_ALLOWED")
+            verify_discovery_read_permission(session, read_permission)
         sub_stmt = (
             select(EmployerSubscription)
             .where(EmployerSubscription.id == subscription_id)
@@ -1069,6 +1091,7 @@ def orchestrate_discovery_run(
                 skip=skip,
                 page_limit=page_limit,
                 verified_public_source=is_verified_public_adapter(adapter),
+                read_permission=last_read_permission(adapter),
             )
             session.commit()
 
@@ -1099,6 +1122,7 @@ def orchestrate_discovery_run(
             lease_token=lease_token,
             seen_posting_ids=seen_posting_ids,
             infer_absence=start_page == 0,
+            read_permission=last_read_permission(adapter),
         )
         if on_run_progress is None:
             session.commit()
@@ -1186,6 +1210,7 @@ def orchestrate_discovery_run(
                 error_message=error_message,
                 mutate_checkpoint=error_code not in {
                     "RATE_LIMIT_EXCEEDED", "SOURCE_RATE_STATE_UNAVAILABLE", BOARD_NOT_ALLOWED,
+                    "SOURCE_OPERATION_REVOKED", "SOURCE_OPERATION_EXPIRED", "SOURCE_OPERATION_NOT_ALLOWED",
                 },
             )
             session.commit()
@@ -1239,7 +1264,12 @@ def create_user_job_intake(
             employer_handle = "user-provided"
 
     # Deterministic content hash
+    clean_url = validate_reference_url(intake.canonical_url)
+    declared_identity = identity_from_reference(clean_url)
     canonical_str = f"manual_intake\n{employer_handle}\n{clean_title}\n{clean_desc}"
+    legacy_hash = hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
+    if declared_identity is not None:
+        canonical_str = f"{canonical_str}\n{declared_identity.key}"
     raw_hash = hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
 
     # Check for duplicate posting
@@ -1252,6 +1282,16 @@ def create_user_job_intake(
         )
         .limit(1)
     )
+    if existing_posting is None and declared_identity is not None:
+        legacy = session.execute(
+            select(JobPosting, JobPostingSnapshot.canonical_url)
+            .join(EmployerSubscription, JobPosting.subscription_id == EmployerSubscription.id)
+            .join(JobPostingSnapshot, (JobPostingSnapshot.posting_id == JobPosting.id)
+                  & (JobPostingSnapshot.source_raw_hash == JobPosting.current_raw_hash))
+            .where(EmployerSubscription.source_name == "manual_intake", JobPosting.current_raw_hash == legacy_hash)
+        ).first()
+        if legacy is not None and identity_from_reference(legacy.canonical_url) == declared_identity:
+            existing_posting = legacy.JobPosting
     if existing_posting is not None:
         raise DuplicateJobPostingError(
             f"Job posting already exists with ID '{existing_posting.id}'",
@@ -1345,8 +1385,6 @@ def create_user_job_intake(
     if not lists_json:
         lists_json = extract_sections_from_plain_text(clean_desc)
 
-    clean_url = validate_reference_url(intake.canonical_url)
-
     snapshot = JobPostingSnapshot(
         id=str(uuid4()),
         subscription_id=sub.id,
@@ -1371,6 +1409,7 @@ def create_user_job_intake(
         captured_at=now,
     )
     session.add(snapshot)
+    observe_identity(session, posting, sub, clean_url, clean_url, now)
     session.flush()
 
     return posting, snapshot

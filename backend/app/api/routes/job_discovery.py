@@ -42,6 +42,8 @@ from backend.app.domain.user_settings import (
 )
 from backend.app.services.application_preparation import prepare_application_draft
 from backend.app.services.job_discovery import create_user_job_intake, get_recent_public_observation
+from backend.app.services.job_identity import identity_view
+from backend.app.services.source_permissions import capability_views, projections_enabled
 from backend.app.services.job_matching import (
     evaluate_job_posting_match,
     load_candidate_evidence,
@@ -337,7 +339,8 @@ def list_job_postings(
 
 
 @router.get("/jobs/{posting_id}", response_model=OpportunityDetail, response_model_exclude_unset=True,
-            responses={404: error_response("Posting or snapshot unavailable")})
+            responses={404: error_response("Posting or snapshot unavailable"),
+                       409: error_response("POSTING_ID_AMBIGUOUS: use the exact local posting ID.")})
 def get_job_detail(
     posting_id: str,
     session: Session = Depends(get_session),
@@ -346,18 +349,17 @@ def get_job_detail(
     posting = session.get(JobPosting, posting_id)
     if posting is None:
         # Check by posting_id string identity
-        posting = session.scalar(
-            select(JobPosting).where(JobPosting.posting_id == posting_id).limit(1)
-        )
+        matches = list(session.scalars(select(JobPosting).where(JobPosting.posting_id == posting_id).limit(2)))
+        if len(matches) > 1:
+            raise HTTPException(status_code=409, detail="POSTING_ID_AMBIGUOUS")
+        posting = matches[0] if matches else None
     if posting is None:
         raise HTTPException(status_code=404, detail="POSTING_NOT_FOUND")
 
     sub = session.get(EmployerSubscription, posting.subscription_id)
     snapshot = session.scalar(
         select(JobPostingSnapshot)
-        .where(JobPostingSnapshot.posting_id == posting.id)
-        .order_by(JobPostingSnapshot.captured_at.desc())
-        .limit(1)
+        .where(JobPostingSnapshot.posting_id == posting.id, JobPostingSnapshot.source_raw_hash == posting.current_raw_hash)
     )
     if snapshot is None:
         raise HTTPException(status_code=404, detail="SNAPSHOT_NOT_FOUND")
@@ -379,12 +381,18 @@ def get_job_detail(
 
     pub_iso = snapshot.published_at.isoformat() if snapshot.published_at else None
     lever_review_fields: dict[str, str] = {}
+    observation = get_recent_public_observation(session, posting) if sub and sub.source_name in DISCOVERY_ATS_SOURCES else None
     if sub is not None and sub.source_name == "lever":
-        observation = get_recent_public_observation(session, posting)
         if observation is not None and observation[0].id == snapshot.id:
             lever_review_fields["lever_submission_fingerprint"] = f"{posting.posting_id}:{snapshot.source_raw_hash}"
 
     return {
+        "job_identity": identity_view(session, posting.id) if projections_enabled() else None,
+        "capabilities": capability_views(
+            session, sub.source_name, session.get(JobSource, sub.source_name), sub,
+            posting_active=posting.lifecycle_status == "ACTIVE", posting_observed=observation is not None,
+            checkpoint=session.get(DiscoveryCheckpoint, sub.id),
+        ) if sub else [],
         "posting": {
             "id": posting.id,
             "posting_id": posting.posting_id,

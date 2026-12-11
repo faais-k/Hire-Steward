@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.adapters import source_registry
-from backend.app.db.models import DiscoveryCheckpoint, DiscoveryRun, JobPosting, JobSource
+from backend.app.db.models import CapabilityPermission, DiscoveryCheckpoint, DiscoveryRun, JobPosting, JobSource
 from backend.app.main import create_app
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
@@ -73,6 +73,144 @@ def test_source_capabilities_identify_supported_paths_without_enabling_them(work
         "manual": ["MANUAL_ONLY"],
     }
     assert all(not source["live_fetching_enabled"] for source in sources.values())
+
+
+def test_operation_metadata_separates_public_reads_from_employer_authority(workspace):
+    _, client, _ = workspace
+    sources = {source["source_name"]: source for source in client.get("/api/v1/sources", headers=HEADERS).json()}
+    lever = {item["operation"]: item for item in sources["lever"]["capabilities"]}
+    assert lever["DISCOVER_LIST"]["principal"] == "LOCAL_OPERATOR"
+    assert lever["DISCOVER_LIST"]["state"] == "DISABLED"
+    assert lever["API_SUBMIT"]["principal"] == "EMPLOYER"
+    assert lever["API_SUBMIT"]["state"] == "REQUIRES_EXTERNAL_AUTHORITY"
+    assert lever["API_SUBMIT"]["tier"] == 5
+    greenhouse = {item["operation"]: item for item in sources["greenhouse"]["capabilities"]}
+    assert greenhouse["READ_QUESTIONS"]["operation"] != greenhouse["DISCOVER_LIST"]["operation"]
+    assert greenhouse["MANUAL_HANDOFF"]["tier"] == 4
+
+
+def test_manual_job_identity_uses_exact_provider_link_as_review_evidence(workspace):
+    _, client, _ = workspace
+    response = client.post("/api/v1/jobs/intake", headers=HEADERS, json={
+        "title": "Engineer", "employer_name": "Example Company",
+        "description_plain": "Build production software on a cross-functional engineering team.",
+        "canonical_url": "https://jobs.lever.co/example-company/00000000-1234-5678-9000-000000000000?utm_source=feed",
+    })
+    assert response.status_code == 201, response.text
+    detail = client.get(f"/api/v1/jobs/{response.json()['id']}", headers=HEADERS).json()
+    assert detail["job_identity"]["state"] == "POSSIBLE"
+    assert detail["job_identity"]["verified_match_id"] is None
+
+
+def test_board_permission_is_exact_nontransitive_and_origin_guarded(workspace, monkeypatch):
+    app, client, factory = workspace
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    subscription_id = _configure_board(client)
+    route = f"/api/v1/sources/greenhouse/subscriptions/{subscription_id}"
+    patch = {"operation": "DISCOVER_LIST", "is_enabled": False}
+    assert client.patch(route, json=patch, headers={**HEADERS, "origin": "https://other.test"}).status_code == 403
+    assert client.patch(route, json={**patch, "operation": "API_SUBMIT"}, headers=HEADERS).status_code == 422
+    assert client.patch(route.replace("greenhouse", "lever"), json=patch, headers=HEADERS).status_code == 404
+    response = client.patch(route, json=patch, headers=HEADERS)
+    assert response.status_code == 200
+    operations = {item["operation"]: item for item in response.json()["capabilities"]}
+    assert operations["DISCOVER_LIST"]["reason"] == "SOURCE_OPERATION_REVOKED"
+    assert operations["API_SUBMIT"]["state"] == "UNSUPPORTED"
+    calls = []
+    app.state.discovery_transport = httpx.MockTransport(lambda r: calls.append(r) or httpx.Response(200, json={"jobs": []}))
+    result = client.post("/api/v1/sources/greenhouse/sync", json={"subscription_id": subscription_id}, headers=HEADERS)
+    assert result.status_code == 409 and result.json()["detail"] == "SOURCE_OPERATION_REVOKED"
+    assert calls == []
+    with factory() as session:
+        grant = session.get(CapabilityPermission, (subscription_id, "DISCOVER_LIST"))
+        assert grant.revoked_at is not None and grant.method == "GET"
+        assert session.get(CapabilityPermission, (subscription_id, "READ_QUESTIONS")) is None
+
+
+def test_revocation_during_response_preserves_uncommitted_page(workspace, monkeypatch):
+    app, client, factory = workspace
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    subscription_id = _configure_board(client)
+    route = f"/api/v1/sources/greenhouse/subscriptions/{subscription_id}"
+
+    def fetch(request):
+        stopped = client.patch(route, json={"operation": "DISCOVER_LIST", "is_enabled": False}, headers=HEADERS)
+        assert stopped.status_code == 200
+        restored = client.patch(route, json={"operation": "DISCOVER_LIST", "is_enabled": True}, headers=HEADERS)
+        assert restored.status_code == 200
+        return httpx.Response(200, json={"jobs": [{"id": 42, "title": "Engineer", "content": "Build software."}]})
+
+    app.state.discovery_transport = httpx.MockTransport(fetch)
+    result = client.post("/api/v1/sources/greenhouse/sync", json={"subscription_id": subscription_id}, headers=HEADERS)
+    assert result.status_code == 409 and result.json()["detail"] == "SOURCE_OPERATION_REVOKED"
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(JobPosting)) == 0
+        run = session.scalars(select(DiscoveryRun)).one()
+        assert run.status == "FAILED" and run.items_seen_count == 0
+
+
+def test_revocation_on_later_page_preserves_committed_cursor_and_observations(workspace, monkeypatch):
+    app, client, factory = workspace
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    subscription_id = _configure_board(client, "lever")
+    requests = []
+
+    def fetch(request):
+        requests.append(int(request.url.params["skip"]))
+        limit = int(request.url.params["limit"])
+        if requests[-1] == 0:
+            return httpx.Response(200, json=[{"id": f"case-{i}", "text": "Backend Engineer"} for i in range(limit)])
+        route = f"/api/v1/sources/lever/subscriptions/{subscription_id}"
+        assert client.patch(route, json={"operation": "DISCOVER_LIST", "is_enabled": False}, headers=HEADERS).status_code == 200
+        return httpx.Response(200, json=[{"id": "denied-later-page", "text": "Backend Engineer"}])
+
+    app.state.discovery_transport = httpx.MockTransport(fetch)
+    denied = client.post("/api/v1/sources/lever/sync", json={"subscription_id": subscription_id}, headers=HEADERS)
+    assert denied.status_code == 409 and denied.json()["detail"] == "SOURCE_OPERATION_REVOKED"
+    assert len(requests) == 2 and requests[0] == 0 and requests[1] > 0
+    with factory() as session:
+        run = session.scalars(select(DiscoveryRun)).one()
+        assert run.status == "FAILED" and run.current_skip == requests[0]
+        assert run.items_seen_count == requests[1]
+        stored = session.scalars(select(JobPosting)).all()
+        assert {row.posting_id for row in stored} == {f"case-{i}" for i in range(requests[1])}
+        assert all(row.lifecycle_status == "ACTIVE" for row in stored)
+
+
+def test_expired_read_permission_agrees_with_catalog_and_does_not_reach_transport(workspace, monkeypatch):
+    app, client, factory = workspace
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    subscription_id = _configure_board(client)
+    route = f"/api/v1/sources/greenhouse/subscriptions/{subscription_id}"
+    assert client.patch(route, json={"operation": "DISCOVER_LIST", "is_enabled": True}, headers=HEADERS).status_code == 200
+    with factory.begin() as session:
+        grant = session.get(CapabilityPermission, (subscription_id, "DISCOVER_LIST"))
+        grant.approved_at = datetime.now(timezone.utc) - timedelta(days=2)
+        grant.expires_at = datetime.now(timezone.utc) - timedelta(days=1)
+    row = client.get("/api/v1/sources/greenhouse/subscriptions", headers=HEADERS).json()[0]
+    actions = {item["operation"]: item for item in row["capabilities"]}
+    assert actions["DISCOVER_LIST"]["reason"] == "SOURCE_OPERATION_EXPIRED"
+    calls = []
+    app.state.discovery_transport = httpx.MockTransport(lambda request: calls.append(request))
+    denied = client.post("/api/v1/sources/greenhouse/sync", json={"subscription_id": subscription_id}, headers=HEADERS)
+    assert denied.status_code == 409 and denied.json()["detail"] == "SOURCE_OPERATION_EXPIRED"
+    assert not calls
+
+
+def test_native_id_reused_by_two_boards_cannot_select_an_arbitrary_posting(workspace, monkeypatch):
+    app, client, _ = workspace
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    first = _configure_board(client)
+    other = client.post("/api/v1/sources/greenhouse/subscriptions", json={"employer_handle": "a-second-board"}, headers=HEADERS)
+    assert other.status_code == 201
+    app.state.discovery_transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"jobs": [
+        {"id": 42, "title": "Engineer", "content": "Build software."},
+    ]}))
+    for subscription_id in (first, other.json()["id"]):
+        response = client.post("/api/v1/sources/greenhouse/sync", json={"subscription_id": subscription_id}, headers=HEADERS)
+        assert response.status_code == 200, response.text
+    response = client.get("/api/v1/jobs/42", headers=HEADERS)
+    assert response.status_code == 409 and response.json()["detail"] == "POSTING_ID_AMBIGUOUS"
 
 
 def test_live_sync_denies_a_reviewed_board_without_operator_authorization(workspace, monkeypatch):

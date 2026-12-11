@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { api, ApiError } from '../api/client';
 import type { AiSpendApprovalResponse, CampaignDraft, JobPosting, TrackedApplication } from '../types';
 import { ManualHandoffModal } from '../components/ManualHandoffModal';
+import { PostingChannelDetails } from '../components/PostingChannelDetails';
 import { EmployerQuestionsPanel } from '../components/EmployerQuestionsPanel';
 
 interface PreparationViewProps {
@@ -607,6 +608,8 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             </select>
           </div>
         </div>
+
+        {currentJobId && <PostingChannelDetails key={currentJobId} postingId={currentJobId} />}
 
         {/* Workflow Stage Bar */}
         <div

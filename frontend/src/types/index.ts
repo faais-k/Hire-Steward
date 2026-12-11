@@ -224,8 +224,41 @@ export interface AnswerBankItem {
 
 export type SourceAction = 'PUBLIC_READ' | 'PUBLIC_FORM_PREVIEW' | 'AUTHORIZED_API_SUBMIT' | 'MANUAL_ONLY' | 'UNSUPPORTED';
 
+export type ProviderOperation = 'DISCOVER_LIST' | 'DISCOVER_HIRING_POST' | 'CHECK_LIVENESS' | 'INSPECT_FORM'
+  | 'READ_QUESTIONS' | 'UPLOAD' | 'API_SUBMIT' | 'EXTENSION_SUBMIT' | 'MANAGED_BROWSER_SUBMIT'
+  | 'EMAIL_SUBMIT' | 'LOOKUP_RECEIPT' | 'HUMAN_ASSIST' | 'MANUAL_HANDOFF' | 'PLATFORM_NATIVE';
+
+export interface SourceCapability {
+  operation: ProviderOperation;
+  principal: 'LOCAL_OPERATOR' | 'CANDIDATE' | 'EMPLOYER' | 'PARTNER' | 'PLATFORM';
+  tier: 1 | 2 | 3 | 4 | 5;
+  channel: string;
+  state: 'AVAILABLE' | 'DISABLED' | 'REQUIRES_EXTERNAL_AUTHORITY' | 'UNSUPPORTED' | 'MANUAL_ONLY' | 'REVIEW_REQUIRED';
+  reason: string;
+  region?: string | null;
+  tenant?: string | null;
+  contract_version?: string | null;
+  endpoint?: string | null;
+  method?: 'GET' | null;
+  approved_at?: string | null;
+  expires_at?: string | null;
+}
+
+export interface PostingIdentityEvidence {
+  state: 'UNRESOLVED' | 'POSSIBLE' | 'VERIFIED' | 'REJECTED';
+  canonical_job_id: string | null;
+  verified_match_id?: string | null;
+  related_posting_id?: string | null;
+  provider?: string | null;
+  tenant?: string | null;
+  region?: string | null;
+  native_posting_id?: string | null;
+  reason: string;
+}
+
 export interface SourceConnectorConfig {
   supported_actions?: SourceAction[];
+  capabilities?: SourceCapability[];
   source_name: string;
   display_name: string;
   capability_status: string;
@@ -240,6 +273,7 @@ export interface SourceConnectorConfig {
 }
 
 export interface SourceSubscription {
+  capabilities?: SourceCapability[];
   live_board_allowed?: boolean;
   id: string;
   source_name: string;

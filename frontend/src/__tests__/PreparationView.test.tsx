@@ -45,6 +45,22 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
     vi.restoreAllMocks();
   });
 
+  it('surfaces a possible duplicate from the job detail without creating an application', async () => {
+    vi.spyOn(api, 'getJob').mockResolvedValue({
+      job_identity: { state: 'POSSIBLE', canonical_job_id: 'observation-01', reason: 'REVIEW_ORIGINAL_POSTING' },
+      capabilities: [],
+      snapshot: { description_plain: null, canonical_url: null },
+      assessment: {
+        qualification_gaps: [], uncertainties: [], required_evaluations: [], preferred_evaluations: [], structural_evaluations: [],
+      },
+    });
+    const create = vi.spyOn(api, 'createApplication');
+    render(<PreparationView jobs={mockJobs} selectedJobId="job-101" onSelectJob={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Show source and channel details' }));
+    expect(await screen.findByText('Possible duplicate — review the original posting.')).toBeVisible();
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it('reports disabled simulation as a policy block', () => {
     const error = parseActionError(
       new ApiError(422, 'SIMULATION_DISABLED: Dry-run simulation is disabled in Settings.'),

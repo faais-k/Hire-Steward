@@ -5,6 +5,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from backend.app.domain.job_matching import MatchScoreBreakdown
+from backend.app.domain.provider_capabilities import CapabilityView, JobIdentityView
 
 
 class JobMatchSummary(BaseModel):
@@ -122,6 +123,8 @@ class OpportunityDetail(BaseModel):
     posting: PostingDetail
     snapshot: SnapshotDetail
     assessment: MatchDetail
+    job_identity: JobIdentityView | None
+    capabilities: list[CapabilityView]
 
 
 class FixtureSeedResult(BaseModel):

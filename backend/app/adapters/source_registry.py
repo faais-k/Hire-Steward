@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 import ipaddress
 import os
 import re
@@ -38,6 +39,7 @@ from backend.app.domain.job_posting import (
     SourceNotApprovedError,
     SourceRateLimitError,
 )
+from backend.app.domain.provider_capabilities import Operation, ReadPermissionStamp, ReadScope
 
 
 class SourceDisabledError(Exception):
@@ -65,7 +67,13 @@ _PUBLIC_BOARD_PATHS = {
     ASHBY_SOURCE_NAME: re.compile(r"/posting-api/job-board/([^/]+)"),
 }
 _active_runs = {source_name: Lock() for source_name in _PUBLIC_ORIGINS}
-_verified_public_adapters: dict[int, JobSourceAdapter] = {}
+@dataclass(slots=True)
+class _PublicSession:
+    trusted_listing: bool
+    stamp: ReadPermissionStamp | None = None
+
+
+_public_sessions: dict[int, _PublicSession] = {}
 BOARD_NOT_ALLOWED = "SOURCE_BOARD_NOT_ALLOWED"
 
 
@@ -154,11 +162,31 @@ def is_live_discovery_enabled() -> bool:
 
 def is_verified_public_adapter(adapter: JobSourceAdapter) -> bool:
     """Identify an active public adapter using the production pinned transport."""
-    return _verified_public_adapters.get(id(adapter)) is adapter
+    current = _public_sessions.get(id(adapter))
+    return current is not None and current.trusted_listing
+
+
+def last_read_permission(adapter: JobSourceAdapter) -> ReadPermissionStamp | None:
+    current = _public_sessions.get(id(adapter))
+    return current.stamp if current else None
+
+
+def public_read_scope(source: str, tenant: str, operation: Operation) -> ReadScope | None:
+    """Return only an installed contract for one exact provider/tenant operation."""
+    pattern = ASHBY_HANDLE_PATTERN if source == ASHBY_SOURCE_NAME else EMPLOYER_HANDLE_PATTERN
+    if source not in _PUBLIC_ORIGINS or not pattern.fullmatch(tenant):
+        return None
+    origin = _PUBLIC_ORIGINS[source]
+    if operation == Operation.READ_QUESTIONS and source == GREENHOUSE_SOURCE_NAME:
+        return ReadScope(source, tenant, operation, f"{origin}/v1/boards/{tenant}/jobs/{{posting_id}}?questions=true")
+    if operation != Operation.DISCOVER_LIST:
+        return None
+    path = _PUBLIC_BOARD_PATHS[source].pattern.replace("([^/]+)", tenant)
+    return ReadScope(source, tenant, operation, f"{origin}{path}")
 
 
 class _RequestBudget(Protocol):
-    def claim(self) -> None: ...
+    def claim(self, scope: ReadScope) -> ReadPermissionStamp | None: ...
     def pause(self, wait_seconds: int) -> None: ...
 
 
@@ -208,6 +236,7 @@ def open_public_source(
         raise SourceDisabledError("Live public discovery is disabled")
     approved_host = httpx.URL(origin).host
     question_path = None
+    public_session = _PublicSession(trusted_listing=transport is None and greenhouse_question_target is None)
     if greenhouse_question_target is not None:
         handle, job_id = greenhouse_question_target
         if source_name != GREENHOUSE_SOURCE_NAME or not GREENHOUSE_FORM_JOB_ID.fullmatch(job_id):
@@ -229,16 +258,22 @@ def open_public_source(
         if greenhouse_question_target is not None:
             if request.url.raw_path != question_path:
                 raise SourceNotApprovedError("Public question request is outside the selected Greenhouse job")
-            require_public_board_authorization(source_name, greenhouse_question_target[0])
+            board_handle = greenhouse_question_target[0]
+            operation = Operation.READ_QUESTIONS
         else:
             path = request.url.raw_path.partition(b"?")[0].decode("ascii")
             board = _PUBLIC_BOARD_PATHS[source_name].fullmatch(path)
             if board is None:
                 raise SourceDisabledError("Public discovery request is outside the board listing endpoint", BOARD_NOT_ALLOWED)
-            require_public_board_authorization(source_name, board[1])
+            board_handle = board[1]
+            operation = Operation.DISCOVER_LIST
+        require_public_board_authorization(source_name, board_handle)
+        scope = public_read_scope(source_name, board_handle, operation)
+        if scope is None:
+            raise SourceNotApprovedError("Public operation has no installed contract")
         for header in ("authorization", "proxy-authorization", "cookie"):
             request.headers.pop(header, None)
-        request_budget.claim()
+        public_session.stamp = request_budget.claim(scope)
 
     def respect_response(response: httpx.Response) -> None:
         if response.status_code == 429:
@@ -273,11 +308,10 @@ def open_public_source(
                 )
             else:
                 adapter = _ADAPTER_FACTORIES[source_name](client=client, base_url=origin)
-            if transport is None and question_path is None:
-                _verified_public_adapters[id(adapter)] = adapter
+            _public_sessions[id(adapter)] = public_session
             try:
                 yield adapter
             finally:
-                _verified_public_adapters.pop(id(adapter), None)
+                _public_sessions.pop(id(adapter), None)
     finally:
         active_run.release()

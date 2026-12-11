@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 
 from backend.app.db.models import JobSource, JobSourceRequestState
 from backend.app.domain.job_posting import JobDiscoveryError, SourceNotApprovedError, SourceRateLimitError
+from backend.app.domain.provider_capabilities import Operation, ReadPermissionStamp, ReadScope
 from backend.app.services.job_discovery import _get_db_wall_clock, verify_source_authorization_gate
+from backend.app.services.source_permissions import record_read_permission, utc
 
 
 _DAY_SECONDS = 86400
@@ -26,7 +28,7 @@ class SourceRequestBudget:
 
     def __init__(
         self, bind: Engine | Connection, source_name: str, subscription_id: str,
-        *, validate_request: Callable[[Session], None] | None = None,
+        *, validate_request: Callable[[Session], None] | None = None, operation: Operation = Operation.DISCOVER_LIST,
     ) -> None:
         if not isinstance(bind, Engine):
             raise _state_unavailable()
@@ -34,6 +36,7 @@ class SourceRequestBudget:
         self._source_name = source_name
         self._subscription_id = subscription_id
         self._validate_request = validate_request
+        self._operation = operation
 
     @contextmanager
     def _transaction(self) -> Iterator[tuple[Session, JobSourceRequestState, float]]:
@@ -66,11 +69,15 @@ class SourceRequestBudget:
         except SQLAlchemyError:
             raise _state_unavailable() from None
 
-    def claim(self) -> None:
+    def claim(self, scope: ReadScope) -> ReadPermissionStamp:
         with self._transaction() as (session, state, now):
-            source, _ = verify_source_authorization_gate(session, self._source_name, self._subscription_id)
+            source, subscription = verify_source_authorization_gate(session, self._source_name, self._subscription_id)
+            assert subscription is not None
+            if scope.operation != self._operation:
+                raise JobDiscoveryError("Request does not match the approved operation", "SOURCE_OPERATION_NOT_ALLOWED")
             if self._validate_request is not None:
                 self._validate_request(session)
+            stamp = record_read_permission(session, source, subscription, scope, utc(_get_db_wall_clock(session)))
             timestamps = state.request_times
             if (
                 not isinstance(timestamps, list)
@@ -91,6 +98,7 @@ class SourceRequestBudget:
             if len(recent) >= limit and recent[-limit] > now - 60:
                 raise SourceRateLimitError("Discovery rate limit reached", ceil(60 - now + recent[-limit]))
             state.request_times = [*recent, now]
+            return stamp
 
     def pause(self, wait_seconds: int) -> None:
         with self._transaction() as (_session, state, now):

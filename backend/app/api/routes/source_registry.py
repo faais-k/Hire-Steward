@@ -10,7 +10,7 @@ from math import ceil
 from typing import Annotated, Literal, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -22,19 +22,22 @@ from backend.app.adapters.source_registry import (
     is_public_board_authorized,
     list_registered_sources,
     open_public_source,
+    public_read_scope,
     require_public_board_authorization,
 )
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
 from backend.app.db.models import DiscoveryCheckpoint, EmployerSubscription, JobSource
 from backend.app.domain.job_posting import DiscoveryRunStatus, JobDiscoveryError, SourceCapabilityStatus, SourceTermsReviewStaleError
+from backend.app.domain.provider_capabilities import CapabilityView, Operation
 from backend.app.services.job_discovery import (
+    _get_db_wall_clock,
     create_employer_subscription,
     orchestrate_discovery_run,
     set_employer_subscription_enabled,
-    TERMS_REVIEW_MAX_AGE_SECONDS,
     verify_source_authorization_gate,
 )
+from backend.app.services.source_permissions import advance_read_revisions, capability_views, record_read_permission, reviewed_window
 from backend.app.services.source_request_budget import SourceRequestBudget
 
 router = APIRouter(
@@ -89,6 +92,7 @@ STATIC_SOURCE_CATALOG = {
 
 
 class SourcePatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     is_enabled: bool | None = None
     capability_status: SourceCapabilityStatus | None = None
     rate_limit_requests_per_minute: Annotated[int, Field(ge=1, le=120)] | None = None
@@ -102,7 +106,9 @@ class SubscriptionCreateRequest(BaseModel):
 
 
 class SubscriptionPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     is_enabled: bool
+    operation: Literal["DISCOVER_LIST", "READ_QUESTIONS"] | None = None
 
 
 class SubscriptionResponse(BaseModel):
@@ -114,6 +120,7 @@ class SubscriptionResponse(BaseModel):
     live_board_allowed: bool
     last_successful_run_at: datetime | None
     circuit_breaker_reason: str | None
+    capabilities: list[CapabilityView]
 
 
 class SourceResponse(TypedDict):
@@ -129,6 +136,7 @@ class SourceResponse(TypedDict):
     live_fetching_enabled: bool
     notes: str
     supported_actions: list[Literal["PUBLIC_READ", "PUBLIC_FORM_PREVIEW", "AUTHORIZED_API_SUBMIT", "MANUAL_ONLY", "UNSUPPORTED"]]
+    capabilities: list[CapabilityView]
 
 
 class SourceSyncResponse(TypedDict):
@@ -154,13 +162,10 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def _fresh_review(source: JobSource) -> bool:
-    if source.terms_reviewed_at is None or not (source.terms_review_reference or "").strip():
-        return False
-    age = datetime.now(timezone.utc) - _as_utc(source.terms_reviewed_at)
-    return 0 <= age.total_seconds() <= TERMS_REVIEW_MAX_AGE_SECONDS
+    return reviewed_window(source, datetime.now(timezone.utc)) is not None
 
 
-def _serialize_source(source_name: str, source: JobSource | None) -> SourceResponse:
+def _serialize_source(session: Session, source_name: str, source: JobSource | None) -> SourceResponse:
     meta = STATIC_SOURCE_CATALOG[source_name]
     return {
         "source_name": source_name,
@@ -179,6 +184,7 @@ def _serialize_source(source_name: str, source: JobSource | None) -> SourceRespo
         ),
         "notes": meta["notes"],
         "supported_actions": meta["supported_actions"],
+        "capabilities": capability_views(session, source_name, source),
     }
 
 
@@ -217,6 +223,7 @@ def _public_source_required(source_name: str) -> None:
 
 
 def _serialize_subscription(
+    session: Session,
     subscription: EmployerSubscription,
     checkpoint: DiscoveryCheckpoint | None,
 ) -> SubscriptionResponse:
@@ -229,6 +236,8 @@ def _serialize_subscription(
         live_board_allowed=is_public_board_authorized(subscription.source_name, subscription.employer_handle),
         last_successful_run_at=checkpoint.last_successful_run_at if checkpoint else None,
         circuit_breaker_reason=checkpoint.circuit_breaker_reason if checkpoint else None,
+        capabilities=capability_views(session, subscription.source_name, session.get(JobSource, subscription.source_name),
+                                      subscription, checkpoint=checkpoint),
     )
 
 
@@ -236,7 +245,7 @@ def _serialize_subscription(
 def list_sources(session: Session = Depends(get_session)) -> list[SourceResponse]:
     """List all available job sources with real database status and local safety flags."""
     db_sources = {s.source_name: s for s in session.scalars(select(JobSource)).all()}
-    return [_serialize_source(name, db_sources.get(name)) for name in STATIC_SOURCE_CATALOG]
+    return [_serialize_source(session, name, db_sources.get(name)) for name in STATIC_SOURCE_CATALOG]
 
 
 @router.patch("/{source_name}", responses={
@@ -251,6 +260,7 @@ def update_source(
 ) -> SourceResponse:
     """Update source capability status and rate limit in database."""
     source = _get_or_create_source(session, source_name)
+    session.refresh(source, with_for_update=True)
 
     if payload.terms_reviewed_at is not None:
         source.terms_reviewed_at = payload.terms_reviewed_at
@@ -281,8 +291,10 @@ def update_source(
         else:
             source.is_enabled = False
 
+    if session.is_modified(source):
+        advance_read_revisions(session, provider=source_name)
     session.commit()
-    return _serialize_source(source_name, source)
+    return _serialize_source(session, source_name, source)
 
 
 @router.get("/{source_name}/subscriptions", responses={404: SOURCE_NOT_FOUND, 409: SOURCE_SUPPORTS_NO_BOARDS})
@@ -297,7 +309,7 @@ def list_source_subscriptions(
         .where(EmployerSubscription.source_name == source_name)
         .order_by(EmployerSubscription.employer_handle)
     )
-    return [_serialize_subscription(subscription, checkpoint) for subscription, checkpoint in rows]
+    return [_serialize_subscription(session, subscription, checkpoint) for subscription, checkpoint in rows]
 
 
 @router.post("/{source_name}/subscriptions", status_code=201, responses={
@@ -328,7 +340,7 @@ def add_source_subscription(
             raise HTTPException(status_code=409, detail="SUBSCRIPTION_ALREADY_EXISTS") from None
         raise
     session.commit()
-    return _serialize_subscription(subscription, session.get(DiscoveryCheckpoint, subscription.id))
+    return _serialize_subscription(session, subscription, session.get(DiscoveryCheckpoint, subscription.id))
 
 
 @router.patch("/{source_name}/subscriptions/{subscription_id}", responses={
@@ -346,9 +358,22 @@ def update_source_subscription(
     subscription = session.get(EmployerSubscription, subscription_id)
     if subscription is None or subscription.source_name != source_name:
         raise HTTPException(status_code=404, detail="SUBSCRIPTION_NOT_FOUND")
-    subscription = set_employer_subscription_enabled(session, subscription_id, payload.is_enabled)
+    if payload.operation is None:
+        subscription = set_employer_subscription_enabled(session, subscription_id, payload.is_enabled)
+        advance_read_revisions(session, subscription_id=subscription.id)
+    else:
+        scope = public_read_scope(source_name, subscription.employer_handle, Operation(payload.operation))
+        if scope is None:
+            raise HTTPException(status_code=409, detail="SOURCE_OPERATION_NOT_ALLOWED")
+        session.get(JobSource, source_name, with_for_update=True, populate_existing=True)
+        session.refresh(subscription, with_for_update=True)
+        try:
+            source, _ = verify_source_authorization_gate(session, source_name, subscription.id)
+            record_read_permission(session, source, subscription, scope, _get_db_wall_clock(session), enabled=payload.is_enabled)
+        except JobDiscoveryError as exc:
+            raise HTTPException(status_code=409, detail=exc.code) from None
     session.commit()
-    return _serialize_subscription(subscription, session.get(DiscoveryCheckpoint, subscription_id))
+    return _serialize_subscription(session, subscription, session.get(DiscoveryCheckpoint, subscription_id))
 
 @router.post("/{source_name}/sync", responses={
     404: error_response("SOURCE_NOT_FOUND or SUBSCRIPTION_NOT_FOUND for this source."),
@@ -427,6 +452,9 @@ def sync_source(
             "RATE_LIMIT_EXCEEDED": 429,
             "LEASE_ACTIVE": 409,
             BOARD_NOT_ALLOWED: 409,
+            "SOURCE_OPERATION_NOT_ALLOWED": 409,
+            "SOURCE_OPERATION_REVOKED": 409,
+            "SOURCE_OPERATION_EXPIRED": 409,
             "SOURCE_RATE_STATE_UNAVAILABLE": 503,
         }.get(result.error_code, 502)
         headers = (

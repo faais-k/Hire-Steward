@@ -101,10 +101,18 @@ There is no multipart route, raw-file download, reprocess/extraction task, verif
 - `GET /api/v1/runs/{run_id}`
 - `GET /api/v1/sources/{source_id}/health`
 
+### Installed Stage 1 capability projections
+
+`GET /api/v1/sources` adds `capabilities[]`. `GET /api/v1/sources/{source_name}/subscriptions` also returns the array with the exact board and bound endpoint. Each entry identifies `operation`, `principal`, `channel`, `tier`, `state`, and `reason`. Installed public reads include `region`, `tenant`, `contract_version`, `endpoint`, `method: GET`, and the review dates when known. A catalogue entry grants no outbound authority. The existing source, subscription and operator configuration must all permit an operation when it runs.
+
+`PATCH /api/v1/sources/{source_name}/subscriptions/{subscription_id}` accepts the existing `{ "is_enabled": false }` board control. With an `operation` of `DISCOVER_LIST` or `READ_QUESTIONS`, it changes the named read only. Greenhouse is the sole installed `READ_QUESTIONS` contract. The route requires the existing same-origin guard and returns 409 for an unsupported or unapproved scope. Submission operations are rejected by the request schema. Discovery and Greenhouse previews can return 409 with `SOURCE_OPERATION_NOT_ALLOWED`, `SOURCE_OPERATION_REVOKED` or `SOURCE_OPERATION_EXPIRED` and never treat a denied response as a completed page.
+
+Job detail's `job_identity` carries `canonical_job_id`, `state` and `reason`, plus the exact provider identity when verified. For a possible alias it may report a related local posting ID whose exact provider identity matches the link. States are `UNRESOLVED`, `POSSIBLE`, `VERIFIED` and `REJECTED`. `VERIFIED` describes identity provenance. Posting liveness and the freshness required for a question preview are checked separately. Every candidate-supplied reference remains review evidence.
+
 ### Jobs and assessment
 
 - `GET /api/v1/jobs` — filters for status, score band, confidence, location, salary, sponsorship, source and recency.
-- `GET /api/v1/jobs/{job_id}` — normalized job plus current snapshot/source links.
+- `GET /api/v1/jobs/{job_id}` — normalized job plus current snapshot, source links, `job_identity` and `capabilities`. Use the local posting UUID. A native identifier shared by multiple observations returns `409 POSTING_ID_AMBIGUOUS`.
 - `GET /api/v1/jobs/{job_id}/snapshots`
 - `POST /api/v1/jobs/{job_id}/assess` — async assessment task.
 - `GET /api/v1/jobs/{job_id}/assessment`

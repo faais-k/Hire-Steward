@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
+import { SourceCapabilityList } from '../components/SourceCapabilityList';
 import type { SourceAction, SourceConnectorConfig, SourceSubscription } from '../types';
 
 const actionLabels: Record<SourceAction, string> = {
@@ -19,6 +20,9 @@ const SOURCE_ERRORS: Record<string, string> = {
   SOURCE_POLL_INTERVAL_ACTIVE: 'This board was recently synced. Wait for the configured polling interval.',
   SOURCE_BOARD_NOT_ALLOWED: 'This employer board is outside the operator’s live discovery allowlist.',
   SOURCE_SYNC_IN_PROGRESS: 'Another sync for this source is already running.',
+  SOURCE_OPERATION_REVOKED: 'Permission was revoked for this operation.',
+  SOURCE_OPERATION_EXPIRED: 'This operation’s permission has expired.',
+  SOURCE_OPERATION_NOT_ALLOWED: 'The recorded permission does not match this operation.',
   SOURCE_TERMS_REVIEW_STALE: 'Review the source terms before syncing again.',
   SUBSCRIPTION_ALREADY_EXISTS: 'This employer board is already configured.',
 };
@@ -97,6 +101,7 @@ export const SourcesView: React.FC<{ onDiscoveryChanged?: () => Promise<void> }>
         } : {}),
       });
       setSources((existing) => existing.map((source) => source.source_name === updated.source_name ? updated : source));
+      setBoards(await api.getSourceSubscriptions(connector.source_name));
       setRecordReview(false);
       setFeedback({ text: 'Source settings saved.', error: false });
     }, 'Could not save source settings.');
@@ -149,11 +154,12 @@ export const SourcesView: React.FC<{ onDiscoveryChanged?: () => Promise<void> }>
           </button>
         </div>
         {feedback && <div className="alert" role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
+        {!loading && !feedback && sources.length === 0 && <p>No sources are available.</p>}
         {sources.map((source) => (
           <div className="section-card" key={source.source_name}>
             <h2>{source.display_name}</h2>
             <p>{source.notes}</p>
-            {!!source.supported_actions?.length && (
+            {source.capabilities?.length ? <SourceCapabilityList items={source.capabilities} /> : !!source.supported_actions?.length && (
               <ul aria-label="Supported actions">
                 {source.supported_actions.map(action => <li key={action}>{actionLabels[action]}</li>)}
               </ul>
@@ -232,13 +238,15 @@ export const SourcesView: React.FC<{ onDiscoveryChanged?: () => Promise<void> }>
                     {board.last_successful_run_at && ` · Last synced ${new Date(board.last_successful_run_at).toLocaleString()}`}
                   </p>
                   {connector.live_fetching_enabled && !board.live_board_allowed && <p>Live sync requires operator permission for this board.</p>}
+                  {!!board.capabilities?.length && <SourceCapabilityList items={board.capabilities} />}
                   <button type="button" className="btn-secondary" disabled={busy} onClick={() => toggleBoard(board)}>
                     {board.is_enabled ? 'Disable board' : 'Enable board'}
                   </button>
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={busy || !board.is_enabled || !connector.live_fetching_enabled || !board.live_board_allowed || Boolean(board.circuit_breaker_reason)}
+                    disabled={busy || !board.is_enabled || !connector.live_fetching_enabled || !board.live_board_allowed || Boolean(board.circuit_breaker_reason)
+                      || Boolean(board.capabilities?.some(item => item.operation === 'DISCOVER_LIST' && item.state !== 'AVAILABLE'))}
                     onClick={() => syncBoard(board)}
                   >
                     Sync board

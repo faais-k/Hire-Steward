@@ -38,7 +38,7 @@ def _job(**overrides):
 
 
 class _Budget:
-    def claim(self):
+    def claim(self, scope):
         pass
 
     def pause(self, wait_seconds):

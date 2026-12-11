@@ -15,7 +15,7 @@ from backend.app.domain.job_posting import SourceNotApprovedError
 
 
 class _UnusedBudget:
-    def claim(self):
+    def claim(self, scope):
         pytest.fail("A denied board used the source request budget")
 
     def pause(self, wait_seconds):
