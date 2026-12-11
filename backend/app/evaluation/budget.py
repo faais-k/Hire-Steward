@@ -37,6 +37,12 @@ class ModelPricing(BaseModel):
 
 
 DEFAULT_PRICING_TABLE: dict[str, ModelPricing] = {
+    "openai/gpt-oss-20b": ModelPricing(
+        model_alias="openai/gpt-oss-20b",
+        input_rate_per_million=0.17,
+        output_rate_per_million=0.36,
+        injected_overhead_tokens=512,
+    ),
     "claude-sonnet-5-5": ModelPricing(
         model_alias="claude-sonnet-5-5",
         input_rate_per_million=2.00,
@@ -45,7 +51,7 @@ DEFAULT_PRICING_TABLE: dict[str, ModelPricing] = {
     ),
     "gpt-6.1-sol": ModelPricing(
         model_alias="gpt-6.1-sol",
-        input_rate_per_million=2.50,
+        input_rate_per_million=2.00,
         output_rate_per_million=10.00,
         injected_overhead_tokens=0,
     ),
@@ -72,6 +78,12 @@ DEFAULT_PRICING_TABLE: dict[str, ModelPricing] = {
         input_rate_per_million=0.10,
         output_rate_per_million=0.40,
         injected_overhead_tokens=0,
+    ),
+    "gemini-3.6-flash": ModelPricing(
+        model_alias="gemini-3.6-flash",
+        # Use the announced standard rate rather than assuming the December promotion.
+        input_rate_per_million=1.50,
+        output_rate_per_million=7.50,
     ),
     "gemini-1.5-pro": ModelPricing(
         model_alias="gemini-1.5-pro",

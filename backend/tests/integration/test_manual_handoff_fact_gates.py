@@ -1,8 +1,9 @@
 """Mounted checks for evidence cited by an approved manual handoff packet."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy import delete, select
 
@@ -10,10 +11,15 @@ from backend.app.db.models import (
     CandidateDocumentVersion,
     CandidateFact,
     CandidateFactEvidence,
+    DiscoveryRun,
+    EmployerSubscription,
+    GmailDispatch,
     JobPosting,
     JobPostingSnapshot,
     SubmissionPlanModel,
+    TrackedApplication,
 )
+from backend.app.domain.public_job_observation import public_job_digest
 from backend.tests.integration.test_data_preservation_operational_acceptance import IsolatedInstance, local_headers
 from backend.tests.integration.test_simulation_replay_invalidation_http_regression import _setup_approved_application
 
@@ -75,6 +81,87 @@ def test_handoff_uses_the_current_snapshot_for_the_employer_destination(armed_ha
     assert handoff["job_title"] == packet["job_title"]
     assert handoff["handoff_plan_id"] == plan_id
     assert handoff["review_required"] is False
+
+
+@pytest.mark.parametrize("change", [
+    "unchanged", "unwitnessed", "alternate", "tracking_query", "stale", "stale_page_in_resumed_run",
+    "no_board_permission",
+    "revoked_approval", "pending_dispatch",
+])
+def test_ashby_application_link_requires_current_observation_and_exact_approved_packet(
+    ashby_handoff, monkeypatch, change,
+):
+    instance, application_path, plan_id = ashby_handoff
+    with instance.factory.begin() as session:
+        plan = session.get(SubmissionPlanModel, plan_id)
+        posting = session.get(JobPosting, plan.job_posting_id)
+        snapshot = session.scalar(select(JobPostingSnapshot).where(
+            JobPostingSnapshot.posting_id == posting.id,
+            JobPostingSnapshot.source_raw_hash == posting.current_raw_hash,
+        ))
+        subscription = session.get(EmployerSubscription, posting.subscription_id)
+        run = session.get(DiscoveryRun, posting.last_seen_run_id)
+        run.finished_at = datetime.now(timezone.utc) - (
+            timedelta(hours=25) if change == "stale" else timedelta(seconds=1)
+        )
+        if change == "stale_page_in_resumed_run":
+            run.finished_at = datetime.now(timezone.utc) - timedelta(hours=2)
+            posting.last_observed_at = run.finished_at - timedelta(hours=23)
+        posting_url = snapshot.canonical_url
+        exact_form = f"{posting_url}/application"
+        snapshot.apply_url = exact_form
+        posting.public_snapshot_observation = {
+            "run_id": run.id,
+            "digest": public_job_digest(
+                source=subscription.source_name, board=subscription.employer_handle, posting_id=posting.posting_id,
+                raw_hash=snapshot.source_raw_hash, title=snapshot.title, description=snapshot.description_plain,
+                lists=snapshot.lists_json, canonical_url=snapshot.canonical_url, additional_plain=snapshot.additional_plain,
+            ),
+            **({} if change == "unwitnessed" else {"ashby_application_url": exact_form}),
+        }
+        if change == "alternate":
+            snapshot.apply_url = f"https://jobs.ashbyhq.com/{subscription.employer_handle}/{uuid4()}/application"
+        if change == "tracking_query":
+            snapshot.apply_url = f"{exact_form}?utm_source=fixture"
+            posting.public_snapshot_observation = {
+                **posting.public_snapshot_observation, "ashby_application_url": snapshot.apply_url,
+            }
+        if change == "revoked_approval":
+            app = session.get(TrackedApplication, plan.application_id)
+            app.approved_submission_plan_id = None
+        if change == "pending_dispatch":
+            session.add(GmailDispatch(
+                id=str(uuid4()), posting_id=posting.id, plan_id=plan_id, recipient="fixture@example.test",
+                subject="Fixture", message_sha256="1" * 64, body_sha256="2" * 64, attachment_sha256="3" * 64,
+                status="CONFIRMATION_UNKNOWN",
+            ))
+        if change == "no_board_permission":
+            monkeypatch.delenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", raising=False)
+        else:
+            monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", f"ashby/{subscription.employer_handle}")
+
+    def unexpected_request(_request):
+        pytest.fail("Reading a handoff packet must not contact the employer.")
+
+    instance.app.state.discovery_transport = httpx.MockTransport(unexpected_request)
+    response = instance.client.get(f"{application_path}/handoff", headers=local_headers())
+    assert response.status_code == 200, response.text
+    handoff = response.json()
+    if change == "unchanged":
+        assert handoff["destination_url"] == exact_form
+        assert handoff["handoff_plan_id"] == plan_id
+    else:
+        assert handoff["destination_url"] in (None, posting_url)
+
+
+@pytest.fixture
+def ashby_handoff():
+    instance = IsolatedInstance("ashby_candidate_handoff")
+    try:
+        _, application_id, plan_id = _setup_approved_application(instance)
+        yield instance, f"/api/v1/applications/{application_id}", plan_id
+    finally:
+        instance.cleanup()
 
 
 @pytest.mark.parametrize("drift", ["MISSING_SNAPSHOT", "CHANGED_SNAPSHOT"])
@@ -188,6 +275,20 @@ def test_history_only_record_rejects_missing_dates_and_mixed_confirmation_modes(
     }, headers=local_headers())
     assert response.status_code == 422
 
+
+@pytest.mark.parametrize("history_only", [True, False])
+def test_confirm_submission_rejects_a_future_timestamp(armed_handoff, history_only):
+    instance, application_path, plan_id, _, packet = armed_handoff
+    confirmation = instance.client.post(f"{application_path}/confirm-submission", json={
+        "applied_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        "expected_version": packet["application_version"],
+        **({"record_without_materials": True} if history_only else {"handoff_plan_id": plan_id}),
+    }, headers=local_headers())
+
+    assert confirmation.status_code == 422
+    current = instance.client.get(application_path, headers=local_headers()).json()
+    assert current["applied_at"] is None
+    assert current["version"] == packet["application_version"]
 
 
 def test_current_handoff_records_the_exact_frozen_material(armed_handoff):

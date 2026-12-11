@@ -73,6 +73,7 @@ from backend.app.domain.candidate_profile import ProfileUpdateRequest, calculate
 from backend.app.domain.candidate_evidence import (
     CandidateEvidenceError,
     FactVerificationState,
+    GITHUB_EVIDENCE_IMPORT_EVENT,
     canonical_json_and_hash,
     storage_key_for_hash,
 )
@@ -431,6 +432,14 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
                 "currency": comp_pref.currency,
                 "period": comp_pref.period,
                 "version": comp_pref.version,
+                "remote_compensation_floor_inr_monthly": (
+                    str(comp_pref.remote_compensation_floor_inr_monthly)
+                    if comp_pref.remote_compensation_floor_inr_monthly is not None else None
+                ),
+                "onsite_hybrid_compensation_floor_inr_monthly": (
+                    str(comp_pref.onsite_hybrid_compensation_floor_inr_monthly)
+                    if comp_pref.onsite_hybrid_compensation_floor_inr_monthly is not None else None
+                ),
                 "updated_at": comp_pref.updated_at.isoformat() if comp_pref.updated_at else None,
             })
 
@@ -705,6 +714,7 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
             "created_at": a.created_at.isoformat() if a.created_at else None,
         }
         for a in audit_rows
+        if a.event_type != GITHUB_EVIDENCE_IMPORT_EVENT
     ]
 
     bundle_body: dict[str, Any] = {
@@ -1271,6 +1281,7 @@ def commit_import_dataset(
                             existing_posting.version = p.get("version", existing_posting.version)
                             existing_posting.last_observed_at = _parse_dt(p.get("last_observed_at")) or existing_posting.last_observed_at
                             existing_posting.last_seen_run_id = p.get("last_seen_run_id", existing_posting.last_seen_run_id)
+                            existing_posting.public_snapshot_observation = None
                             restored_counts["job_postings"] += 1
                     else:
                         new_posting = JobPosting(
@@ -1347,21 +1358,29 @@ def commit_import_dataset(
                 incoming_comp = bundle.get("compensation_preferences") or []
                 if incoming_comp and isinstance(incoming_comp, list):
                     pref_data = incoming_comp[0]
+                    amount = _parse_dec(pref_data.get("amount"))
+                    remote = _parse_dec(pref_data.get("remote_compensation_floor_inr_monthly"))
+                    onsite_hybrid = _parse_dec(pref_data.get("onsite_hybrid_compensation_floor_inr_monthly"))
                     existing_cp = existing_row(CompensationPreference, 1)
                     if existing_cp is not None:
                         if overwrite_existing:
-                            existing_cp.amount = _parse_dec(pref_data.get("amount")) or existing_cp.amount
+                            if amount is not None:
+                                existing_cp.amount = amount
                             existing_cp.currency = pref_data.get("currency", existing_cp.currency)
                             existing_cp.period = pref_data.get("period", existing_cp.period)
                             existing_cp.version = pref_data.get("version", existing_cp.version)
+                            existing_cp.remote_compensation_floor_inr_monthly = remote
+                            existing_cp.onsite_hybrid_compensation_floor_inr_monthly = onsite_hybrid
                             restored_counts["compensation_preferences"] = 1
                     else:
                         new_cp = CompensationPreference(
                             id=1,
-                            amount=_parse_dec(pref_data.get("amount")) or Decimal("0.00"),
+                            amount=amount if amount is not None else Decimal("0.00"),
                             currency=pref_data.get("currency", "INR"),
                             period=pref_data.get("period", "YEAR"),
                             version=pref_data.get("version", 1),
+                            remote_compensation_floor_inr_monthly=remote,
+                            onsite_hybrid_compensation_floor_inr_monthly=onsite_hybrid,
                         )
                         session.add(new_cp)
                         restored_counts["compensation_preferences"] = 1
@@ -1911,6 +1930,9 @@ def commit_import_dataset(
                     if not isinstance(ev_data, dict) or not ev_data.get("id"):
                         continue
                     existing_ev = existing_row(AuditEvent, ev_data["id"])
+                    if (ev_data.get("event_type") == GITHUB_EVIDENCE_IMPORT_EVENT
+                            or existing_ev is not None and existing_ev.event_type == GITHUB_EVIDENCE_IMPORT_EVENT):
+                        continue
                     if existing_ev is not None:
                         if overwrite_existing:
                             existing_ev.event_type = ev_data.get("event_type", existing_ev.event_type)

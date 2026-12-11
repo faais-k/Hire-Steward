@@ -6,6 +6,7 @@ import io
 import zipfile
 import zlib
 import pytest
+from reportlab.pdfgen.canvas import Canvas
 
 from backend.app.services.document_parser import (
     DocumentParserError,
@@ -127,6 +128,45 @@ def test_parse_pdf_synthetic() -> None:
     assert "Jane Doe Resume" in res.raw_text
 
 
+def test_pdf_literal_octal_overflow_preserves_exact_provenance() -> None:
+    output = io.BytesIO()
+    document = Canvas(output, pageCompression=0, invariant=1)
+    document.addLiteral(r"BT /F1 12 Tf 72 720 Td (Synthetic Caf\351) Tj ET")
+    document.showPage()
+    document.addLiteral(r"BT /F1 12 Tf 72 720 Td (\501lpha experience) Tj ET")
+    document.save()
+
+    parsed = parse_document_file("synthetic.pdf", output.getvalue())
+
+    assert parsed.raw_text == "Synthetic Café\n\nAlpha experience"
+    artifact = parsed.raw_text.encode("utf-8")
+    for section in parsed.sections:
+        assert parsed.raw_text[section.start_char:section.end_char] == section.text
+        assert artifact[section.byte_start:section.byte_end] == section.text.encode("utf-8")
+
+
+def test_pdf_v1_reproduces_visible_text_and_citation_offsets() -> None:
+    output = io.BytesIO()
+    document = Canvas(output, pageCompression=0, invariant=1)
+    document.drawString(72, 720, "Café experience")
+    document.showPage()
+    document.drawString(72, 720, "Portfolio https://example.com/visible")
+    document.linkURL("https://example.com/annotation", (72, 720, 300, 735))
+    document.save()
+    pdf_bytes = output.getvalue()
+
+    parsed = parse_document_file("portfolio.pdf", pdf_bytes, extractor_version="hire-steward-doc-parser-v1")
+
+    assert parsed == parse_document_file("portfolio.pdf", pdf_bytes)
+    assert parsed.raw_text == "Café experience\n\nPortfolio https://example.com/visible"
+    assert parsed.metadata == {"format": "pdf"}
+    first, second = parsed.sections
+    assert (first.start_char, first.end_char, first.byte_start, first.byte_end) == (0, 15, 0, 16)
+    assert (second.start_char, second.byte_start) == (17, 18)
+    artifact = parsed.raw_text.encode("utf-8")
+    assert artifact[second.byte_start:second.byte_end].decode("utf-8") == second.text
+
+
 def test_document_parser_size_limit() -> None:
     huge_bytes = b"A" * (MAX_DOCUMENT_SIZE_BYTES + 1024)
     with pytest.raises(DocumentParserError) as exc_info:
@@ -188,23 +228,14 @@ def test_pdf_combined_multi_stream_decompression_bomb():
     assert exc_info.value.code == "DECOMPRESSION_BOMB_DETECTED"
 
 
-def test_pdf_encrypted_rejection():
-    """Verify that encrypted PDFs are detected and rejected without fabricating text."""
-    encrypted_pdf = (
-        b"%PDF-1.7\n"
-        b"1 0 obj\n"
-        b"<< /Type /Catalog /Pages 2 0 R >>\n"
-        b"endobj\n"
-        b"3 0 obj\n"
-        b"<< /Filter /Standard /V 4 /R 4 /P -1024 /Encrypt 4 0 R >>\n"
-        b"endobj\n"
-        b"trailer\n"
-        b"<< /Root 1 0 R /Encrypt 3 0 R >>\n"
-        b"%%EOF"
-    )
+def test_pdf_encrypted_rejection() -> None:
+    output = io.BytesIO()
+    document = Canvas(output, invariant=1, encrypt="test-password")
+    document.drawString(72, 720, "Synthetic protected resume")
+    document.save()
 
     with pytest.raises(DocumentParserError) as exc_info:
-        parse_document_file("protected.pdf", encrypted_pdf)
+        parse_document_file("protected.pdf", output.getvalue())
     assert exc_info.value.code == "ENCRYPTED_PDF_UNSUPPORTED"
 
 

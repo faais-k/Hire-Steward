@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, StrictStr
+from pydantic import BaseModel, StrictInt, StrictStr
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
@@ -38,7 +38,7 @@ class UserSettingsUpdateRequest(BaseModel):
     sponsorship_requirement: str | None = None
     visa_sponsorship_required: str | bool | None = None
     same_company_cooldown_days: int | None = None
-    daily_application_cap: int | None = None
+    daily_application_cap: StrictInt | None = None
     auto_tailor_resume: bool | None = None
     auto_tailor_enabled: bool | None = None
     dry_run_simulation_mode: bool | None = None
@@ -49,6 +49,8 @@ class UserSettingsUpdateRequest(BaseModel):
     ai_budget_cap_usd: float | None = None
     allow_broadened_roles: bool | None = None
     minimum_compensation: SettingsCompensationUpdate | None = None
+    remote_compensation_floor_inr_monthly: StrictStr | None = None
+    onsite_hybrid_compensation_floor_inr_monthly: StrictStr | None = None
 
 
 class UserSettingsResponse(BaseModel):
@@ -57,13 +59,15 @@ class UserSettingsResponse(BaseModel):
     workplace_arrangements: list[str]
     sponsorship_requirement: str
     same_company_cooldown_days: int
-    daily_application_cap: int
+    daily_application_cap: int | None
     auto_tailor_resume: bool
     dry_run_simulation_mode: bool
     ai_provider_mode: str
     ai_budget_limit_usd: float
     allow_broadened_roles: bool
     minimum_compensation: CompensationPreferenceView
+    remote_compensation_floor_inr_monthly: str | None
+    onsite_hybrid_compensation_floor_inr_monthly: str | None
     visa_sponsorship_required: str
     auto_tailor_enabled: bool
     simulation_mode: bool
@@ -85,6 +89,8 @@ def _enrich_settings_response(settings_dict: dict[str, Any]) -> dict[str, Any]:
 def _normalize_settings_payload(payload: UserSettingsUpdateRequest) -> dict[str, Any]:
     """Map alias field names to canonical domain settings keys."""
     raw = {k: v for k, v in payload.model_dump().items() if v is not None}
+    if "daily_application_cap" in payload.model_fields_set:
+        raw["daily_application_cap"] = payload.daily_application_cap
     updates: dict[str, Any] = {}
 
     # Map aliases
@@ -119,6 +125,9 @@ def _normalize_settings_payload(payload: UserSettingsUpdateRequest) -> dict[str,
 
     # Add remaining direct fields
     updates.update(raw)
+    for name in ("remote_compensation_floor_inr_monthly", "onsite_hybrid_compensation_floor_inr_monthly"):
+        if name in raw:
+            updates[name] = parse_money_string(raw[name])
     if payload.minimum_compensation is not None:
         amount = payload.minimum_compensation.amount
         if amount.startswith("-"):

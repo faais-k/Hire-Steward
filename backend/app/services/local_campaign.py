@@ -1,0 +1,487 @@
+"""Discover and prepare bounded local campaign candidates using the durable queue."""
+
+from dataclasses import replace
+from datetime import date, datetime
+import os
+from typing import Any, Literal, cast, overload
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from backend.app.adapters.source_registry import is_live_discovery_enabled
+from backend.app.db.models import (
+    BackgroundTask, BrowserDispatch, CampaignCandidate, CandidateFact, EmployerSubscription, GmailDispatch,
+    JobPosting, JobPostingSnapshot, LeverDispatch, LocalCampaign, SubmissionPlanModel,
+    TrackedApplication, UserSettingsModel,
+)
+from backend.app.domain.application_preparation import build_application_draft
+from backend.app.domain.candidate_evidence import FactVerificationState
+from backend.app.domain.job_matching import CandidateEvidenceItem, FitTier
+from backend.app.domain.job_posting import JobDiscoveryError
+from backend.app.domain.local_campaign import (
+    CampaignDispatchSummary, CampaignPacketValidation, CampaignStage, has_unpaid_indicator, targeting_issue,
+)
+from backend.app.domain.user_settings import UserSettings
+from backend.app.services.application_preparation import freeze_submission_packet
+from backend.app.services.audit import record_audit_event
+from backend.app.services.background_worker import enqueue_task
+from backend.app.services.candidate_evidence import facts_with_active_sources
+from backend.app.services.job_matching import evaluate_snapshot_match, load_candidate_evidence
+from backend.app.services.preferences import get_minimum_compensation
+from backend.app.services.simulation_service import (
+    SimulationError, load_authorized_packet, load_frozen_packet, verify_recorded_review,
+)
+from backend.app.services.submission_eligibility import (
+    EligibilityDecision, evaluate_compensation_eligibility, evaluate_same_company_cooldown,
+)
+
+TASK_TYPE = "LOCAL_CAMPAIGN"
+TASK_KEY_PREFIX = "hire-steward:local-campaign:"
+SCAN_KEY_PREFIX = f"{TASK_KEY_PREFIX}scan:"
+CAMPAIGN_TIMEZONE = ZoneInfo("Asia/Kolkata")
+CAMPAIGN_SCHEDULE_HOUR = 23
+VERIFIED_STATES = (FactVerificationState.USER_VERIFIED.value, FactVerificationState.DOCUMENT_SUPPORTED.value)
+PENDING_STAGES = (CampaignStage.DISCOVERED, CampaignStage.MATCHED, CampaignStage.POLICY_CHECKED)
+STAGE_FOR_TASK = {"MATCH": CampaignStage.DISCOVERED, "POLICY": CampaignStage.MATCHED, "PREPARE": CampaignStage.POLICY_CHECKED}
+AdvanceTask = Literal["MATCH", "POLICY", "PREPARE"]
+
+
+class CampaignError(Exception):
+    """Local campaign operation rejected with a stable reason code."""
+
+
+def get_campaign(
+    session: Session, *, lock: Literal["shared", "exclusive"] | None = None,
+) -> LocalCampaign:
+    lock_options = {"read": lock == "shared"} if lock is not None else None
+    campaign = session.get(LocalCampaign, "default", with_for_update=lock_options, populate_existing=True)
+    if campaign is None:
+        raise CampaignError("CAMPAIGN_NOT_INITIALIZED")
+    return campaign
+
+
+def configure_campaign(
+    session: Session,
+    *,
+    expected_revision: int,
+    enabled: bool | None = None,
+    scheduled: bool | None = None,
+    candidate_limit: int | None = None,
+) -> LocalCampaign:
+    campaign = get_campaign(session, lock="exclusive")
+    if campaign.revision != expected_revision:
+        raise CampaignError("CAMPAIGN_SETTINGS_CHANGED")
+    if candidate_limit is not None and not 1 <= candidate_limit <= 100:
+        raise CampaignError("CAMPAIGN_CANDIDATE_LIMIT_INVALID")
+    next_enabled = campaign.enabled if enabled is None else enabled
+    next_scheduled = (campaign.scheduled if scheduled is None else scheduled) if next_enabled else False
+    if scheduled is True and not next_enabled:
+        raise CampaignError("CAMPAIGN_DISABLED")
+    next_limit = campaign.candidate_limit if candidate_limit is None else candidate_limit
+    if (next_enabled, next_scheduled, next_limit) == (campaign.enabled, campaign.scheduled, campaign.candidate_limit):
+        return campaign
+
+    session.execute(
+        update(CampaignCandidate)
+        .where(
+            CampaignCandidate.campaign_revision == campaign.revision,
+            CampaignCandidate.stage.in_(PENDING_STAGES),
+        )
+        .values(stage=CampaignStage.STOPPED, reason_code="CAMPAIGN_SETTINGS_CHANGED")
+    )
+    campaign.enabled = next_enabled
+    campaign.scheduled = next_scheduled
+    campaign.candidate_limit = next_limit
+    campaign.revision += 1
+    record_audit_event(session, "LOCAL_CAMPAIGN_CONFIGURED", "LOCAL_CAMPAIGN", campaign.id, {
+        "enabled": campaign.enabled,
+        "scheduled": campaign.scheduled,
+        "candidate_limit": campaign.candidate_limit,
+        "revision": campaign.revision,
+    })
+    return campaign
+
+
+@overload
+def enqueue_campaign_scan(
+    session: Session, *, local_date: date | None = None, scheduled: Literal[False] = False,
+) -> tuple[BackgroundTask, bool]: ...
+
+
+@overload
+def enqueue_campaign_scan(
+    session: Session, *, local_date: date | None = None, scheduled: Literal[True],
+) -> tuple[BackgroundTask, bool] | None: ...
+
+
+def enqueue_campaign_scan(
+    session: Session, *, local_date: date | None = None, scheduled: bool = False,
+) -> tuple[BackgroundTask, bool] | None:
+    campaign = get_campaign(session, lock="exclusive")
+    if scheduled and not campaign.scheduled:
+        return None
+    if not campaign.enabled:
+        raise CampaignError("CAMPAIGN_DISABLED")
+    day = local_date or datetime.now(CAMPAIGN_TIMEZONE).date()
+    if is_live_discovery_enabled():
+        return enqueue_task(
+            session, "DISCOVERY_POLL", {"campaign_revision": campaign.revision, "campaign_day": day.isoformat()},
+            priority=80, idempotency_key=f"{SCAN_KEY_PREFIX}{day.isoformat()}", revive_existing=False,
+        )
+    return enqueue_task(
+        session, TASK_TYPE,
+        {"step": "DISCOVER", "revision": campaign.revision},
+        priority=80,
+        idempotency_key=f"{SCAN_KEY_PREFIX}{day.isoformat()}",
+        revive_existing=False,
+    )
+
+
+def campaign_poll_is_current(session: Session, revision: object) -> bool:
+    campaign = get_campaign(session)
+    return campaign.enabled and type(revision) is int and campaign.revision == revision
+
+
+def validate_campaign_discovery_request(session: Session, *, revision: int) -> None:
+    campaign = get_campaign(session, lock="shared")
+    if not campaign.enabled or campaign.revision != revision:
+        raise JobDiscoveryError("Campaign permission changed before discovery.", "CAMPAIGN_SETTINGS_CHANGED")
+
+
+def enqueue_discovered_campaign_scan(session: Session, revision: int, local_day: date) -> BackgroundTask | None:
+    """Bind the follow-on scan to this campaign revision and the worker settlement."""
+    campaign = get_campaign(session, lock="shared")
+    if not campaign.enabled or campaign.revision != revision:
+        return None
+    task, _ = enqueue_task(
+        session, TASK_TYPE, {"step": "DISCOVER", "revision": revision}, priority=80,
+        idempotency_key=f"{SCAN_KEY_PREFIX}{local_day.isoformat()}:stored", revive_existing=False,
+    )
+    return task
+
+
+def _enqueue_step(session: Session, candidate: CampaignCandidate, step: AdvanceTask) -> None:
+    enqueue_task(
+        session, TASK_TYPE,
+        {"step": step, "revision": candidate.campaign_revision, "candidate_id": candidate.id},
+        priority=80,
+        idempotency_key=f"{TASK_KEY_PREFIX}{candidate.id}:{step.lower()}",
+        revive_existing=False,
+    )
+
+
+def _discover(session: Session, campaign: LocalCampaign) -> dict[str, Any]:
+    already_seen = select(CampaignCandidate.id).where(
+        CampaignCandidate.campaign_revision == campaign.revision,
+        CampaignCandidate.posting_id == JobPosting.id,
+        CampaignCandidate.snapshot_id == JobPostingSnapshot.id,
+    ).exists()
+    records = session.execute(
+        select(JobPosting.id, JobPostingSnapshot.id)
+        .join(JobPostingSnapshot, (JobPostingSnapshot.posting_id == JobPosting.id)
+              & (JobPostingSnapshot.source_raw_hash == JobPosting.current_raw_hash))
+        .where(JobPosting.lifecycle_status == "ACTIVE", ~already_seen)
+        .order_by(JobPosting.last_observed_at.desc(), JobPosting.id)
+        .limit(campaign.candidate_limit)
+    )
+    count = 0
+    for posting_id, snapshot_id in records:
+        candidate = CampaignCandidate(
+            id=str(uuid4()), campaign_revision=campaign.revision, posting_id=posting_id,
+            snapshot_id=snapshot_id, stage=CampaignStage.DISCOVERED,
+        )
+        session.add(candidate)
+        _enqueue_step(session, candidate, "MATCH")
+        count += 1
+    return {"status": "DISCOVERED", "candidate_count": count}
+
+
+def _current_snapshot(
+    session: Session, candidate: CampaignCandidate, *, lock: bool = False,
+) -> tuple[JobPosting, JobPostingSnapshot] | None:
+    query = (
+        select(JobPosting, JobPostingSnapshot)
+        .join(JobPostingSnapshot, JobPostingSnapshot.posting_id == JobPosting.id)
+        .where(
+            JobPosting.id == candidate.posting_id,
+            JobPosting.lifecycle_status == "ACTIVE",
+            JobPostingSnapshot.id == candidate.snapshot_id,
+            JobPostingSnapshot.source_raw_hash == JobPosting.current_raw_hash,
+        )
+    )
+    if lock:
+        query = query.with_for_update(of=JobPosting, read=True).execution_options(populate_existing=True)
+    found = session.execute(query).one_or_none()
+    return (found[0], found[1]) if found is not None else None
+
+
+def _verified_evidence(
+    session: Session, *, fact_ids: list[str] | None = None, lock: bool = False,
+) -> list[CandidateEvidenceItem]:
+    query = select(CandidateFact.id).where(CandidateFact.verification_state.in_(VERIFIED_STATES))
+    if fact_ids is not None:
+        query = query.where(CandidateFact.id.in_(fact_ids))
+    ids = list(session.scalars(query))
+    # Document retirement and fact verification acquire document locks before fact locks.
+    linked = facts_with_active_sources(session, ids, lock=lock)
+    if lock:
+        linked = set(session.scalars(
+            query.where(CandidateFact.id.in_(linked)).order_by(CandidateFact.id).with_for_update(read=True)
+        ))
+    return [
+        fact for fact in load_candidate_evidence(session, fact_ids=list(linked), include_profile=False)
+        if fact.verification_state in VERIFIED_STATES and not fact.is_conflicted and fact.value_hash
+    ]
+
+
+def _apply_current_policy(
+    session: Session, candidate: CampaignCandidate, posting: JobPosting, snapshot: JobPostingSnapshot,
+) -> tuple[list[CandidateEvidenceItem], UserSettings | UserSettingsModel] | None:
+    settings = session.get(UserSettingsModel, "default", populate_existing=True) or UserSettings()
+    scope_issue = targeting_issue(
+        title=snapshot.title,
+        role_context=" ".join(filter(None, (snapshot.title, snapshot.team, snapshot.department))),
+        workplace=snapshot.workplace_type, location=snapshot.location,
+        roles=settings.target_roles, arrangements=settings.workplace_arrangements, locations=settings.target_locations,
+        allow_broadened_roles=settings.allow_broadened_roles, sponsorship=settings.sponsorship_requirement,
+    )
+    if has_unpaid_indicator(snapshot.title, snapshot.description_plain):
+        candidate.stage, candidate.reason_code = CampaignStage.BLOCKED, "UNPAID_INDICATOR"
+        return None
+    if scope_issue:
+        candidate.stage, candidate.reason_code = scope_issue
+        return None
+    evidence = _verified_evidence(session, lock=True)
+    match = evaluate_snapshot_match(snapshot, evidence, target_roles=settings.target_roles)
+    candidate.fit_tier, candidate.fit_score = match.fit_tier.value, match.overall_score
+    if match.fit_tier == FitTier.BLOCKED_OR_CONTRADICTED:
+        candidate.stage, candidate.reason_code = CampaignStage.BLOCKED, "QUALIFICATION_CONTRADICTED"
+        return None
+    if match.fit_tier != FitTier.STRONG_MATCH:
+        candidate.stage, candidate.reason_code = CampaignStage.REVIEW_REQUIRED, "QUALIFICATION_EVIDENCE_INCOMPLETE"
+        return None
+    return evidence, settings
+
+
+def _compensation_and_cooldown_clear(session: Session, candidate: CampaignCandidate, posting: JobPosting) -> bool:
+    compensation = evaluate_compensation_eligibility(session, posting, require_trusted_provenance=True)
+    cooldown = evaluate_same_company_cooldown(session, posting)
+    for outcome, stage in ((EligibilityDecision.BLOCKED, CampaignStage.BLOCKED),
+                           (EligibilityDecision.REVIEW_REQUIRED, CampaignStage.REVIEW_REQUIRED)):
+        for gate in (compensation, cooldown):
+            if gate.outcome == outcome:
+                candidate.stage, candidate.reason_code = stage, gate.reason_code
+                return False
+    return True
+
+
+def automatic_packet_freeze_enabled() -> bool:
+    return os.environ.get("HIRE_STEWARD_AUTOPILOT_FREEZE_PACKETS", "").strip().lower() == "true"
+
+
+def _freeze_new_campaign_packet(
+    session: Session, candidate: CampaignCandidate, posting: JobPosting,
+    snapshot: JobPostingSnapshot, subscription: EmployerSubscription,
+    resume: str, cover_letter: str, fact_hashes: dict[str, str],
+) -> None:
+    tracked_id = select(TrackedApplication.id).where(TrackedApplication.job_posting_id == posting.id)
+    if session.scalar(tracked_id):
+        return
+    application = TrackedApplication(
+        id=str(uuid4()), job_posting_id=posting.id, status="READY_FOR_REVIEW", review_approval_state="REVIEW_REQUIRED",
+    )
+    try:
+        with session.begin_nested():
+            session.add(application)
+            session.flush()
+    except IntegrityError:
+        if session.scalar(tracked_id):
+            return
+        raise
+    plan = freeze_submission_packet(
+        session, application, posting, employer_handle=subscription.employer_handle, job_title=snapshot.title,
+        resume=resume.strip(), cover_letter=cover_letter.strip(), answers=[], compensation_eligible=True,
+        cooldown_clear=True, fact_hashes=fact_hashes, campaign_candidate_id=candidate.id, prepared_by_campaign=True,
+    )
+    record_audit_event(session, "LOCAL_CAMPAIGN_PACKET_PREPARED", "SUBMISSION_PLAN", plan.id, {
+        "candidate_id": candidate.id, "campaign_revision": candidate.campaign_revision,
+    })
+
+
+def _advance(
+    session: Session, candidate: CampaignCandidate, posting: JobPosting, snapshot: JobPostingSnapshot, step: str,
+) -> None:
+    policy_context = _apply_current_policy(session, candidate, posting, snapshot)
+    if policy_context is None:
+        return
+    evidence, settings = policy_context
+    if step == "MATCH":
+        candidate.stage = CampaignStage.MATCHED
+        _enqueue_step(session, candidate, "POLICY")
+        return
+    if not _compensation_and_cooldown_clear(session, candidate, posting):
+        return
+    if step == "POLICY":
+        candidate.stage = CampaignStage.POLICY_CHECKED
+        _enqueue_step(session, candidate, "PREPARE")
+        return
+    if not settings.auto_tailor_resume:
+        candidate.stage, candidate.reason_code = CampaignStage.REVIEW_REQUIRED, "AUTOMATIC_TAILORING_DISABLED"
+        return
+
+    subscription = session.get(EmployerSubscription, posting.subscription_id)
+    if subscription is None:
+        candidate.stage, candidate.reason_code = CampaignStage.REVIEW_REQUIRED, "EMPLOYER_IDENTITY_UNKNOWN"
+        return
+    draft = build_application_draft(
+        job_posting_id=posting.id, job_title=snapshot.title,
+        employer_handle=subscription.display_name or subscription.employer_handle,
+        lists_json=snapshot.lists_json, description_plain=snapshot.description_plain,
+        workplace_type=snapshot.workplace_type, location=snapshot.location, candidate_evidence=evidence,
+    )
+    if not draft.resume_markdown or not draft.cover_letter_markdown or not draft.fact_hashes:
+        candidate.stage, candidate.reason_code = CampaignStage.REVIEW_REQUIRED, "VERIFIED_DRAFT_EVIDENCE_REQUIRED"
+        return
+    candidate.stage = CampaignStage.READY_FOR_REVIEW
+    candidate.resume_markdown, candidate.cover_letter_markdown = draft.resume_markdown, draft.cover_letter_markdown
+    candidate.fact_hashes = draft.fact_hashes
+    if automatic_packet_freeze_enabled():
+        _freeze_new_campaign_packet(
+            session, candidate, posting, snapshot, subscription, draft.resume_markdown,
+            draft.cover_letter_markdown, draft.fact_hashes,
+        )
+
+
+def run_campaign_task(payload: dict[str, Any], session: Session) -> dict[str, Any]:
+    """Use the worker's settlement transaction for stage and successor writes."""
+    step = payload.get("step")
+    revision = payload.get("revision")
+    if not isinstance(step, str) or type(revision) is not int:
+        return {"status": "SKIPPED", "reason": "CAMPAIGN_TASK_INVALID"}
+    # Hold permissions through task settlement. Revocation must wait, but distinct candidate stages may overlap.
+    campaign = get_campaign(session, lock="exclusive" if step == "DISCOVER" else "shared")
+    if not campaign.enabled or revision != campaign.revision:
+        return {"status": "SKIPPED", "reason": "CAMPAIGN_SETTINGS_CHANGED"}
+    if step == "DISCOVER":
+        return _discover(session, campaign)
+    candidate_id = payload.get("candidate_id")
+    if step not in STAGE_FOR_TASK or not isinstance(candidate_id, str):
+        return {"status": "SKIPPED", "reason": "CAMPAIGN_TASK_INVALID"}
+    candidate = session.get(CampaignCandidate, candidate_id, with_for_update=True, populate_existing=True)
+    if candidate is None or candidate.campaign_revision != revision or candidate.stage != STAGE_FOR_TASK[step]:
+        return {"status": "SKIPPED", "reason": "CAMPAIGN_STAGE_NOT_CURRENT"}
+    current = _current_snapshot(session, candidate, lock=True)
+    if current is None:
+        candidate.stage, candidate.reason_code = CampaignStage.STALE, "POSTING_OBSERVATION_CHANGED"
+    else:
+        _advance(session, candidate, *current, step)
+    return {"status": candidate.stage, "reason": candidate.reason_code}
+
+
+def _latest_campaign_packet(session: Session, candidate: CampaignCandidate) -> SubmissionPlanModel | None:
+    return session.scalar(
+        select(SubmissionPlanModel)
+        .where(
+            SubmissionPlanModel.job_posting_id == candidate.posting_id,
+            SubmissionPlanModel.review_evidence["campaign_candidate_id"].as_string() == candidate.id,
+        )
+        .order_by(SubmissionPlanModel.created_at.desc(), SubmissionPlanModel.id.desc())
+        .limit(1)
+    )
+
+
+def get_candidate_draft(session: Session, candidate_id: str) -> dict[str, Any]:
+    candidate = session.get(CampaignCandidate, candidate_id)
+    if candidate is None or candidate.stage != CampaignStage.READY_FOR_REVIEW:
+        raise CampaignError("CAMPAIGN_DRAFT_NOT_FOUND")
+    hashes = candidate.fact_hashes or {}
+    current = _current_snapshot(session, candidate, lock=True) if hashes else None
+    if current is None:
+        raise CampaignError("CAMPAIGN_DRAFT_STALE")
+    facts = _verified_evidence(session, fact_ids=list(hashes), lock=True)
+    current_hashes = {fact.fact_id: fact.value_hash for fact in facts}
+    if current_hashes != hashes:
+        raise CampaignError("CAMPAIGN_DRAFT_STALE")
+    plan = _latest_campaign_packet(session, candidate)
+    if plan is not None and (plan.review_evidence or {}).get("prepared_by_campaign") is True:
+        try:
+            plan, application, posting = load_frozen_packet(session, plan.id)
+            if plan.review_state == "USER_REVIEWED":
+                verify_recorded_review(plan, application, posting)
+        except SimulationError:
+            raise CampaignError("CAMPAIGN_DRAFT_STALE") from None
+    else:
+        plan = None
+    return {
+        "candidate_id": candidate.id, "posting_id": candidate.posting_id, "snapshot_id": candidate.snapshot_id,
+        "review_state": "UNREVIEWED",
+        "resume_markdown": plan.resume_markdown if plan is not None else candidate.resume_markdown,
+        "cover_letter_markdown": plan.cover_letter_markdown if plan is not None else candidate.cover_letter_markdown,
+        "fact_hashes": hashes,
+        "frozen_packet": {
+            "plan_id": plan.id, "packet_hash": plan.packet_sha256, "review_state": plan.review_state,
+        } if plan is not None else None,
+    }
+
+
+def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPacketValidation:
+    """Project current actions and durable outcomes from the existing packet and delivery records."""
+    candidate = session.get(CampaignCandidate, candidate_id)
+    if candidate is None or candidate.stage != CampaignStage.READY_FOR_REVIEW:
+        raise CampaignError("CAMPAIGN_DRAFT_NOT_FOUND")
+    # Serialize this projection with controlled dispatch claims and receipt settlement.
+    get_minimum_compensation(session, lock=True)
+    current_packet = _latest_campaign_packet(session, candidate)
+    plan_id = current_packet.id if current_packet is not None else None
+    application = session.scalar(select(TrackedApplication).where(
+        TrackedApplication.job_posting_id == candidate.posting_id,
+    ))
+    dispatches = _campaign_dispatch_summaries(session, candidate.posting_id)
+    packet = CampaignPacketValidation(
+        candidate.id, plan_id, "ACTION_NEEDED", None,
+        application_id=application.id if application else None,
+        application_status=application.status if application else None,
+        dispatches=dispatches,
+    )
+    if application is not None and application.applied_at is not None:
+        return replace(packet, state="TRACKING")
+    if any(record.status == "QUEUED" for record in dispatches):
+        return replace(packet, state="EXECUTING")
+    if any(record.status != "REJECTED" for record in dispatches):
+        return replace(packet, state="RECONCILE", reason_code="DISPATCH_NEEDS_RECONCILIATION")
+
+    if plan_id is None:
+        try:
+            get_candidate_draft(session, candidate.id)
+        except CampaignError as exc:
+            return replace(packet, reason_code=str(exc))
+        return replace(packet, reason_code="CAMPAIGN_PACKET_NOT_FROZEN")
+
+    try:
+        plan, _, _ = load_authorized_packet(session, plan_id)
+    except SimulationError as exc:
+        return replace(packet, reason_code=exc.code)
+
+    # The authorized packet holds the policy and posting locks. Confirm the same draft observation.
+    evidence = plan.review_evidence or {}
+    if evidence.get("campaign_candidate_id") != candidate.id or _current_snapshot(session, candidate) is None:
+        return replace(packet, reason_code="CAMPAIGN_DRAFT_STALE")
+    return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256)
+
+
+def _campaign_dispatch_summaries(session: Session, posting_id: str) -> tuple[CampaignDispatchSummary, ...]:
+    summaries = []
+    for channel, model in (("GMAIL", GmailDispatch), ("LEVER", LeverDispatch), ("BROWSER", BrowserDispatch)):
+        record = session.scalar(select(model).where(model.posting_id == posting_id))
+        if record is None:
+            continue
+        status = "CONFIRMATION_UNKNOWN" if record.status == "CLAIMED" else record.status
+        receipt = record.provider_message_id if isinstance(record, GmailDispatch) else record.provider_application_id
+        summaries.append(CampaignDispatchSummary(
+            cast(Literal["GMAIL", "LEVER", "BROWSER"], channel), record.plan_id,
+            cast(Literal["QUEUED", "ACCEPTED", "CONFIRMED", "REJECTED", "CONFIRMATION_UNKNOWN"], status), receipt,
+        ))
+    return tuple(summaries)

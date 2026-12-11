@@ -33,7 +33,11 @@ from backend.app.db.models import (
 from backend.app.domain.application_tracking import ApplicationStatus
 from backend.app.domain.submission_plan import SubmissionPlan
 from backend.app.main import create_app
-from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
+from backend.tests.trusted_compensation_fixtures import (
+    review_frozen_test_packet,
+    seed_matching_posting_descriptions,
+    seed_trusted_compensation,
+)
 
 
 def local_headers() -> dict[str, str]:
@@ -130,11 +134,11 @@ def test_unverified_compensation_allows_review_but_blocks_approval(test_db: Sess
 
 
 def test_active_cooldown_allows_review_but_blocks_approval(test_db: Session):
-    seed_trusted_compensation(test_db, "job-1", amount=300_000)
-
     # Add second posting under same employer and an active application applied 10 days ago
     posting2 = JobPosting(id="job-2", subscription_id="sub-1", posting_id="p-2", current_raw_hash="b"*64, last_seen_run_id="r1")
     test_db.add(posting2)
+    seed_matching_posting_descriptions(test_db, test_db.get_one(JobPosting, "job-1"), posting2)
+    seed_trusted_compensation(test_db, "job-1", amount=300_000)
     prior_app = TrackedApplication(
         id="app-prior",
         job_posting_id="job-2",

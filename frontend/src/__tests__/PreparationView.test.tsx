@@ -55,6 +55,21 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
     expect(error.message).toContain('disabled in Settings');
   });
 
+  it('loads the selected employer form only on request and leaves required consent for review', async () => {
+    const list = vi.spyOn(api, 'loadGreenhouseApplicationQuestions').mockResolvedValue({
+      posting_id: 'job-101', snapshot_id: 'snapshot-01', observed_at: '2026-12-03T08:00:00Z',
+      review_required: true, data_consent_review_required: true,
+      questions: [{ label: 'Work authorization', required: true, category: 'COMPLIANCE', review_required: true,
+        fields: [{ name: 'question_1', kind: 'multi_value_single_select', options: ['Yes', 'No'] }] }],
+    });
+    render(<PreparationView jobs={[{ ...mockJobs[0], source_name: 'greenhouse' }]} selectedJobId="job-101" onSelectJob={() => {}} />);
+    expect(list).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Load employer questions' }));
+    expect(list).toHaveBeenCalledWith('job-101');
+    expect(await screen.findByText('Work authorization')).toBeVisible();
+    expect(screen.getByText(/data consent terms separately/)).toBeVisible();
+  });
+
   it('opening handoff for an untracked job never creates an application', async () => {
     vi.spyOn(api, 'getApplications').mockResolvedValueOnce([]);
     const create = vi.spyOn(api, 'createApplication');
@@ -82,6 +97,30 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
     expect(screen.queryByText(/successfully generated/)).not.toBeInTheDocument();
   });
 
+  it('reloads an automatically frozen packet and leaves approval to its separate action', async () => {
+    const review = mockPacketReview();
+    const freeze = vi.spyOn(api, 'createSubmissionPlan');
+    const approve = vi.spyOn(api, 'approveSubmissionPlan');
+    const handled = vi.fn();
+    render(<PreparationView jobs={mockJobs} selectedJobId="job-101" onSelectJob={() => {}}
+      onCampaignDraftHandled={handled} campaignDraft={{
+        candidate_id: 'candidate-01', posting_id: 'job-101', snapshot_id: 'snapshot-01',
+        review_state: 'UNREVIEWED', resume_markdown: '# Frozen campaign resume',
+        cover_letter_markdown: '# Frozen campaign letter', fact_hashes: {},
+        frozen_packet: { plan_id: 'campaign-plan', packet_hash: 'b'.repeat(64), review_state: 'UNREVIEWED' },
+      }} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load frozen Autopilot packet' }));
+    expect(screen.getByDisplayValue('# Frozen campaign resume')).toBeVisible();
+    expect(screen.getByDisplayValue('# Frozen campaign letter')).toBeVisible();
+    expect(handled).toHaveBeenCalledOnce();
+    expect(freeze).not.toHaveBeenCalled();
+    expect(approve).not.toHaveBeenCalled();
+    await recordPacketReview();
+    expect(review).toHaveBeenCalledWith('campaign-plan', 'b'.repeat(64));
+    expect(approve).not.toHaveBeenCalled();
+  });
+
   it('labels a completed Ollama-assisted draft accurately', async () => {
     vi.spyOn(api, 'generateTailoredDraft').mockResolvedValueOnce({
       tailored_resume: '# Verified Python experience',
@@ -93,6 +132,31 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
     render(<PreparationView jobs={mockJobs} selectedJobId="job-101" onSelectJob={() => {}} />);
     fireEvent.click(document.getElementById('prep-generate-btn')!);
     expect(await screen.findByText(/Ollama selected verified evidence/)).toBeVisible();
+  });
+
+  it('requires an explicit confirmation after showing the Groq cost estimate', async () => {
+    vi.spyOn(api, 'getAiStatus').mockResolvedValue({
+      hosted_drafting_available: true,
+      hosted_draft_consent_version: 'groq-public-requirements-v1',
+      provider_mode: 'offline', anthropic_configured: false, openai_configured: false,
+      paid_ai_enabled: false, budget_cap_usd: 2, committed_spend_usd: 0,
+    });
+    const reserve = vi.spyOn(api, 'approveHostedDraft').mockResolvedValueOnce({
+      approved: true, reservation_token: 'one-time', estimated_cost_usd: 0.00042,
+    });
+    const generate = vi.spyOn(api, 'generateTailoredDraft').mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    render(<PreparationView jobs={mockJobs} selectedJobId="job-101" onSelectJob={() => {}} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Review Groq request' }));
+    expect(reserve).toHaveBeenCalledWith('job-101', 'groq-public-requirements-v1');
+    expect(generate).not.toHaveBeenCalled();
+    expect(await screen.findByText(/\$0\.00042/)).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Send one Groq request' }));
+    expect(generate).toHaveBeenCalledWith('job-101', 'one-time');
+    expect(await screen.findByRole('alert')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Retry Action' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Send one Groq request' })).not.toBeInTheDocument();
   });
 
   it('retains generated evidence when the candidate edits and freezes the draft', async () => {
@@ -120,6 +184,31 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
       resume_text: '# Edited resume',
       cover_letter_text: 'Dear hiring team',
       draft_evidence_token: 'signed-evidence',
+    }));
+  });
+
+  it('preserves current editors until an Autopilot draft is explicitly loaded and bound to the plan', async () => {
+    const freeze = vi.spyOn(api, 'createSubmissionPlan').mockResolvedValueOnce({
+      ...frozenMaterials, plan_id: 'autopilot-plan', plan_hash: 'a'.repeat(64), message: 'Frozen',
+      is_compensation_eligible: true, is_cooldown_clear: true,
+    });
+    const draft = {
+      candidate_id: 'local-candidate', posting_id: 'job-101', snapshot_id: 'snapshot-01',
+      review_state: 'UNREVIEWED' as const, resume_markdown: '# Autopilot resume',
+      cover_letter_markdown: 'Dear hiring team', fact_hashes: {},
+    };
+    const props = { jobs: mockJobs, selectedJobId: 'job-101', onSelectJob: vi.fn() };
+    const { rerender } = render(<PreparationView {...props} />);
+    const editor = document.getElementById('prep-resume-editor')!;
+    fireEvent.change(editor, { target: { value: '# Existing edits' } });
+    rerender(<PreparationView {...props} campaignDraft={draft} />);
+    expect(editor).toHaveValue('# Existing edits');
+    fireEvent.click(screen.getByRole('button', { name: 'Load Autopilot draft' }));
+    expect(editor).toHaveValue('# Autopilot resume');
+    fireEvent.click(document.getElementById('prep-create-plan-btn')!);
+    await waitFor(() => expect(freeze).toHaveBeenCalledWith({
+      job_posting_id: 'job-101', resume_text: '# Autopilot resume', cover_letter_text: 'Dear hiring team',
+      campaign_candidate_id: 'local-candidate',
     }));
   });
 

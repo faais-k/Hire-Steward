@@ -3,7 +3,75 @@ import socket
 import httpx
 import pytest
 
-from backend.app.adapters.source_registry import _PinnedPublicTransport
+from backend.app.adapters.source_registry import (
+    SourceDisabledError,
+    _PinnedPublicTransport,
+    get_source_adapter,
+    is_verified_public_adapter,
+    open_public_source,
+)
+from backend.app.adapters.greenhouse import GreenhouseAdapter
+from backend.app.domain.job_posting import SourceNotApprovedError
+
+
+class _UnusedBudget:
+    def claim(self):
+        pytest.fail("A denied board used the source request budget")
+
+    def pause(self, wait_seconds):
+        pytest.fail(f"A denied board paused the source for {wait_seconds} seconds")
+
+
+@pytest.mark.parametrize(("allowlist", "source", "handle"), [
+    (None, "greenhouse", "example-board"),
+    ("ashby/example-board", "ashby", "Example-Board"),
+    ("lever/example-board", "greenhouse", "example-board"),
+])
+def test_public_ats_denies_unapproved_board_before_dns_and_budget(monkeypatch, allowlist, source, handle):
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    if allowlist is None:
+        monkeypatch.delenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", raising=False)
+    else:
+        monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", allowlist)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: pytest.fail("Denied board reached DNS"))
+
+    with open_public_source(source, _UnusedBudget()) as adapter:
+        with pytest.raises(SourceDisabledError, match="SOURCE_BOARD_NOT_ALLOWED"):
+            adapter.fetch_page(handle, skip=0, limit=1)
+
+
+def test_public_adapter_identity_requires_the_active_production_transport(monkeypatch):
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    with open_public_source("greenhouse", _UnusedBudget()) as production:
+        assert is_verified_public_adapter(production)
+    assert not is_verified_public_adapter(production)
+
+    def unexpected_request(_request):
+        pytest.fail("A transport identity check made a request")
+
+    with open_public_source("greenhouse", _UnusedBudget(), transport=httpx.MockTransport(unexpected_request)) as fixture:
+        assert not is_verified_public_adapter(fixture)
+
+
+def test_registry_rejects_an_injected_client_even_with_live_discovery_enabled(monkeypatch):
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    with httpx.Client(trust_env=False) as client:
+        with pytest.raises(SourceDisabledError, match="public discovery boundary"):
+            get_source_adapter("greenhouse", client=client)
+
+
+def test_question_scope_denies_another_job_on_the_same_allowed_board(monkeypatch):
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "greenhouse/example-board")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: pytest.fail("Wrong posting reached DNS"))
+
+    with open_public_source(
+        "greenhouse", _UnusedBudget(), greenhouse_question_target=("example-board", "206"),
+    ) as adapter:
+        assert isinstance(adapter, GreenhouseAdapter)
+        assert not is_verified_public_adapter(adapter)
+        with pytest.raises(SourceNotApprovedError):
+            adapter.fetch_application_questions("example-board", "207")
 
 
 def _record(address: str) -> tuple:

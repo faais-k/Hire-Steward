@@ -1,5 +1,35 @@
 # API contract verification
 
+### Stage 3B interactive browser delivery
+
+The route inventory remains 117 mounted operations. The existing form-review response can expose the pinned assistance URL for a supported interruption. The delivery response adds `phase` and `review_available`; the underlying durable result and receipt contract remain in place. A browser task can be cancelled through the existing task route while it is filling and before the browser dispatch claim crosses into durable submission intent. Other running task types keep their current cancellation rule. [Interactive acceptance](AUTOMATION_ACCEPTANCE.md#stage-3b-interactive-contract).
+
+### Stage 3 mounted contract
+
+The Stage 3 inventory covers 117 mounted operations. The browser integration adds same-origin form review, dispatch and delivery endpoints. The default contract test checks that review and send deny execution when the isolated destination is absent. The mounted acceptance in `test_lever_dispatch_workflow.py` exercises actual loopback requests through the production Playwright module, including upload hashes, persisted receipts, claim replay and cancellation. The SQLite and native PostgreSQL suites passed on `ee16f78b685d` or byte-identical backend and contract inputs. [Stage 3 evidence](EVIDENCE.md#december-11-final-frozen-acceptance).
+
+### December 10 frozen candidate and 114 mounted operations
+
+The `39cd8743f795` candidate exposes 114 mounted operations. The four additions are the approved public GitHub repository inventory, README preview, README import and bulk evidence fact review. The shared API probe passed on SQLite and native PostgreSQL. It asserts that the exercised route set exactly equals the OpenAPI inventory, with applicable loopback and origin guards, request validation, declared response formats and operation outcomes. GitHub used a synthetic transport with allowlist and consent failures as well as successful import. The shared default-safe application returns expected errors for operations that require separate dispatch configuration. [Frozen verification](EVIDENCE.md#december-10-interrupted-candidate-verification).
+
+### December 4 continuation
+
+`GET /api/v1/sources` adds `supported_actions`. Its values describe available paths, independent of current provider, employer or candidate authorization. `GET /api/v1/campaign` can validate a single exact linked packet through the optional `validate_candidate_id` parameter. The validation requires same-origin loopback, returns `Cache-Control: no-store` and rechecks the existing FR-37 prerequisites. It writes no dispatch claim. There is no new mounted operation.
+
+### December 4 snapshot and 110 mounted operations
+
+The post-repair `18e3af655992` offline and PostgreSQL suites both passed. A separate live Groq check verified credential acceptance on the official model-list API. Inference and employer dispatch have no live result for this snapshot. [Final evidence](EVIDENCE.md#december-4-final-frozen-verification-and-groq-reconnection).
+
+The offline `f8c0a8ed4f23` run verified all 110 registered operations against the mounted app. The contract covers loopback and applicable origin guards, 44 JSON-body operations, 13 typed query parameters, and local workflow outcomes. The new routes add explicit provider metadata checks and controlled Lever preview, send and delivery. Synthetic dispatch tests exercise the exact posting fingerprint, contact drift after preview, a durable claim before transport, one-shot replay and transition only on a confirmed receipt. Live credential checks and employer submission were outside the execution boundary. [Evidence](EVIDENCE.md#december-4-controlled-lever-and-policy-verification).
+
+### Frozen automation snapshot and 106 mounted operations
+
+The offline run at `bd9846704b61` verified the registered operation inventory, loopback and guarded-origin behavior, malformed JSON bodies and typed query inputs, and documented responses from the mounted app. It exercised the opt-in Gmail review and send gates, durable delivery reads, the Greenhouse default-off form gate and reviewed PDF download. Current-provider success, malformed output and authorization changes use explicit synthetic transport fixtures. Live sends and all candidate data remain outside the tests. [Evidence](EVIDENCE.md#december-3-owner-fieldwork-and-automation-development).
+
+### Automation development and 101 mounted operations
+
+The isolated SQLite selection covering hosted drafting, Autopilot, frozen DOCX and Gmail connection passed 106 tests with one PostgreSQL deselection. The shared contract probe exercised all 101 mounted operations with loopback and applicable same-origin checks, plus malformed body and typed query coverage. The workflow exercised denied default-off hosted drafting and unconfigured Gmail separately from the mocked successful provider contracts. Campaign scans deduplicate on retry, and the reviewed resume returned the documented Word MIME and ZIP container. No Google, Groq or employer request was sent by these checks.
+
 ### Saved evidence preview and 92 mounted operations
 
 The offline parser and mounted API verification exited 0 with 76 passes in 11.33 seconds and one PostgreSQL-only deselection. The mounted workflow checked all 92 operations, including a persisted saved-document preview, rejection of mismatched document and version IDs, and local-only access. Separate parser cases verified the extracted UTF-8 coordinates, preserved document and fact counts, and rejection when regenerated text differs from the saved artifact. This run used SQLite and disposable evidence storage.

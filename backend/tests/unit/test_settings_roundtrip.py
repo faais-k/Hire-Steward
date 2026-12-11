@@ -342,3 +342,81 @@ def test_settings_audit_event_logging(memory_db):
         ).all()
         assert len(comp_audits) >= 1
         assert comp_audits[-1].new_amount == Decimal("180000.00")
+
+
+def test_workplace_floors_and_unlimited_daily_cap_roundtrip(memory_db):
+    client = TestClient(create_app(session_factory=memory_db))
+    route = "/api/v1/settings"
+    headers = local_headers()
+    floors = {
+        "remote_compensation_floor_inr_monthly": "27500.50",
+        "onsite_hybrid_compensation_floor_inr_monthly": "32500.75",
+    }
+    saved = client.patch(route, headers=headers, json={**floors, "daily_application_cap": 4})
+    assert saved.status_code == 200
+    assert {name: saved.json()[name] for name in floors} == floors
+    assert saved.json()["daily_application_cap"] == 4
+
+    updated = client.patch(route, headers=headers, json={"daily_application_cap": None})
+    assert updated.status_code == 200
+    assert updated.json()["daily_application_cap"] is None
+    client.patch(route, headers=headers, json={"target_roles": ["AI Developer"]}).raise_for_status()
+    read = client.get(route).raise_for_status().json()
+    assert read["daily_application_cap"] is None
+    assert {name: read[name] for name in floors} == floors
+
+
+def test_new_database_uses_configured_workplace_defaults():
+    from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
+
+    with Session(create_migrated_sqlite_engine()) as session:
+        settings = get_user_settings(session)
+        assert settings["same_company_cooldown_days"] == 14
+        assert settings["daily_application_cap"] is None
+        assert settings["remote_compensation_floor_inr_monthly"] == "25000.00"
+        assert settings["onsite_hybrid_compensation_floor_inr_monthly"] == "30000.00"
+
+
+def test_application_policy_migration_preserves_existing_settings_and_floors():
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    engine = create_engine("sqlite+pysqlite://", connect_args={"autocommit": False})
+    config = Config("backend/alembic.ini")
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0023_gmail_dispatches")
+        connection.execute(text("UPDATE compensation_preferences SET amount = 234567.89, version = 3 WHERE id = 1"))
+        connection.execute(text("INSERT INTO user_settings (id, same_company_cooldown_days, daily_application_cap) "
+                                "VALUES ('default', 45, 7)"))
+        command.upgrade(config, "0024_application_policy")
+
+    with Session(engine) as session:
+        settings = get_user_settings(session)
+        assert settings["same_company_cooldown_days"] == 45
+        assert settings["daily_application_cap"] == 7
+        assert settings["minimum_compensation"] == {"amount": "234567.89", "currency": "INR", "period": "YEAR", "version": 3}
+        assert settings["remote_compensation_floor_inr_monthly"] is None
+        assert settings["onsite_hybrid_compensation_floor_inr_monthly"] is None
+    engine.dispose()
+
+
+def test_explicit_universal_minimum_replaces_split_floors_even_when_amount_matches():
+    from decimal import Decimal
+
+    from backend.app.services.preferences import get_minimum_compensation, set_minimum_compensation
+    from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
+
+    engine = create_migrated_sqlite_engine()
+    try:
+        with Session(engine) as session:
+            original = get_minimum_compensation(session)
+            assert original.remote_compensation_floor_inr_monthly == Decimal("25000.00")
+            version = original.version
+            set_minimum_compensation(session, original.amount)
+            assert original.remote_compensation_floor_inr_monthly is None
+            assert original.onsite_hybrid_compensation_floor_inr_monthly is None
+            assert original.version == version + 1
+    finally:
+        engine.dispose()

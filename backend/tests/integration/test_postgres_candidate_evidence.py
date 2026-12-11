@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
 from alembic import command
@@ -10,8 +10,8 @@ from sqlalchemy import event, inspect, select, text
 
 from conftest import PostgresDatabase, local_headers, upgrade
 from backend.app.adapters.storage import EvidenceStorage
-from backend.app.db.models import CandidateDocument, CandidateEvidenceStorageUsage
-from backend.app.domain.candidate_evidence import CandidateEvidenceError
+from backend.app.db.models import CandidateDocument, CandidateDocumentVersion, CandidateEvidenceStorageUsage
+from backend.app.domain.candidate_evidence import CandidateEvidenceError, DeclaredEvidenceSource
 from backend.app.evidence_config import EvidenceSettings
 from backend.tests.evidence_fixtures import attach_http_text_source
 from backend.app.main import create_app
@@ -178,3 +178,40 @@ def test_postgres_reservation_waits_for_usage_before_locking_document(
 
     with sessions() as session:
         service.release_failed_reservation(session, reservation_id, storage)
+
+
+def test_postgres_same_bytes_concurrent_finalizers_keep_one_active_source(
+    postgres_database: PostgresDatabase, tmp_path: Path,
+) -> None:
+    upgrade(postgres_database)
+    settings = EvidenceSettings(storage_root=tmp_path / "evidence")
+    storage = EvidenceStorage(settings)
+    sessions = postgres_database.session_factory
+    ready = Barrier(2, timeout=10)
+    body = b"Identical synthetic evidence"
+    with sessions() as session:
+        document_id = service.create_document(session, "Synthetic evidence").id
+
+    def finalize() -> tuple[str, bool]:
+        with sessions() as session:
+            reservations = service.reserve_document_artifacts(session, document_id, storage, settings, [len(body)])
+            reservation = reservations[0]
+            staged = storage.stage_binary(reservation.temp_key, body)
+            service.mark_reservation_ready(session, reservation.id, staged)
+            ready.wait()
+            result = service.finalize_document_version(
+                session, document_id, reservation.id, staged, storage, "fixture.txt",
+                declared_source=DeclaredEvidenceSource.PERSONAL,
+            )
+            return result.version.id, result.created
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(finalize) for _ in range(2)]
+        results = [future.result(timeout=25) for future in futures]
+    assert results[0][0] == results[1][0]
+    assert sorted(created for _, created in results) == [False, True]
+    with sessions() as session:
+        assert len(session.scalars(select(CandidateDocument)).all()) == 1
+        assert len(session.scalars(select(CandidateDocumentVersion)).all()) == 1
+        usage = session.get(CandidateEvidenceStorageUsage, 1)
+        assert (usage.committed_bytes, usage.reserved_bytes) == (len(body), 0)

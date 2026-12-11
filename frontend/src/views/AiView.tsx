@@ -1,11 +1,27 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { api, type AiAnswer } from '../api/client';
-import type { AiStatus, AiProviderInfo, AiSpendApprovalResponse } from '../types';
+import type { AiStatus, AiProviderInfo, AiSpendApprovalResponse, AiConnectionStatus, CheckableAiProvider } from '../types';
+
+const connectionProviders = ['groq', 'gemini', 'openai', 'anthropic', 'ollama'] as const;
+const connectionLabels: Record<AiConnectionStatus, string> = {
+  NOT_CONFIGURED: 'Connection is not configured.',
+  CONFIGURED_UNVERIFIED: 'Configured. Connection has not been checked.',
+  VERIFIED: 'Metadata connection verified. Inference has not been tested.',
+  UNAVAILABLE: 'Connection unavailable. Check the provider and try again.',
+  AUTH_FAILED: 'Credential rejected. Check or rotate the key and try again.',
+  RATE_LIMITED: 'Provider rate limited the check. Try again later.',
+};
+
+function isCheckableProvider(value: string): value is CheckableAiProvider {
+  return connectionProviders.some(provider => provider === value);
+}
 
 export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [providers, setProviders] = useState<AiProviderInfo[]>([]);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [checkingProvider, setCheckingProvider] = useState<CheckableAiProvider | null>(null);
+  const [connectionResults, setConnectionResults] = useState<Partial<Record<CheckableAiProvider, AiConnectionStatus>>>({});
 
   // Spend approval modal state
   const [isSpendModalOpen, setIsSpendModalOpen] = useState(false);
@@ -43,6 +59,19 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
   useEffect(() => {
     loadData();
   }, []);
+
+  const checkConnection = async (provider: CheckableAiProvider) => {
+    if (checkingProvider) return;
+    setCheckingProvider(provider);
+    try {
+      const result = await api.checkAiProvider(provider);
+      setConnectionResults(previous => ({ ...previous, [provider]: result.connection_status }));
+    } catch {
+      setConnectionResults(previous => ({ ...previous, [provider]: 'UNAVAILABLE' }));
+    } finally {
+      setCheckingProvider(null);
+    }
+  };
 
   useEffect(() => {
     if (!isActive || rebuildingIndex.current) return;
@@ -132,6 +161,7 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
   return (
     <main className="view-container" id="ai-view" style={{ padding: '24px', maxWidth: '1200px', margin: '0 auto' }}>
       {dataError && <p role="alert">{dataError}</p>}
+      {status?.provider_configuration_error && <p role="alert">The provider configuration file could not be read or validated. Check its path, permissions and JSON settings.</p>}
       {/* Overview Card with Spend Progress Bar */}
       <div className="section-card" style={{ marginBottom: '20px' }}>
         <div className="section-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
@@ -156,7 +186,9 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
           >
             💳 Authorize Paid AI Spend
           </button>}
-          {status && !paidInferenceEnabled && <span>Hosted AI requests are disabled.</span>}
+          {status && !paidInferenceEnabled && <span>{status.hosted_drafting_available
+            ? 'Groq ranking is available in Preparation with approval for each request.'
+            : 'Hosted AI requests are disabled.'}</span>}
         </div>
 
         {/* Visual Budget Meter */}
@@ -221,17 +253,35 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
       <div className="section-card" style={{ marginBottom: '20px' }}>
         <div className="section-header" style={{ marginBottom: '16px' }}>
           <h2 className="section-title" style={{ fontSize: '16px', fontWeight: 600 }}>
-            ⚡ Provider Operational Fleet &amp; Circuit Breakers
+            Provider connections
           </h2>
           <span style={{ fontSize: '12px', color: '#64748b' }}>
-            Automatic 3-strike failure isolation and 60-second half-open cooldown.
+            Connection checks read model metadata without sending prompts or using inference credits.
           </span>
         </div>
+
+        <details style={{ marginBottom: '16px', overflowWrap: 'anywhere' }}>
+          <summary>Configure AI providers</summary>
+          <ol>
+            <li>Set the key for your provider in your local, ignored <code>.env</code>.</li>
+            <li>Restart with <code>./start-workspace.ps1 -ImportProviderKeysFromDotEnv</code>.</li>
+            <li>Select <strong>Check connection</strong> below. Inference needs separate authorization.</li>
+          </ol>
+          <ul>
+            <li>Groq <code>HIRE_STEWARD_GROQ_API_KEY</code></li>
+            <li>Gemini <code>HIRE_STEWARD_GEMINI_API_KEY</code></li>
+            <li>OpenAI <code>HIRE_STEWARD_OPENAI_API_KEY</code></li>
+            <li>Anthropic <code>HIRE_STEWARD_ANTHROPIC_API_KEY</code></li>
+          </ul>
+          <p>For a private JSON file, launch with <code>-ProviderConfigFile</code> and its absolute path. For Ollama, set <code>HIRE_STEWARD_OLLAMA_MODEL</code> to your installed local tag and disable cloud access in Ollama.</p>
+        </details>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: '16px' }}>
           {providers.map((p) => {
             const isReady = p.status === 'READY' || p.status === 'ACTIVE_DEFAULT';
             const isBreakerOpen = p.circuit_state === 'OPEN';
+            const checkable = isCheckableProvider(p.provider_id) ? p.provider_id : null;
+            const connectionStatus = checkable ? connectionResults[checkable] ?? p.connection_status : undefined;
             return (
               <div
                 key={p.provider_id}
@@ -283,7 +333,7 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
                 {p.models && p.models.length > 0 && (
                   <div style={{ marginBottom: '10px' }}>
                     <span style={{ fontSize: '11px', color: '#64748b', display: 'block', marginBottom: '4px' }}>
-                      Supported Models:
+                      Configured model options
                     </span>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
                       {p.models.map((m) => (
@@ -299,6 +349,16 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
                   <span>Cost: {p.cost_per_evaluation_usd !== undefined ? `$${p.cost_per_evaluation_usd.toFixed(2)}` : 'Usage based'}</span>
                   <span>Key Required: {p.requires_key ? (p.has_key ? '✅ Configured' : '❌ Not Configured') : 'None (Zero cost)'}</span>
                 </div>
+                {checkable && p.connection_status && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', marginTop: '12px' }}>
+                    <button type="button" className="btn-secondary" aria-label={`Check connection to ${p.name}`}
+                      disabled={checkingProvider !== null || p.connection_status === 'NOT_CONFIGURED'}
+                      onClick={() => void checkConnection(checkable)}>
+                      {checkingProvider === checkable ? 'Checking…' : 'Check connection'}
+                    </button>
+                    <span role="status">{checkingProvider === checkable ? 'Checking provider metadata.' : connectionStatus && connectionLabels[connectionStatus]}</span>
+                  </div>
+                )}
               </div>
             );
           })}

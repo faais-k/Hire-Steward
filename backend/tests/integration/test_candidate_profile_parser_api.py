@@ -1,6 +1,8 @@
 """Integration tests for resume parser and candidate evidence workflow (P0 Remediation)."""
 
+import base64
 from dataclasses import replace
+import hashlib
 import io
 from pathlib import Path
 import shutil
@@ -9,14 +11,20 @@ from urllib.parse import quote
 from uuid import uuid4
 import zipfile
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from reportlab.pdfgen.canvas import Canvas
+from sqlalchemy import delete
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.api.routes import candidate_profile as profile_routes
+from backend.app.db.models import CandidateDocumentVersion, CandidateFactEvidence
 from backend.app.evidence_config import EvidenceSettings
-from backend.app.domain.candidate_evidence import storage_key_for_hash
+from backend.app.domain.candidate_evidence import CandidateEvidenceError, storage_key_for_hash
+from backend.app.domain.data_portability import compute_bundle_checksum
 from backend.app.main import create_app
+from backend.app.services.candidate_evidence import facts_with_active_sources, github_evidence_source
 from backend.tests.unit.test_document_parser import _build_synthetic_xlsx
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
@@ -107,6 +115,457 @@ def test_saved_document_preview_preserves_utf8_coordinates_without_making_facts(
     assert len(client.get(f"/api/v1/documents/{document['document_id']}/versions").json()) == 1
 
 
+def test_declared_evidence_source_is_version_bound_and_does_not_verify_facts(client: TestClient):
+    headers = {**local_headers(), "x-filename": "portfolio.md", "x-evidence-source-classification": "PUBLIC"}
+    uploaded = client.post("/api/v1/profile/parse-document", headers=headers, content=b"# Project\nSynthetic personal work")
+    assert uploaded.status_code == 200, uploaded.text
+    document = uploaded.json()
+    assert document["metadata"]["declared_source_classification"] == "PUBLIC"
+    path = f"/api/v1/profile/documents/{document['document_id']}/versions/{document['document_version_id']}/preview"
+    assert client.get(path).json() == document
+    assert client.get("/api/v1/facts").json() == []
+
+    legacy = client.post("/api/v1/profile/parse-document", headers=local_headers(), content=b"Unclassified synthetic evidence")
+    assert legacy.status_code == 200, legacy.text
+    assert "declared_source_classification" not in legacy.json()["metadata"]
+
+
+@pytest.fixture
+def public_github(client: TestClient, monkeypatch):
+    monkeypatch.setenv("EVIDENCE_GITHUB_REPOSITORIES", "FixtureOwner/Project,FixtureOwner/Swarm-Lens")
+    fixture = {
+        "readme": "# Project\r\nSynthetic café README.\r\n".encode(),
+        "sha": "1" * 40,
+        "private": False,
+        "status": 200,
+        "calls": [],
+    }
+
+    def github(request: httpx.Request) -> httpx.Response:
+        fixture["calls"].append(request)
+        assert request.url.host == "api.github.com"
+        assert request.url.scheme == "https"
+        assert request.method == "GET"
+        assert "authorization" not in request.headers
+        assert "cookie" not in request.headers
+        assert request.headers["accept-encoding"] == "identity"
+        root = "/repos/FixtureOwner/Project"
+        if request.url.path == root:
+            return httpx.Response(fixture["status"], json={
+                "full_name": "FixtureOwner/Project",
+                "private": fixture["private"],
+                "visibility": "private" if fixture["private"] else "public",
+            }, headers={"Location": "http://127.0.0.1:9000/"})
+        if request.url.path == f"{root}/commits":
+            assert dict(request.url.params) == {"per_page": "1"}
+            return httpx.Response(200, json=[{"sha": fixture["sha"], "commit": {"tree": {"sha": "a" * 40}}}])
+        if artifact := fixture.get("file"):
+            blob = hashlib.sha1(f"blob {len(artifact)}\0".encode() + artifact, usedforsecurity=False).hexdigest()
+            path = request.url.path.removeprefix(root)
+            if path == f"/git/trees/{'a' * 40}":
+                return httpx.Response(200, json={"sha": "a" * 40, "truncated": False, "tree": [
+                    {"path": "portfolio.md", "type": "blob", "mode": "100644", "sha": blob, "size": len(artifact)},
+                ]})
+            if path == f"/git/blobs/{blob}":
+                return httpx.Response(200, json={"sha": blob, "size": len(artifact), "encoding": "base64",
+                                                "content": base64.b64encode(artifact).decode()})
+        assert request.url.path == f"{root}/readme"
+        assert dict(request.url.params) == {"ref": fixture["sha"]}
+        return httpx.Response(200, json={
+            "path": "docs/README.md",
+            "type": "file",
+            "size": len(fixture["readme"]),
+            "encoding": "base64",
+            "content": base64.encodebytes(fixture["readme"]).decode(),
+            "download_url": "http://127.0.0.1:9000/unused",
+        })
+
+    dependency = getattr(profile_routes, "get_github_evidence_client", None)
+    if dependency is not None:
+        from backend.app.adapters.github_evidence import GitHubEvidenceClient
+
+        client.app.dependency_overrides[dependency] = lambda: GitHubEvidenceClient(transport=httpx.MockTransport(github))
+    return fixture
+
+
+_GITHUB_EVIDENCE = "/api/v1/profile/evidence/github"
+
+
+def test_github_preview_is_read_only_and_import_persists_exact_public_origin(client, public_github):
+    assert client.get(f"{_GITHUB_EVIDENCE}/repositories").json() == {"repositories": ["FixtureOwner/Project"]}
+    payload = {"repository": "FixtureOwner/Project"}
+    assert client.post(f"{_GITHUB_EVIDENCE}/preview", json=payload).status_code == 403
+    assert public_github["calls"] == []
+    preview = client.post(f"{_GITHUB_EVIDENCE}/preview", json=payload, headers=local_headers())
+    assert preview.status_code == 200, preview.text
+    assert preview.headers["cache-control"] == "no-store"
+    document = preview.json()
+    digest = hashlib.sha256(public_github["readme"]).hexdigest()
+    assert document["document_version_id"] is None
+    assert document["original_sha256"] == digest
+    assert "Synthetic café README." in document["raw_text"]
+    source = document["metadata"]["github_source"]
+    assert source == {
+        "repository": "FixtureOwner/Project", "commit_sha": public_github["sha"], "path": "docs/README.md",
+        "source_url": f"https://github.com/FixtureOwner/Project/blob/{public_github['sha']}/docs/README.md",
+    }
+    assert client.get("/api/v1/documents").json() == []
+    assert client.get("/api/v1/facts").json() == []
+
+    approval = {**payload, "commit_sha": public_github["sha"], "original_sha256": digest, "approved": True}
+    imported = client.post(f"{_GITHUB_EVIDENCE}/import", json=approval, headers=local_headers())
+    assert imported.status_code == 200, imported.text
+    saved = imported.json()
+    location = f"/api/v1/profile/documents/{saved['document_id']}/versions/{saved['document_version_id']}"
+    assert client.get(f"{location}/preview").json() == saved
+    assert client.get(f"{location}/original").content == public_github["readme"]
+    assert saved["metadata"]["github_source"] == source
+    assert saved["metadata"]["declared_source_classification"] == "PUBLIC"
+    retry = client.post(f"{_GITHUB_EVIDENCE}/import", json=approval, headers=local_headers())
+    assert retry.json() == saved
+    assert len(client.get("/api/v1/documents").json()) == 1
+    assert client.get("/api/v1/facts").json() == []
+
+
+def test_selected_github_file_persists_commit_witness_and_requires_fact_review(client, public_github, monkeypatch):
+    repo = "FixtureOwner/Project"
+    public_github["file"] = b"# Skills\nSynthetic deployment evidence."
+    monkeypatch.setenv("EVIDENCE_GITHUB_FILES", f"{repo}:portfolio.md")
+    headers = local_headers()
+    assert client.get(f"{_GITHUB_EVIDENCE}/repositories").json() == {"repositories": [repo], "files": {repo: ["portfolio.md"]}}
+    payload = {"repository": repo, "path": "portfolio.md"}
+    preview = client.post(f"{_GITHUB_EVIDENCE}/preview", json=payload, headers=headers)
+    assert preview.status_code == 200, preview.text
+    data = preview.json()
+    assert data["metadata"]["github_source"]["path"] == "portfolio.md"
+    approval = {**payload, "commit_sha": public_github["sha"], "original_sha256": data["original_sha256"], "approved": True}
+    public_github["sha"] = "3" * 40
+    assert client.post(f"{_GITHUB_EVIDENCE}/import", json=approval, headers=headers).status_code == 409
+    assert client.get("/api/v1/documents").json() == []
+    public_github["sha"] = approval["commit_sha"]
+    response = client.post(f"{_GITHUB_EVIDENCE}/import", json=approval, headers=headers)
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["metadata"]["github_source"] == data["metadata"]["github_source"]
+    assert client.post(f"{_GITHUB_EVIDENCE}/import", json=approval, headers=headers).json() == saved
+    assert client.get("/api/v1/facts").json() == []
+    section = saved["sections"][-1]
+    review = client.post("/api/v1/profile/evidence/review", headers=headers, json={"selections": [{
+        "document_id": saved["document_id"], "document_version_id": saved["document_version_id"],
+        "original_sha256": saved["original_sha256"], "byte_start": section["byte_start"], "byte_end": section["byte_end"],
+    }]})
+    assert review.status_code == 200, review.text
+    assert review.json()["facts"][0]["verification_state"] == "UNREVIEWED"
+
+
+@pytest.mark.parametrize("repository", ["FixtureOwner/Swarm-Lens", "FixtureOwner/other", "https://github.com/a/b"])
+def test_github_preview_rejects_out_of_scope_before_network(client, public_github, repository):
+    result = client.post(f"{_GITHUB_EVIDENCE}/preview", json={"repository": repository}, headers=local_headers())
+    assert result.status_code in {403, 422}, result.text
+    assert public_github["calls"] == []
+
+
+@pytest.mark.parametrize("field,value,expected", [
+    ("private", True, 403), ("status", 302, 502), ("readme", b"x" * (64 * 1024 + 1), 422),
+], ids=["private", "redirect", "oversized"])
+def test_github_preview_fails_closed_on_private_redirected_or_oversized_content(client, public_github, field, value, expected):
+    public_github[field] = value
+    response = client.post(
+        f"{_GITHUB_EVIDENCE}/preview", json={"repository": "FixtureOwner/Project"}, headers=local_headers(),
+    )
+    assert response.status_code == expected, response.text
+    assert len(public_github["calls"]) == (3 if field == "readme" else 1)
+    assert client.get("/api/v1/documents").json() == []
+
+
+@pytest.mark.parametrize("change", ["approval", "sha", "bytes"])
+def test_github_import_requires_explicit_review_of_current_exact_bytes(client, public_github, change):
+    passed = {"repository": "FixtureOwner/Project", "commit_sha": public_github["sha"], "approved": True,
+              "original_sha256": hashlib.sha256(public_github["readme"]).hexdigest()}
+    if change == "approval":
+        passed["approved"] = False
+    elif change == "sha":
+        public_github["sha"] = "2" * 40
+    else:
+        public_github["readme"] = b"Changed bytes"
+    response = client.post(f"{_GITHUB_EVIDENCE}/import", json=passed, headers=local_headers())
+    assert response.status_code == (422 if change == "approval" else 409), response.text
+    assert len(public_github["calls"]) == {"approval": 0, "sha": 2, "bytes": 3}[change]
+    assert client.get("/api/v1/documents").json() == []
+
+
+def test_github_origin_cannot_be_added_to_a_local_copy(client, public_github):
+    original = public_github["readme"]
+    local = client.post("/api/v1/profile/parse-document", content=original, headers={
+        **local_headers(), "x-filename": "README.md",
+    }).json()
+    imported = client.post(f"{_GITHUB_EVIDENCE}/import", headers=local_headers(), json={
+        "repository": "FixtureOwner/Project", "commit_sha": public_github["sha"], "approved": True,
+        "original_sha256": hashlib.sha256(original).hexdigest(),
+    })
+    assert imported.status_code == 409, imported.text
+    location = f"/api/v1/profile/documents/{local['document_id']}/versions/{local['document_version_id']}"
+    assert "github_source" not in client.get(f"{location}/preview").json()["metadata"]
+
+
+def test_github_incremental_import_preserves_versions_and_deduplicates_bytes(client, public_github):
+    def import_current():
+        response = client.post(f"{_GITHUB_EVIDENCE}/import", headers=local_headers(), json={
+            "repository": "FixtureOwner/Project", "commit_sha": public_github["sha"], "approved": True,
+            "original_sha256": hashlib.sha256(public_github["readme"]).hexdigest(),
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first = import_current()
+    public_github["sha"] = "2" * 40
+    unchanged = import_current()
+    assert unchanged["document_id"] == first["document_id"]
+    assert unchanged["document_version_id"] == first["document_version_id"]
+    assert unchanged["original_sha256"] == first["original_sha256"]
+    assert unchanged["metadata"]["github_source"]["commit_sha"] == "2" * 40
+    assert import_current() == unchanged
+
+    public_github["sha"] = "3" * 40
+    public_github["readme"] = b"# Project\nNew public contribution\n"
+    changed = import_current()
+    assert changed["document_id"] == first["document_id"]
+    assert changed["document_version_id"] not in {first["document_version_id"], unchanged["document_version_id"]}
+    assert changed["metadata"]["github_source"]["commit_sha"] == "3" * 40
+    versions = client.get(f"/api/v1/documents/{first['document_id']}/versions").json()
+    assert [version["version_number"] for version in versions] == [1, 2]
+    history = f"/api/v1/profile/documents/{first['document_id']}/versions/{first['document_version_id']}/preview"
+    assert client.get(history).json() == unchanged
+    with client.app.state.session_factory() as session:
+        assert github_evidence_source(session, first["document_version_id"], commit_sha="1" * 40) == first["metadata"]["github_source"]
+    bundle = client.get("/api/v1/data/export", headers=local_headers()).json()
+    assert sum(blob["content_hash"] == first["original_sha256"] for blob in bundle["candidate_document_blobs"]) == 1
+
+
+def test_portable_audit_cannot_claim_a_local_upload_was_witnessed_on_github(client):
+    local = client.post("/api/v1/profile/parse-document", content=b"Private synthetic note", headers={
+        **local_headers(), "x-filename": "note.txt",
+    }).json()
+    bundle = client.get("/api/v1/data/export", headers=local_headers()).json()
+    origin = {
+        "repository": "FixtureOwner/Project", "commit_sha": "1" * 40, "path": "README.md",
+        "source_url": f"https://github.com/FixtureOwner/Project/blob/{'1' * 40}/README.md",
+    }
+    for kind in ("EVIDENCE_SOURCE_DECLARED", "GITHUB_EVIDENCE_IMPORT_VERIFIED"):
+        bundle["audit_events"].append({
+            "id": str(uuid4()), "event_type": kind, "entity_type": "DOCUMENT_VERSION",
+            "entity_id": local["document_version_id"], "actor_type": "USER", "actor_id": "default",
+            "created_at": "2026-12-10T00:00:00+00:00",
+            "payload_json": {
+                "declared_source_classification": "PUBLIC", "github_source": origin,
+                "original_sha256": local["original_sha256"], "document_id": local["document_id"],
+            },
+        })
+    bundle["manifest"]["record_counts"]["audit_events"] = len(bundle["audit_events"])
+    bundle["manifest"]["checksum_sha256"] = compute_bundle_checksum(bundle)
+    preview = client.post("/api/v1/data/import/preview", headers=local_headers(), json=bundle).json()
+    restore = client.post("/api/v1/data/import/commit", headers=local_headers(), json={
+        "bundle": bundle, "preview_token": preview["preview_token"], "overwrite_existing": True,
+    })
+    assert restore.status_code == 200, restore.text
+    saved = client.get(f"/api/v1/profile/documents/{local['document_id']}/versions/{local['document_version_id']}/preview")
+    assert "github_source" not in saved.json()["metadata"]
+
+
+def test_bulk_review_checks_every_saved_source_and_retries_without_duplicate_facts(client):
+    headers = local_headers()
+    selections = []
+    for filename, content in [("project.md", "# Project\nBuilt a café site\n"), ("skills.md", "# Skills\nPython\n")]:
+        document = client.post("/api/v1/profile/parse-document", content=content.encode(), headers={
+            **headers, "x-filename": filename,
+        }).json()
+        section = next(item for item in document["sections"] if item["suggested_fact_type"])
+        selections.append({
+            "document_id": document["document_id"], "document_version_id": document["document_version_id"],
+            "original_sha256": document["original_sha256"], "byte_start": section["byte_start"], "byte_end": section["byte_end"],
+        })
+
+    endpoint = "/api/v1/profile/evidence/review"
+    invalid = [selections[0], {**selections[1], "original_sha256": "0" * 64}]
+    assert client.post(endpoint, headers=headers, json={"selections": invalid}).status_code == 409
+    assert client.get("/api/v1/facts").json() == []
+
+    result = client.post(endpoint, headers=headers, json={"selections": selections})
+    assert result.status_code == 200, result.text
+    facts = result.json()["facts"]
+    assert [item["verification_state"] for item in facts] == ["UNREVIEWED", "UNREVIEWED"]
+    assert {item["fact_type"] for item in facts} == {"PROJECT", "SKILL"}
+    for fact, selection in zip(facts, selections, strict=True):
+        evidence = client.get(f"/api/v1/facts/{fact['fact_id']}/provenance?include_source=true").json()[0]
+        assert evidence["document_version_id"] == selection["document_version_id"]
+        assert evidence["byte_start"] == selection["byte_start"]
+        assert evidence["byte_end"] == selection["byte_end"]
+    assert client.post(endpoint, headers=headers, json={"selections": selections}).json() == result.json()
+    assert len(client.get("/api/v1/facts").json()) == 2
+    with client.app.state.session_factory.begin() as session:
+        session.execute(delete(CandidateFactEvidence).where(CandidateFactEvidence.fact_id == facts[0]["fact_id"]))
+    broken = client.post(endpoint, headers=headers, json={"selections": selections})
+    assert broken.status_code == 409
+    assert broken.json()["detail"] == "EVIDENCE_SUGGESTION_CONFLICT"
+
+
+def test_classified_retries_and_parse_errors_keep_one_active_source(client: TestClient):
+    endpoint = "/api/v1/profile/parse-document"
+    headers = {**local_headers(), "x-evidence-source-classification": "PERSONAL"}
+    original = b"# Project\r\nPrivate user-authorized synthetic attribution\r\n"
+    first = client.post(endpoint, headers={**headers, "x-filename": "portfolio.md"}, content=original)
+    assert first.status_code == 200, first.text
+    failed = client.post(endpoint, headers={**headers, "x-filename": "broken.pdf"}, content=b"Invalid synthetic PDF")
+    assert failed.status_code == 422, failed.text
+    duplicate = client.post(endpoint, headers={
+        **headers, "x-filename": "renamed.md", "x-evidence-source-classification": "PUBLIC",
+    }, content=original)
+    assert duplicate.status_code == 409, duplicate.text
+    assert duplicate.json()["detail"] == "EVIDENCE_ALREADY_IMPORTED"
+
+    document = first.json()
+    documents = client.get("/api/v1/documents").json()
+    assert [item["document_id"] for item in documents] == [document["document_id"]]
+    path = f"/api/v1/profile/documents/{document['document_id']}/versions/{document['document_version_id']}"
+    assert client.get(f"{path}/preview").json()["metadata"]["declared_source_classification"] == "PERSONAL"
+    assert client.get(f"{path}/original").content == original
+
+
+@pytest.mark.parametrize("fault", ["stage", "declaration"])
+def test_failed_classified_import_does_not_publish_an_empty_document(client: TestClient, monkeypatch, fault):
+    if fault == "stage":
+        def fail_stage(*_args):
+            raise CandidateEvidenceError("EVIDENCE_STORAGE_UNAVAILABLE", 503)
+
+        monkeypatch.setattr(client.app.state.evidence_storage, "stage_binary", fail_stage)
+    else:
+        monkeypatch.setattr(profile_routes.candidate_evidence, "record_audit_event", lambda *_args: None)
+
+    response = client.post("/api/v1/profile/parse-document", content=b"Synthetic personal source", headers={
+        **local_headers(), "x-filename": "portfolio.txt", "x-evidence-source-classification": "PERSONAL",
+    })
+    assert response.status_code == 503
+    assert client.get("/api/v1/documents").json() == []
+
+
+@pytest.mark.parametrize(("filename", "classification"), [
+    ("Swarm-Lens notes.txt", "PERSONAL"), ("safe.txt", "RESTRICTED"), ("safe.txt", "unknown"),
+])
+def test_restricted_evidence_selection_is_rejected_before_parsing(client: TestClient, monkeypatch, filename, classification):
+    def unexpected_parse(*args, **kwargs):
+        pytest.fail("Restricted selection reached the parser")
+
+    monkeypatch.setattr(profile_routes, "parse_document_file", unexpected_parse)
+    result = client.post("/api/v1/profile/parse-document", content=b"Synthetic restricted selection", headers={
+        **local_headers(), "x-filename": filename, "x-evidence-source-classification": classification,
+    })
+    assert result.status_code == 422
+    assert result.json()["detail"] == "EVIDENCE_SOURCE_RESTRICTED"
+    assert client.get("/api/v1/documents").json() == []
+
+
+def test_direct_version_upload_rejects_a_quarantined_source(client: TestClient):
+    document = client.post("/api/v1/documents", headers=local_headers(), json={"display_name": "Fixture"}).json()
+    response = client.post(
+        f"/api/v1/documents/{document['document_id']}/versions", content=b"Synthetic restricted selection",
+        headers={**local_headers(), "content-type": "text/plain", "x-original-filename": "Swarm-Lens notes.txt"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "EVIDENCE_SOURCE_RESTRICTED"
+
+
+def test_pdf_upload_rejects_metadata_only_and_preserves_supported_text(client: TestClient):
+    def report(with_text: bool, compressed: bool) -> bytes:
+        output = io.BytesIO()
+        pdf = Canvas(output, pageCompression=int(compressed), invariant=1)
+        pdf.setTitle("Metadata only")
+        if with_text:
+            pdf.drawString(72, 720, "Café evidence at BT Group")
+        pdf.showPage()
+        pdf.save()
+        return output.getvalue()
+
+    headers = {**local_headers(), "x-filename": "resume.pdf"}
+    endpoint = "/api/v1/profile/parse-document"
+    for unsupported in (report(False, False), report(False, True)):
+        response = client.post(endpoint, headers=headers, content=unsupported)
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"].startswith("PARSE_ERROR: No supported PDF page text was found.")
+    assert client.get("/api/v1/documents").json() == []
+
+    upload = client.post(endpoint, headers=headers, content=report(True, True))
+    assert upload.status_code == 200, upload.text
+    result = upload.json()
+    assert result["raw_text"] == "Café evidence at BT Group"
+    assert result["metadata"]["pdf_text_blocks"][0]["page"] == 1
+    path = f"/api/v1/profile/documents/{result['document_id']}/versions/{result['document_version_id']}/preview"
+    assert client.get(path).json() == result
+
+
+def test_new_source_version_excludes_old_passages_from_live_evidence(client: TestClient):
+    headers = local_headers()
+    first = client.post('/api/v1/profile/parse-document', headers={**headers, 'x-filename': 'portfolio.txt'}, content=b'Archived Python skill.')
+    assert first.status_code == 200, first.text
+    source = first.json()
+    section = source['sections'][0]
+    saved = client.post('/api/v1/profile/map-fact', headers=headers, json={
+        'document_version_id': source['document_version_id'], 'fact_type': 'SKILL', 'value': {'name': 'Python'},
+        'byte_start': section['byte_start'], 'byte_end': section['byte_end'], 'excerpt': section['text'],
+    })
+    assert saved.status_code == 201, saved.text
+    fact_id = saved.json()['fact_id']
+    path = f'/api/v1/facts/{fact_id}/verify'
+    assert client.post(path, headers=headers).status_code == 200
+    doc = source['document_id']
+    with client.app.state.session_factory() as session:
+        assert facts_with_active_sources(session, [fact_id]) == {fact_id}
+    new = client.post(f'/api/v1/documents/{doc}/versions', headers={**headers, 'content-type': 'text/plain',
+                      'x-original-filename': 'portfolio.txt'}, content=b'Corrected evidence.')
+    assert new.status_code == 201, new.text
+    with client.app.state.session_factory() as session:
+        assert facts_with_active_sources(session, [fact_id], lock=True) == set()
+    assert client.post(path, headers=headers).status_code == 422
+    prior = f"/api/v1/profile/documents/{doc}/versions/{source['document_version_id']}/text-artifact"
+    assert client.get(prior).content == b'Archived Python skill.'
+
+
+@pytest.mark.parametrize("stored_version", ["hire-steward-doc-parser-v3", "hire-steward-doc-parser-v2", "hire-steward-doc-parser-v1", None, "unknown-parser"])
+def test_saved_pdf_preview_checks_extractor_version(client: TestClient, stored_version: str | None):
+    output = io.BytesIO()
+    pdf = Canvas(output, pageCompression=0, invariant=1)
+    pdf.drawString(72, 720, "Café evidence")
+    pdf.save()
+    uploaded = client.post(
+        "/api/v1/profile/parse-document",
+        headers={**local_headers(), "x-filename": "resume.pdf"},
+        content=output.getvalue(),
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    document = uploaded.json()
+    version_id = document["document_version_id"]
+    with client.app.state.session_factory.begin() as session:
+        version = session.get(CandidateDocumentVersion, version_id)
+        assert version is not None
+        assert version.extractor_version == "hire-steward-doc-parser-v3"
+        version.extractor_version = stored_version
+
+    path = f"/api/v1/profile/documents/{document['document_id']}/versions/{version_id}"
+    preview = client.get(f"{path}/preview")
+    if stored_version == "unknown-parser":
+        assert preview.status_code == 409
+        assert preview.json() == {"detail": "DOCUMENT_PREVIEW_UNAVAILABLE"}
+    else:
+        assert preview.status_code == 200
+        saved = preview.json()
+        assert saved["raw_text"] == document["raw_text"] == "Café evidence"
+        assert saved["sections"] == document["sections"]
+        if stored_version == "hire-steward-doc-parser-v3":
+            assert saved == document
+        else:
+            assert saved["metadata"] == {"format": "pdf"}
+    assert client.get(f"{path}/text-artifact").content == "Café evidence".encode()
+
+
 def test_saved_preview_refuses_coordinates_when_extracted_text_changes(client: TestClient, monkeypatch):
     uploaded = client.post(
         "/api/v1/profile/parse-document",
@@ -117,8 +576,8 @@ def test_saved_preview_refuses_coordinates_when_extracted_text_changes(client: T
     document = uploaded.json()
     parse = profile_routes.parse_document_file
 
-    def changed_parser(filename, body):
-        return replace(parse(filename, body), raw_text="Different text\n")
+    def changed_parser(filename, body, **kwargs):
+        return replace(parse(filename, body, **kwargs), raw_text="Different text\n")
 
     monkeypatch.setattr(profile_routes, "parse_document_file", changed_parser)
     path = f"/api/v1/profile/documents/{document['document_id']}/versions/{document['document_version_id']}/preview"

@@ -59,7 +59,7 @@ def _setup_approved_application(
     posting_id = res_intake.json()["id"]
 
     with instance.factory.begin() as session:
-        seed_trusted_compensation(session, posting_id, amount=220_000)
+        seed_trusted_compensation(session, posting_id, amount=420_000)
 
     # 3. Track application
     res_track = client.post(

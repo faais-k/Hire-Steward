@@ -22,6 +22,85 @@ from backend.app.main import create_app
 
 
 @pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows launcher acceptance")
+@pytest.mark.parametrize(("arguments", "message"), [
+    ("-EnableLiveDiscovery", "requires -EnableBackgroundServices"),
+    ("-EnableBackgroundServices -EnableLiveDiscovery", "requires -LiveDiscoveryBoards"),
+    ("-LiveDiscoveryBoards greenhouse/example", "requires -EnableLiveDiscovery"),
+    ("-EnableBackgroundServices -EnableLiveDiscovery -LiveDiscoveryBoards 'ashby/https://other'",
+     "must use provider/board"),
+    ("-ProviderConfigFile relative.json", "must be an absolute local path"),
+    ("-ProviderConfigFile 'C:/private/providers.json' -ImportProviderKeysFromDotEnv",
+     "Choose either -ProviderConfigFile or -ImportProviderKeysFromDotEnv"),
+    ("-EnableGmailSend", "requires an explicit HIRE_STEWARD_GMAIL_RECIPIENTS"),
+    ("-EnableLeverSubmission", "requires live discovery, an authorized Lever board"),
+])
+def test_workspace_launcher_rejects_unsafe_opt_in_before_docker_or_database(arguments, message):
+    probe = f"""
+    $env:HIRE_STEWARD_GMAIL_RECIPIENTS = ''
+    function Get-NetTCPConnection {{ throw 'Unexpected listener lookup' }}
+    function docker {{ throw 'Unexpected Docker invocation' }}
+    function uv {{ throw 'Unexpected database invocation' }}
+    try {{ & ./start-workspace.ps1 {arguments}; exit 2 }}
+    catch {{ Write-Output $_.Exception.Message; exit 0 }}
+    """
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", probe],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert message in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows launcher acceptance")
+@pytest.mark.parametrize(("content", "valid"), [
+    (
+        "DATABASE_URL=fixture-database\nHIRE_STEWARD_ENABLE_GMAIL_SEND=true\n"
+        "HIRE_STEWARD_ENABLE_HOSTED_DRAFTS=true\nHIRE_STEWARD_LEVER_SUBMISSION_KEY=fixture-ats\n"
+        "# HIRE_STEWARD_GROQ_API_KEY=ignored\n"
+        "HIRE_STEWARD_GROQ_API_KEY='fixture-groq'\n"
+        'export HIRE_STEWARD_GEMINI_API_KEY="fixture-gemini" # local\n',
+        True,
+    ),
+    ("HIRE_STEWARD_GROQ_API_KEY=one\nHIRE_STEWARD_GROQ_API_KEY=two\n", False),
+    ("HIRE_STEWARD_GROQ_API_KEY=${EXPAND_ME}\n", False),
+    ("HIRE_STEWARD_GROQ_API_KEY='contains whitespace'\n", False),
+    ("OTHER='starts\\'\nHIRE_STEWARD_GROQ_API_KEY=inside-a-quoted-value\n", False),
+])
+def test_workspace_dotenv_provider_import_is_narrow_and_literal(tmp_path, content, valid):
+    fixture = tmp_path / ".env"
+    fixture.write_text(content, encoding="utf-8")
+    probe = """
+    $ErrorActionPreference = 'Stop'
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path (Get-Location) 'start-workspace.ps1'), [ref]$null, [ref]$null
+    )
+    $definition = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -ceq 'Read-DotEnvProviderKeys'
+    }, $false)
+    if (-not $definition) { throw 'Provider key import function is missing' }
+    . ([scriptblock]::Create($definition.Extent.Text))
+    try { $keys = Read-DotEnvProviderKeys -Path $env:FIXTURE_PROVIDER_ENV }
+    catch {
+        if ($_.Exception.Message -cne 'The .env provider key assignments are invalid or duplicated.') { throw }
+        Write-Output 'REJECTED'
+        exit 0
+    }
+    if ($keys.Count -cne 2 -or $keys['HIRE_STEWARD_GROQ_API_KEY'] -cne 'fixture-groq' -or
+        $keys['HIRE_STEWARD_GEMINI_API_KEY'] -cne 'fixture-gemini') { exit 2 }
+    Write-Output 'PARSED'
+    """
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", probe],
+        env={**os.environ, "FIXTURE_PROVIDER_ENV": str(fixture)},
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == ("PARSED" if valid else "REJECTED")
+
+
+@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="Windows launcher acceptance")
 def test_workspace_launcher_rejects_occupied_port_before_docker_or_database():
     probe = """
     function Get-NetTCPConnection { [pscustomobject]@{ LocalAddress='0.0.0.0'; LocalPort=14682 } }

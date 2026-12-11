@@ -1,4 +1,7 @@
 import { test, expect } from '@playwright/test';
+import { mkdir, mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { LOOPBACK_AUTH_HEADERS } from '../helpers/auth_headers';
 
 test.describe('Tier 1: Feature 3 - Candidate Evidence Ingestion', () => {
@@ -10,9 +13,12 @@ test.describe('Tier 1: Feature 3 - Candidate Evidence Ingestion', () => {
     const view = page.locator('#evidence-view');
     const label = `Evidence skill ${Date.now()}`;
     const prefix = '例 📚 ';
-    await view.locator('input[type=file]').setInputFiles({
+    await view.getByLabel('Select evidence files', { exact: true }).setInputFiles({
       name: 'sample-skills.txt', mimeType: 'text/plain', buffer: Buffer.from(prefix + label),
     });
+    await view.getByLabel('Source classification for sample-skills.txt').selectOption('PERSONAL');
+    await view.getByRole('button', { name: 'Check selected files' }).click();
+    await view.getByRole('button', { name: 'Import 1 file' }).click();
     const passage = view.getByRole('textbox', { name: 'Source passage', exact: true });
     await expect(passage).toHaveValue(prefix + label);
     await passage.evaluate((field: HTMLTextAreaElement, start) => field.setSelectionRange(start, field.value.length), prefix.length);
@@ -30,6 +36,41 @@ test.describe('Tier 1: Feature 3 - Candidate Evidence Ingestion', () => {
     ]);
     expect(verification.status()).toBe(200);
     await expect(row).toContainText('USER_VERIFIED');
+  });
+
+  test('Personal project preview excludes restricted paths and imports one copy of selected bytes', async ({ page }) => {
+    // Chromium's Windows directory picker needs a short path even when Node can write the deep artifact path.
+    const project = await mkdtemp(join(tmpdir(), 'hire-steward-portfolio-'));
+    const restricted = join(project, 'work-reports');
+    const content = `Synthetic folder evidence ${Date.now()}`;
+    try {
+      await mkdir(restricted);
+      await writeFile(join(project, 'portfolio.txt'), content);
+      await writeFile(join(project, 'portfolio-copy.txt'), content);
+      await writeFile(join(restricted, 'excluded.txt'), 'Synthetic restricted fixture');
+
+      await page.goto('/workbench');
+      await page.locator('#nav-evidence-btn').click();
+      const view = page.locator('#evidence-view');
+      await view.getByLabel('Preview a personal project folder', { exact: true }).setInputFiles(project);
+      await view.getByRole('checkbox', { name: /\/portfolio\.txt$/ }).check();
+      await view.getByRole('checkbox', { name: /\/portfolio-copy\.txt$/ }).check();
+      await expect(view.getByText('excluded.txt', { exact: false })).toHaveCount(0);
+      await view.getByRole('button', { name: 'Review selected project files' }).click();
+      await view.getByLabel('Source classification for portfolio.txt', { exact: true }).selectOption('PERSONAL');
+      await view.getByLabel('Source classification for portfolio-copy.txt', { exact: true }).selectOption('PERSONAL');
+      await view.getByRole('button', { name: 'Check selected files' }).click();
+      await expect(view.getByText('Same bytes as another selection')).toBeVisible();
+      await view.getByRole('button', { name: 'Import 1 file' }).click();
+      await expect(view.getByRole('textbox', { name: 'Source passage', exact: true })).toHaveValue(content);
+      await expect(view.getByRole('row').filter({ hasText: content })).toHaveCount(0);
+    } finally {
+      await rm(join(restricted, 'excluded.txt'), { force: true });
+      await rm(join(project, 'portfolio-copy.txt'), { force: true });
+      await rm(join(project, 'portfolio.txt'), { force: true });
+      await rmdir(restricted);
+      await rmdir(project);
+    }
   });
 
   test('Saved document can be reopened after reload and cited without another upload', async ({ page, request }) => {
@@ -60,8 +101,23 @@ test.describe('Tier 1: Feature 3 - Candidate Evidence Ingestion', () => {
   });
 
   test('T1.03.1: Upload standard PDF resume; verify HTTP 200 and document IDs returned', async ({ request }) => {
-    // Standard minimal PDF containing valid ASCII stream text
-    const samplePdf = '%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 55 >>\nstream\n(Alex Rivera - Senior AI Engineer with PyTorch and LLMs)\nendstream\nendobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000216 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n320\n%%EOF';
+    const pageText = 'Alex Rivera - Senior AI Engineer with PyTorch and LLMs';
+    const stream = `BT /F1 12 Tf 72 720 Td (${pageText}) Tj ET\n`;
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+      `<< /Length ${stream.length} >>\nstream\n${stream}endstream`,
+    ];
+    let samplePdf = '%PDF-1.4\n';
+    const offsets = objects.map((object, index) => {
+      const offset = samplePdf.length;
+      samplePdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+      return `${String(offset).padStart(10, '0')} 00000 n \n`;
+    });
+    const xref = samplePdf.length;
+    samplePdf += `xref\n0 6\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
 
     const res = await request.post('/api/v1/profile/parse-document', {
       headers: {
@@ -76,6 +132,7 @@ test.describe('Tier 1: Feature 3 - Candidate Evidence Ingestion', () => {
     expect(data.document_id).toBeDefined();
     expect(data.document_version_id).toBeDefined();
     expect(data.media_type).toContain('pdf');
+    expect(data.raw_text).toBe(pageText);
   });
 
   test('T1.03.2: Upload Markdown document; verify immediate parsing and section extraction', async ({ request }) => {

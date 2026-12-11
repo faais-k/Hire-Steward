@@ -185,17 +185,18 @@ test.describe('Tier 3: Combination 02 - Target-Role Discovery, Compensation Floo
     expect(body.eligible_to_submit).toBe(false);
   });
 
-  test('5. Enforce 30-day same-company cooldown gate', async ({ request }) => {
+  test('5. Enforce the same-company cooldown for substantially identical postings', async ({ request }) => {
     test.setTimeout(60000);
     const companyName = `Apex Robotics Corp ${testRunId}`;
-    // Ingest two jobs under the same company
+    // The two postings represent the same work under distinct requisition titles.
+    const description = 'Lead AI systems design for humanoid robotics. Requires deep reinforcement learning.';
     const job1Res = await request.post('/api/v1/jobs/intake', {
       headers: LOOPBACK_AUTH_HEADERS,
       data: {
         title: `Lead Autonomous AI Architect ${testRunId}`,
         company: companyName,
         location: 'Remote',
-        description: 'Lead AI systems design for humanoid robotics. Requires deep reinforcement learning.',
+        description,
       },
     });
     expect(job1Res.status()).toBe(201);
@@ -204,10 +205,10 @@ test.describe('Tier 3: Combination 02 - Target-Role Discovery, Compensation Floo
     const job2Res = await request.post('/api/v1/jobs/intake', {
       headers: LOOPBACK_AUTH_HEADERS,
       data: {
-        title: `Senior Motion Planning Engineer ${testRunId}`,
+        title: `Senior Robotics AI Architect ${testRunId}`,
         company: companyName,
         location: 'Remote',
-        description: 'Motion planning and perception algorithms for autonomous systems.',
+        description,
       },
     });
     expect(job2Res.status()).toBe(201);

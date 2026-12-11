@@ -11,9 +11,12 @@ const CANONICAL_ROLES = [
 
 export const SettingsView: React.FC = () => {
   // Existing 3 fields
-  const [cooldownDays, setCooldownDays] = useState<number>(30);
-  const [dailyCap, setDailyCap] = useState<number>(5);
+  const [cooldownDays, setCooldownDays] = useState<number>(14);
+  const [dailyCap, setDailyCap] = useState<number | null>(null);
   const [minCompAmount, setMinCompAmount] = useState<string>('100000.00');
+  const [useMonthlyFloors, setUseMonthlyFloors] = useState(false);
+  const [remoteFloor, setRemoteFloor] = useState('');
+  const [onsiteFloor, setOnsiteFloor] = useState('');
 
   // 8 Missing fields
   const [targetRoles, setTargetRoles] = useState<string[]>(CANONICAL_ROLES);
@@ -41,9 +44,12 @@ export const SettingsView: React.FC = () => {
     api.getSettings()
       .then((s: UserSettings) => {
         if (active) {
-          const cd = s.same_company_cooldown_days ?? s.application_cooldown_days ?? 30;
-          const dc = s.daily_application_cap ?? s.daily_submission_cap ?? 5;
+          const cd = s.same_company_cooldown_days ?? s.application_cooldown_days ?? 14;
+          const dc = s.daily_application_cap === undefined ? s.daily_submission_cap ?? null : s.daily_application_cap;
           const comp = s.minimum_compensation?.amount ?? '100000.00';
+          const remote = s.remote_compensation_floor_inr_monthly ?? '';
+          const onsite = s.onsite_hybrid_compensation_floor_inr_monthly ?? '';
+          const monthly = s.remote_compensation_floor_inr_monthly != null && s.onsite_hybrid_compensation_floor_inr_monthly != null;
           const tr = s.target_roles ?? [];
           const tl = s.target_locations ?? [];
           const wa = s.workplace_arrangements ?? [];
@@ -57,6 +63,9 @@ export const SettingsView: React.FC = () => {
           setCooldownDays(cd);
           setDailyCap(dc);
           setMinCompAmount(comp);
+          setUseMonthlyFloors(monthly);
+          setRemoteFloor(remote);
+          setOnsiteFloor(onsite);
           setTargetRoles(tr);
           setTargetLocations(tl);
           setWorkplaceArrangements(wa);
@@ -68,7 +77,7 @@ export const SettingsView: React.FC = () => {
           setAllowBroadenedRoles(broadened);
 
           const hash = JSON.stringify({
-            cd, dc, comp, tr, tl, wa, sr, aiMode, aiBudget, autoTailor, simMode, broadened,
+            cd, dc, comp, monthly, remote, onsite, tr, tl, wa, sr, aiMode, aiBudget, autoTailor, simMode, broadened,
           });
           setInitialStateHash(hash);
         }
@@ -86,6 +95,9 @@ export const SettingsView: React.FC = () => {
       cd: cooldownDays,
       dc: dailyCap,
       comp: minCompAmount,
+      monthly: useMonthlyFloors,
+      remote: remoteFloor,
+      onsite: onsiteFloor,
       tr: targetRoles,
       tl: targetLocations,
       wa: workplaceArrangements,
@@ -102,6 +114,9 @@ export const SettingsView: React.FC = () => {
     cooldownDays,
     dailyCap,
     minCompAmount,
+    useMonthlyFloors,
+    remoteFloor,
+    onsiteFloor,
     targetRoles,
     targetLocations,
     workplaceArrangements,
@@ -116,10 +131,13 @@ export const SettingsView: React.FC = () => {
   // Validation
   const validationError = useMemo(() => {
     if (!Number.isInteger(cooldownDays) || cooldownDays < 0 || cooldownDays > 730) return 'Cooldown must be a whole number from 0 to 730 days.';
-    if (!Number.isInteger(dailyCap) || dailyCap < 1 || dailyCap > 100) return 'Daily application cap must be a whole number from 1 to 100.';
+    if (dailyCap !== null && (!Number.isInteger(dailyCap) || dailyCap < 1 || dailyCap > 100)) return 'Daily application cap must be a whole number from 1 to 100.';
+    if (useMonthlyFloors && [remoteFloor, onsiteFloor].some(amount => !/^\d+(?:\.\d{1,2})?$/.test(amount))) {
+      return 'Enter both monthly minimums as non-negative rupee amounts with up to two decimal places.';
+    }
     if (!Number.isFinite(aiBudgetLimitUsd) || aiBudgetLimitUsd < 0 || aiBudgetLimitUsd > 1000) return 'AI budget cap must be between $0.00 and $1,000.00.';
     return null;
-  }, [cooldownDays, dailyCap, aiBudgetLimitUsd]);
+  }, [cooldownDays, dailyCap, aiBudgetLimitUsd, useMonthlyFloors, remoteFloor, onsiteFloor]);
 
   // Handlers for dynamic role pills
   const handleAddRole = (roleToAdd: string) => {
@@ -176,13 +194,19 @@ export const SettingsView: React.FC = () => {
         ai_provider_mode: aiProviderMode,
         ai_budget_limit_usd: aiBudgetLimitUsd,
         allow_broadened_roles: allowBroadenedRoles,
-        minimum_compensation: { amount: minCompAmount, currency: 'INR' },
+        ...(useMonthlyFloors ? {
+          remote_compensation_floor_inr_monthly: remoteFloor,
+          onsite_hybrid_compensation_floor_inr_monthly: onsiteFloor,
+        } : { minimum_compensation: { amount: minCompAmount, currency: 'INR' } }),
       });
 
       const hash = JSON.stringify({
         cd: cooldownDays,
         dc: dailyCap,
         comp: minCompAmount,
+        monthly: useMonthlyFloors,
+        remote: remoteFloor,
+        onsite: onsiteFloor,
         tr: targetRoles,
         tl: targetLocations,
         wa: workplaceArrangements,
@@ -456,7 +480,7 @@ export const SettingsView: React.FC = () => {
                   style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--color-border, #cbd5e1)' }}
                 />
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary, #64748b)' }}>
-                  Prevents duplicate applications to the exact same employer within this window (default: 30 days).
+                  Holds substantially similar postings from the same employer within this window.
                 </span>
               </div>
 
@@ -469,19 +493,28 @@ export const SettingsView: React.FC = () => {
                   id="settings-daily-cap"
                   type="number"
                   className="form-control"
-                  value={dailyCap}
-                  onChange={(e) => setDailyCap(Number(e.target.value))}
+                  value={dailyCap ?? ''}
+                  onChange={(e) => setDailyCap(e.target.value === '' ? null : Number(e.target.value))}
                   min={1}
                   max={100}
                   style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--color-border, #cbd5e1)' }}
                 />
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary, #64748b)' }}>
-                  Maximum tailored application plans allowed per 24-hour cycle.
+                  Leave blank for unlimited. Provider and email limits still apply.
                 </span>
               </div>
 
               {/* Minimum Compensation Floor */}
-              <div className="form-group">
+              {useMonthlyFloors ? (
+                <div className="form-group">
+                  <label htmlFor="settings-remote-floor" className="form-label">Remote minimum (INR/month)</label>
+                  <input id="settings-remote-floor" inputMode="decimal" className="form-control"
+                    value={remoteFloor} onChange={(event) => setRemoteFloor(event.target.value)} />
+                  <label htmlFor="settings-onsite-floor" className="form-label">On-site and hybrid minimum (INR/month)</label>
+                  <input id="settings-onsite-floor" inputMode="decimal" className="form-control"
+                    value={onsiteFloor} onChange={(event) => setOnsiteFloor(event.target.value)} />
+                </div>
+              ) : <div className="form-group">
                 <label htmlFor="settings-min-comp" className="form-label" style={{ fontSize: '12px', fontWeight: 600 }}>
                   Minimum Compensation Floor (INR/year)
                 </label>
@@ -496,7 +529,12 @@ export const SettingsView: React.FC = () => {
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary, #64748b)' }}>
                   Deterministic floor: jobs below this verified compensation threshold are ineligible.
                 </span>
-              </div>
+                <button type="button" className="btn-secondary" onClick={() => {
+                  setRemoteFloor('25000.00');
+                  setOnsiteFloor('30000.00');
+                  setUseMonthlyFloors(true);
+                }}>Use separate monthly minimums</button>
+              </div>}
             </div>
           </div>
 
@@ -519,8 +557,8 @@ export const SettingsView: React.FC = () => {
                 >
                   <option value="OFFLINE_MOCK">OFFLINE_MOCK (Deterministic, Zero Egress, $0.00)</option>
                   <option value="OLLAMA">Ollama (Local evidence selection)</option>
-                  <option value="ANTHROPIC">ANTHROPIC (Claude 3.5 Sonnet / Haiku)</option>
-                  <option value="OPENAI">OPENAI (GPT-4o / GPT-4o-mini)</option>
+                  <option value="ANTHROPIC">Anthropic (hosted drafting unavailable)</option>
+                  <option value="OPENAI">OpenAI (hosted drafting unavailable)</option>
                   <option value="DISABLED">DISABLED (Pure Manual Rule Matching)</option>
                 </select>
               </div>
@@ -528,7 +566,7 @@ export const SettingsView: React.FC = () => {
               {/* AI Budget Ceiling USD */}
               <div>
                 <label htmlFor="settings-ai-budget-input" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '6px' }}>
-                  AI Monthly Budget Cap (USD)
+                  AI Spend Cap (USD)
                 </label>
                 <div style={{ display: 'flex', alignItems: 'center' }}>
                   <span style={{ padding: '8px 12px', backgroundColor: 'var(--color-bg-subtle, #f1f5f9)', border: '1px solid var(--color-border, #cbd5e1)', borderRight: 'none', borderRadius: '6px 0 0 6px', fontSize: '13px' }}>
@@ -547,7 +585,7 @@ export const SettingsView: React.FC = () => {
                   />
                 </div>
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary, #64748b)' }}>
-                  Hard pre-socket budget limit (default: $5.00). Paid calls above this cap require explicit approval.
+                  Applies to recorded spend and outstanding reservations. Requests that exceed the cap are blocked.
                 </span>
               </div>
             </div>

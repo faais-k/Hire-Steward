@@ -79,6 +79,7 @@ def test_scheduled_discovery_is_offline_by_default(session_factory, monkeypatch)
 
 def test_scheduled_discovery_runs_only_due_authorized_boards(session_factory, monkeypatch):
     monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "greenhouse/approved-board,greenhouse/not-due,lever/review-expired")
     requests = []
 
     def fetch(request):
@@ -110,6 +111,7 @@ def test_scheduled_discovery_runs_only_due_authorized_boards(session_factory, mo
         approved = create_employer_subscription(session, "greenhouse", "approved-board")
         cooled_down = create_employer_subscription(session, "greenhouse", "not-due")
         session.get(DiscoveryCheckpoint, cooled_down.id).last_successful_run_at = now
+        create_employer_subscription(session, "greenhouse", "approved-board-other")
         create_employer_subscription(session, "lever", "review-expired")
         task, _ = enqueue_task(session, "DISCOVERY_POLL")
     worker = BackgroundWorker(session_factory)
@@ -119,7 +121,7 @@ def test_scheduled_discovery_runs_only_due_authorized_boards(session_factory, mo
         result = session.get(BackgroundTask, task.id).result_json
         assert result["status"] == "COMPLETED"
         assert result["jobs_ingested"] == 1
-        assert result["boards_skipped"] == 2
+        assert result["boards_skipped"] == 3
         assert session.scalar(select(DiscoveryRun)).subscription_id == approved.id
         assert session.scalar(select(JobPosting)).subscription_id == approved.id
         assert session.scalar(select(JobPostingSnapshot)).title == "AI Engineer"
@@ -137,6 +139,7 @@ def test_scheduled_discovery_runs_only_due_authorized_boards(session_factory, mo
 
 def test_scheduled_discovery_resumes_throttled_board_after_worker_restart(session_factory, monkeypatch):
     monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "lever/approved-board")
     now = datetime.now(timezone.utc)
     clock = [now]
     for service in (background_worker, job_discovery, source_request_budget):
@@ -205,9 +208,10 @@ def test_scheduled_discovery_resumes_throttled_board_after_worker_restart(sessio
         assert sorted(result["boards_completed"] for result in results) == [0, 0, 1]
 
 
-@pytest.mark.parametrize("change", ["superseded", "expired", "paused", "stale_review"])
+@pytest.mark.parametrize("change", ["superseded", "expired", "paused", "stale_review", "allowlist_removed"])
 def test_scheduled_continuation_drops_stale_board_run(session_factory, monkeypatch, change):
     monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "lever/approved-board")
     now = datetime.now(timezone.utc)
 
     def fetch(_request):
@@ -247,6 +251,8 @@ def test_scheduled_continuation_drops_stale_board_run(session_factory, monkeypat
             "source": "lever", "subscription_id": board.id, "continuation_run_id": run.id,
         })
 
+    if change == "allowlist_removed":
+        monkeypatch.delenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS")
     worker = BackgroundWorker(session_factory)
     assert worker.run_once()
     assert not worker.run_once()

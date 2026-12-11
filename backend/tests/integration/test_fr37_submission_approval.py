@@ -130,6 +130,7 @@ def approved_source(request, monkeypatch):
     headers = local_headers()
     monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
     board = "Synthetic-FR37"
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", f"ashby/{board}")
     provider_id = str(uuid4())
     body = {
         "apiVersion": "1",
@@ -137,10 +138,11 @@ def approved_source(request, monkeypatch):
             "title": "AI Engineer",
             "descriptionPlain": "Build reproducible Python services and evaluate retrieval.",
             "isListed": True,
+            "isRemote": True,
             "jobUrl": f"https://jobs.ashbyhq.com/{board}/{provider_id}",
             "compensation": {"summaryComponents": [{
                 "compensationType": "Salary", "interval": "1 YEAR", "currencyCode": "INR",
-                "minValue": 190000, "maxValue": 220000,
+                "minValue": 319000, "maxValue": 350000,
             }]},
         }],
     }

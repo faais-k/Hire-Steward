@@ -79,7 +79,7 @@ def test_user_settings_service_and_api() -> None:
     data = resp.json()
     assert "target_roles" in data
     assert "same_company_cooldown_days" in data
-    assert data["same_company_cooldown_days"] == 30
+    assert data["same_company_cooldown_days"] == 14
     assert data["minimum_compensation"]["currency"] == "INR"
 
     # 2. PUT /api/v1/settings

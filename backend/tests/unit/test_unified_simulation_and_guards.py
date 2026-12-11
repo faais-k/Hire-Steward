@@ -55,7 +55,11 @@ from backend.app.services.submission_eligibility import (
     evaluate_submission_eligibility,
 )
 from backend.app.domain.application_tracking import ApplicationStatus
-from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
+from backend.tests.trusted_compensation_fixtures import (
+    review_frozen_test_packet,
+    seed_matching_posting_descriptions,
+    seed_trusted_compensation,
+)
 
 
 def _sha256(text: str) -> str:
@@ -100,6 +104,7 @@ def test_db():
             run_id="r1",
             source_raw_hash="a" * 64,
             title="Senior Distributed Systems Architect",
+            workplace_type="remote",
             description_plain="Build highly reliable local-first distributed applications.",
         )
         sess.add(snap)
@@ -575,6 +580,7 @@ class TestUnknownEmployerIdentityGate:
             last_seen_run_id="r1",
         )
         test_db.add(posting2)
+        seed_matching_posting_descriptions(test_db, test_db.get_one(JobPosting, "job-1"), posting2)
 
         # Prior application to job-1 (same apex-tech employer) in APPLIED status
         prior_app = TrackedApplication(

@@ -22,6 +22,8 @@ CRITICAL INVARIANTS:
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -43,6 +45,7 @@ from backend.app.evaluation.coordinator import OfflineEvaluationCoordinator
 from backend.app.evaluation.credentials import (
     ProviderCredentials,
     get_anthropic_api_key,
+    get_groq_api_key,
     get_openai_api_key,
     load_provider_credentials,
 )
@@ -556,6 +559,87 @@ def test_credentials_secret_masking_and_no_leakage() -> None:
     assert empty_creds.has_openai is False
 
 
+def test_provider_config_file_supports_credential_and_ollama_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_file = tmp_path / "providers.json"
+    config_file.write_text(json.dumps({
+        "HIRE_STEWARD_GROQ_API_KEY": "fixture-file-value",
+        "HIRE_STEWARD_OPENAI_API_KEY": "fixture-disabled-by-environment",
+        "HIRE_STEWARD_OLLAMA_BASE_URL": "http://127.0.0.1:11435",
+        "HIRE_STEWARD_OLLAMA_MODEL": "local-fixture:tiny",
+    }), encoding="utf-8")
+    monkeypatch.setenv("HIRE_STEWARD_PROVIDER_CONFIG_FILE", str(config_file))
+    monkeypatch.setenv("HIRE_STEWARD_OPENAI_API_KEY", "")
+    monkeypatch.delenv("HIRE_STEWARD_GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("HIRE_STEWARD_OLLAMA_BASE_URL", raising=False)
+    monkeypatch.setenv("HIRE_STEWARD_OLLAMA_MODEL", "process-fixture:tiny")
+
+    credentials = load_provider_credentials()
+    assert credentials.configuration_error is None
+    assert credentials.groq_api_key == SecretStr("fixture-file-value")
+    assert get_groq_api_key() == credentials.groq_api_key
+    assert get_openai_api_key() is None
+    assert credentials.ollama_base_url == "http://127.0.0.1:11435"
+    assert credentials.ollama_model == "process-fixture:tiny"
+    assert "fixture-file-value" not in credentials.model_dump_json()
+
+
+@pytest.mark.parametrize("file_contents", [
+    b'{"HIRE_STEWARD_GROQ_API_KEY": "opaque-fixture"',
+    b'{"HIRE_STEWARD_GROQ_API_KEY": "opaque-fixture", "DATABASE_URL": "ignored-fixture"}',
+    b'{"HIRE_STEWARD_GROQ_API_KEY": "one", "HIRE_STEWARD_GROQ_API_KEY": "two"}',
+    b'{"HIRE_STEWARD_GROQ_API_KEY": false}',
+    b'{"HIRE_STEWARD_GROQ_API_KEY": "line\\nbreak"}',
+    b'\xff',
+    b' ' * (16 * 1024 + 1),
+], ids=["malformed", "unknown-key", "duplicate", "wrong-type", "control-character", "invalid-utf8", "oversize"])
+def test_invalid_provider_config_file_exposes_only_safe_error(tmp_path: Path, file_contents: bytes) -> None:
+    config_file = tmp_path / "confidential-filename.json"
+    config_file.write_bytes(file_contents)
+
+    credentials = load_provider_credentials({
+        "HIRE_STEWARD_PROVIDER_CONFIG_FILE": str(config_file),
+        "HIRE_STEWARD_OPENAI_API_KEY": "environment-fixture",
+    })
+
+    assert credentials.configuration_error == "INVALID_PROVIDER_CONFIG_FILE"
+    assert credentials.openai_api_key == SecretStr("environment-fixture")
+    assert not credentials.has_groq
+    assert credentials.has_ollama
+    assert "confidential-filename" not in credentials.model_dump_json()
+    assert "opaque-fixture" not in credentials.model_dump_json()
+
+
+@pytest.mark.parametrize("unsafe_path", ["providers.json", r"\\example.invalid\share\providers.json"])
+def test_provider_config_file_requires_an_absolute_local_path(unsafe_path: str) -> None:
+    credentials = load_provider_credentials({"HIRE_STEWARD_PROVIDER_CONFIG_FILE": unsafe_path})
+
+    assert credentials.configuration_error == "INVALID_PROVIDER_CONFIG_FILE"
+
+
+def test_provider_config_file_requires_a_regular_file(tmp_path: Path) -> None:
+    credentials = load_provider_credentials({"HIRE_STEWARD_PROVIDER_CONFIG_FILE": str(tmp_path)})
+
+    assert credentials.configuration_error == "INVALID_PROVIDER_CONFIG_FILE"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows network drive lookup")
+def test_provider_config_file_rejects_windows_network_drive_before_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ctypes import windll
+
+    def unexpected_file_access(*args, **kwargs):
+        pytest.fail("Mapped network drive must be rejected before filesystem access")
+
+    config_file = tmp_path / "providers.json"
+    with monkeypatch.context() as patch:
+        patch.setattr(windll.kernel32, "GetDriveTypeW", lambda _: 4)  # DRIVE_REMOTE
+        patch.setattr(Path, "lstat", unexpected_file_access)
+        credentials = load_provider_credentials({"HIRE_STEWARD_PROVIDER_CONFIG_FILE": str(config_file)})
+
+    assert credentials.configuration_error == "INVALID_PROVIDER_CONFIG_FILE"
+
+
 # ==============================================================================
 # 4. BUDGET RESERVATION AND LIABILITY TESTS
 # ==============================================================================
@@ -570,12 +654,12 @@ def test_budget_estimation_and_rates() -> None:
     anthropic_est = estimate_call_cost("claude-sonnet-5-5", estimated_input_tokens=1800, max_output_tokens=1000)
     assert anthropic_est == pytest.approx(0.0142, rel=1e-3)
 
-    # OpenAI: 1,800 in tokens ($2.50/M) + 1,000 out tokens ($10/M)
-    # in = 1,800 * 0.0000025 = 0.0045
+    # OpenAI: 1,800 in tokens ($2.00/M) + 1,000 out tokens ($10/M)
+    # in = 1,800 * 0.000002 = 0.0036
     # out = 1,000 * 0.000010 = 0.0100
-    # total = 0.0145
+    # total = 0.0136
     openai_est = estimate_call_cost("gpt-6.1-sol", estimated_input_tokens=1800, max_output_tokens=1000)
-    assert openai_est == pytest.approx(0.0145, rel=1e-3)
+    assert openai_est == pytest.approx(0.0136, rel=1e-3)
 
     # Actual cost calculation
     actual_anthropic = calculate_actual_cost("claude-sonnet-5-5", reported_input_tokens=1500, reported_output_tokens=200)

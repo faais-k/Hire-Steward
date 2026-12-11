@@ -21,6 +21,12 @@ from backend.app.adapters.base import (
     parse_retry_after,
     resolve_base_url,
 )
+from backend.app.adapters.greenhouse_form import (
+    GREENHOUSE_FORM_JOB_ID,
+    GreenhouseForm,
+    invalid_greenhouse_form,
+    parse_greenhouse_form,
+)
 from backend.app.adapters.job_sources import JobSourceAdapter
 from backend.app.adapters.lever import clean_control_characters, html_to_plain_text
 from backend.app.domain.job_posting import (
@@ -39,6 +45,7 @@ GREENHOUSE_SOURCE_NAME = "greenhouse"
 GREENHOUSE_DEFAULT_BASE_URL = "https://boards-api.greenhouse.io"
 GREENHOUSE_ENV_VAR = "GREENHOUSE_API_BASE_URL"
 DEFAULT_PAGE_LIMIT = 100
+_MAX_FORM_BYTES = 2 * 1024 * 1024
 
 
 class GreenhouseAdapter(JobSourceAdapter):
@@ -64,7 +71,44 @@ class GreenhouseAdapter(JobSourceAdapter):
     @property
     def base_url(self) -> str:
         return self._base_url
-        return GREENHOUSE_SOURCE_NAME
+
+    def fetch_application_questions(self, employer_handle: str, posting_id: str) -> GreenhouseForm:
+        """Read the official Job Board detail with application questions enabled."""
+        if not EMPLOYER_HANDLE_PATTERN.fullmatch(employer_handle) or not GREENHOUSE_FORM_JOB_ID.fullmatch(posting_id):
+            raise invalid_greenhouse_form()
+        if self._client is None:
+            raise NotImplementedError("Greenhouse question previews require the public source client")
+        url = f"{GREENHOUSE_DEFAULT_BASE_URL}/v1/boards/{employer_handle}/jobs/{posting_id}?questions=true"
+        headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+        try:
+            with self._client.stream("GET", url, headers=headers) as response:
+                identity_encoding = response.headers.get("Content-Encoding", "identity").lower() == "identity"
+                if response.status_code == 503:
+                    challenge_headers = {
+                        name: response.headers[name] for name in ("cf-mitigated", "cf-chl-bypass") if name in response.headers
+                    }
+                    prefix = next(response.iter_bytes(chunk_size=4096), b"") if identity_encoding and not challenge_headers else b""
+                    check_anti_bot_challenge(httpx.Response(
+                        response.status_code, headers=challenge_headers, content=prefix,
+                    ), GREENHOUSE_SOURCE_NAME)
+                if response.status_code != 200:
+                    raise SourceHttpError("Greenhouse did not return application-question metadata", response.status_code)
+                if not identity_encoding:
+                    raise invalid_greenhouse_form()
+                body = bytearray()
+                for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                    if len(body) + len(chunk) > _MAX_FORM_BYTES:
+                        raise invalid_greenhouse_form()
+                    body.extend(chunk)
+        except httpx.TimeoutException:
+            raise SourceTimeoutError("Greenhouse application question request timed out") from None
+        except httpx.RequestError:
+            raise SourceHttpError("Greenhouse application question request failed", 0) from None
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            raise invalid_greenhouse_form() from None
+        return parse_greenhouse_form(payload, posting_id)
 
     def fetch_page(
         self, employer_handle: str, skip: int = 0, limit: int = DEFAULT_PAGE_LIMIT

@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from typing import TypedDict
 from enum import StrEnum
 
 
@@ -9,6 +10,7 @@ FILENAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\Z")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 BLOB_STORAGE_DIRECTORY = "sha256"
 MAX_EVIDENCE_SPAN_BYTES = 4096
+GITHUB_EVIDENCE_IMPORT_EVENT = "GITHUB_EVIDENCE_IMPORT_VERIFIED"
 
 
 class CandidateEvidenceError(Exception):
@@ -21,6 +23,18 @@ class CandidateEvidenceError(Exception):
 class DocumentState(StrEnum):
     ACTIVE = "ACTIVE"
     RETIRED = "RETIRED"
+
+
+class DeclaredEvidenceSource(StrEnum):
+    PERSONAL = "PERSONAL"
+    PUBLIC = "PUBLIC"
+
+
+class GitHubEvidenceSource(TypedDict):
+    repository: str
+    commit_sha: str
+    path: str
+    source_url: str
 
 
 class FactType(StrEnum):
@@ -44,6 +58,11 @@ class ReservationState(StrEnum):
     STAGING = "STAGING"
     READY_TO_PLACE = "READY_TO_PLACE"
     PLACED = "PLACED"
+
+
+def is_quarantined_evidence_name(name: str) -> bool:
+    compact = re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", name).casefold())
+    return "swarmlens" in compact
 
 
 def sanitize_filename(value: str) -> str:

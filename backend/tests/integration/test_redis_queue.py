@@ -266,6 +266,7 @@ def test_scheduled_discovery_redelivers_due_cursor_from_postgres(
     upgrade(postgres_database)
     factory = postgres_database.session_factory
     monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "lever/test-continuation")
     # Subscription leases are issued by PostgreSQL using its real clock.
     with factory() as session:
         observed_at = job_discovery._get_db_wall_clock(session).astimezone(timezone.utc)
@@ -374,6 +375,7 @@ def test_discovery_recovers_initial_task_crash_with_active_board_lease(redis_tra
     upgrade(postgres_database)
     factory = postgres_database.session_factory
     monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "lever/initial-worker-crash")
     with factory() as session:
         current_time = session.scalar(select(func.clock_timestamp()))
     for service in (background_worker, job_discovery, source_request_budget):

@@ -18,6 +18,10 @@ HEADERS = {"host": "localhost", "origin": "http://localhost"}
 @pytest.fixture
 def workspace(monkeypatch):
     monkeypatch.delenv("LIVE_DISCOVERY_ENABLED", raising=False)
+    monkeypatch.setenv(
+        "HIRE_STEWARD_LIVE_DISCOVERY_BOARDS",
+        " greenhouse/EXAMPLE-Company,greenhouse/a-second-board,ashby/example-company,lever/example-company ",
+    )
     engine = create_migrated_sqlite_engine()
     factory = sessionmaker(bind=engine)
     app = create_app(session_factory=factory, enable_background_services=False)
@@ -54,6 +58,45 @@ def test_sync_returns_an_explicit_offline_gate_without_work(workspace):
     assert response.json()["detail"] == "LIVE_DISCOVERY_DISABLED"
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(DiscoveryRun)) == 0
+
+
+def test_source_capabilities_identify_supported_paths_without_enabling_them(workspace):
+    _, client, _ = workspace
+    response = client.get("/api/v1/sources", headers=HEADERS)
+    assert response.status_code == 200
+    sources = {source["source_name"]: source for source in response.json()}
+    assert {name: source["supported_actions"] for name, source in sources.items()} == {
+        "ashby": ["PUBLIC_READ", "MANUAL_ONLY"],
+        "fixtures": ["UNSUPPORTED"],
+        "greenhouse": ["PUBLIC_READ", "PUBLIC_FORM_PREVIEW", "MANUAL_ONLY"],
+        "lever": ["PUBLIC_READ", "AUTHORIZED_API_SUBMIT"],
+        "manual": ["MANUAL_ONLY"],
+    }
+    assert all(not source["live_fetching_enabled"] for source in sources.values())
+
+
+def test_live_sync_denies_a_reviewed_board_without_operator_authorization(workspace, monkeypatch):
+    app, client, factory = workspace
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "greenhouse/example-company-other")
+    subscription_id = _configure_board(client)
+    calls = []
+
+    def fetch(request):
+        calls.append(request)
+        return httpx.Response(200, json={"jobs": []})
+
+    app.state.discovery_transport = httpx.MockTransport(fetch)
+    response = client.post(
+        "/api/v1/sources/greenhouse/sync", json={"subscription_id": subscription_id}, headers=HEADERS,
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "SOURCE_BOARD_NOT_ALLOWED"
+    assert calls == []
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(DiscoveryRun)) == 0
+        assert session.get(DiscoveryCheckpoint, subscription_id).consecutive_failure_count == 0
 
 
 def test_subscription_lifecycle_is_source_scoped(workspace):

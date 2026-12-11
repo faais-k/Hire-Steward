@@ -1,0 +1,398 @@
+"""Review and settle one browser delivery through the approved HTML form contract."""
+
+from base64 import b64decode, b64encode
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import hmac
+import json
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import re
+from secrets import token_bytes
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Thread
+import time
+from uuid import uuid4
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from backend.app.db.models import (
+    BackgroundTask, BrowserDispatch, CandidateProfile, CompensationPreference, EmployerSubscription, GmailDispatch, JobPosting, JobSource,
+    LeverDispatch, SubmissionPlanModel, TrackedApplication,
+)
+from backend.app.domain.application_tracking import SubmissionConfirmRequest
+from backend.app.services.application_tracking import confirm_application_submission
+from backend.app.services.audit import record_audit_event
+from backend.app.services.background_worker import _get_db_wall_clock, _lease_is_current, enqueue_task
+from backend.app.services.browser_process import fence_browser_process
+from backend.app.services.job_discovery import get_recent_public_observation
+from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
+from backend.app.services.preferences import get_minimum_compensation
+from backend.app.services.simulation_service import SimulationError, SimulationNotFoundError, load_authorized_packet
+
+
+_EXECUTOR = Path(__file__).resolve().parents[3] / "frontend/server/browser-executor.mjs"
+_REVIEW_KEY = token_bytes(32)
+_REVIEW_TTL = 300
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+_TARGET = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})(/[A-Za-z0-9/_-]{1,200})")
+_EXECUTOR_ENV = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"}
+_BROWSER_SLOT = BoundedSemaphore(1)
+_POST_BUDGET = 8
+_ASSISTANCE_REASONS = frozenset({
+    "BROWSER_LOGIN_REQUIRED", "BROWSER_SESSION_EXPIRED", "BROWSER_MFA_REQUIRED", "BROWSER_OTP_REQUIRED", "BROWSER_CAPTCHA_REQUIRED",
+})
+_REVIEW_AGAIN_REASONS = _ASSISTANCE_REASONS | {
+    "BROWSER_FORM_REVIEW_REQUIRED", "BROWSER_FORM_VALIDATION_FAILED", "BROWSER_FORM_UNAVAILABLE",
+    "BROWSER_EXECUTOR_UNAVAILABLE", "BROWSER_FORM_TIMEOUT", "BROWSER_WORKER_INTERRUPTED_BEFORE_POST",
+}
+TASK_TYPE = "BROWSER_APPLICATION_DISPATCH"
+
+
+class BrowserDispatchError(Exception):
+    def __init__(self, code: str, http_status: int = 409) -> None:
+        super().__init__(code)
+        self.code = code
+        self.http_status = http_status
+
+
+def configured_target(session: Session) -> str | None:
+    """This release permits browser egress only from an isolated verification workspace."""
+    if os.getenv("HIRE_STEWARD_BROWSER_STOP", "").lower() == "true":
+        return None
+    url = session.get_bind().url
+    if not (url.database in {"jobpilot_test", "jobpilot_e2e"} or (url.get_backend_name() == "sqlite" and url.database in {None, ":memory:"})):
+        return None
+    target = os.getenv("HIRE_STEWARD_BROWSER_TEST_TARGET", "")
+    match = _TARGET.fullmatch(target)
+    return target if match and 1024 <= int(match[1]) <= 65535 else None
+
+
+@dataclass(frozen=True)
+class BrowserPacket:
+    posting_id: str
+    application_id: str
+    application_version: int
+    target: str
+    fingerprint: str
+    resume: str = field(repr=False)
+    cover_letter: str = field(repr=False)
+    inputs: dict[str, str] = field(repr=False)
+
+
+def _prepare(session: Session, plan_id: str, *, claim_id: str | None = None) -> BrowserPacket:
+    target = configured_target(session)
+    if target is None:
+        raise BrowserDispatchError("BROWSER_SUBMISSION_DISABLED", 403)
+    if claim_id:
+        session.scalar(select(EmployerSubscription.id)
+            .join(JobSource, JobSource.source_name == EmployerSubscription.source_name)
+            .join(JobPosting, JobPosting.subscription_id == EmployerSubscription.id)
+            .join(SubmissionPlanModel, SubmissionPlanModel.job_posting_id == JobPosting.id)
+            .where(SubmissionPlanModel.id == plan_id)
+            .with_for_update(read=True, of=(EmployerSubscription, JobSource)))
+    try:
+        plan, tracked, posting = load_authorized_packet(session, plan_id, exclude_browser_dispatch_id=claim_id)
+    except SimulationNotFoundError as exc:
+        raise BrowserDispatchError(exc.code, 404) from None
+    except SimulationError as exc:
+        raise BrowserDispatchError(exc.code) from None
+    if os.getenv("HIRE_STEWARD_BROWSER_TEST_POSTING") != f"{posting.posting_id}:{posting.current_raw_hash}":
+        raise BrowserDispatchError("BROWSER_POSTING_NOT_AUTHORIZED", 403)
+    observation = get_recent_public_observation(session, posting, lock_witness=claim_id is not None)
+    if observation is None:
+        raise BrowserDispatchError("BROWSER_POSTING_NOT_VERIFIED")
+    _, subscription, witness = observation
+    if plan.answers_json:
+        raise BrowserDispatchError("BROWSER_QUESTIONS_REQUIRE_HANDOFF")
+    for model in (GmailDispatch, LeverDispatch):
+        if session.scalar(select(model.id).where(model.posting_id == posting.id, model.status != "REJECTED")):
+            raise BrowserDispatchError("APPLICATION_ALREADY_CLAIMED_BY_ANOTHER_CHANNEL")
+    profile = session.get(CandidateProfile, "default", populate_existing=True, with_for_update={"read": True})
+    email = (profile.contact_info or {}).get("email") if profile else None
+    if not profile or not profile.name.strip() or not isinstance(email, str) or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise BrowserDispatchError("BROWSER_APPLICANT_CONTACT_REQUIRED", 422)
+    assert plan.resume_markdown is not None and plan.cover_letter_markdown is not None
+    try:
+        resume, cover = render_packet_pdf(plan.resume_markdown), render_packet_pdf(plan.cover_letter_markdown)
+    except PacketPdfError:
+        raise BrowserDispatchError("BROWSER_ATTACHMENT_INVALID", 422) from None
+    fingerprint = sha256(json.dumps([
+        plan.id, plan.packet_sha256, tracked.id, tracked.version, witness, subscription.id, subscription.employer_handle,
+        posting.posting_id, target, profile.revision, profile.name, email, sha256(resume).hexdigest(), sha256(cover).hexdigest(),
+    ]).encode()).hexdigest()
+    return BrowserPacket(
+        posting.id, tracked.id, tracked.version, target, fingerprint, plan.resume_markdown, plan.cover_letter_markdown,
+        {"url": target, "employer": subscription.employer_handle, "posting": posting.posting_id, "name": profile.name,
+         "email": email, "resume": b64encode(resume).decode(), "cover_letter": b64encode(cover).decode()},
+    )
+
+
+def _run(packet: BrowserPacket, form_sha256: str | None = None, authorize: Callable[[], int] | None = None) -> dict:
+    if not _BROWSER_SLOT.acquire(blocking=False):
+        return {"status": "ACTION_NEEDED", "reason": "BROWSER_EXECUTOR_BUSY"}
+    inputs = {**packet.inputs, "form_sha256": form_sha256}
+    may_have_posted = False
+    try:
+        with TemporaryDirectory(prefix="hire-steward-browser-") as scratch, ExitStack() as resources:
+            env = {name: value for name, value in os.environ.items() if name.upper() in _EXECUTOR_ENV}
+            env.update(TMPDIR=scratch, TEMP=scratch, TMP=scratch)
+            process = resources.enter_context(subprocess.Popen(
+                ["node", str(_EXECUTOR)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+            ))
+            resources.enter_context(fence_browser_process(process.pid))
+            assert process.stdin is not None and process.stdout is not None
+            messages: Queue[bytes] = Queue()
+
+            def read_executor() -> None:
+                assert process.stdout is not None
+                while line := process.stdout.readline(65537):
+                    if len(line) > 65536:
+                        break
+                    messages.put(line)
+                messages.put(b"")
+
+            deadline = time.monotonic() + 32
+            reader = Thread(target=read_executor, daemon=True)
+            reader.start()
+            try:
+                process.stdin.write(json.dumps(inputs).encode() + b"\n")
+                process.stdin.flush()
+                data = json.loads(messages.get(timeout=max(0, deadline - time.monotonic())))
+                if isinstance(data, dict) and data.get("status") == "READY_TO_POST" and authorize:
+                    try:
+                        until = authorize()
+                    except BrowserDispatchError as exc:
+                        return {"status": "ACTION_NEEDED", "reason": exc.code}
+                    may_have_posted = True
+                    process.stdin.write(f"{until}\n".encode())
+                    process.stdin.flush()
+                    data = json.loads(messages.get(timeout=max(0, deadline - time.monotonic())))
+                if isinstance(data, dict) and data.get("status") in {"PREVIEW", "ACTION_NEEDED", "CONFIRMED", "CONFIRMATION_UNKNOWN"}:
+                    if data["status"] != "CONFIRMED" or may_have_posted:
+                        return data
+            finally:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                reader.join(timeout=1)
+    except (Empty, OSError, subprocess.SubprocessError, ValueError):
+        pass
+    finally:
+        _BROWSER_SLOT.release()
+    return {"status": "CONFIRMATION_UNKNOWN" if may_have_posted else "ACTION_NEEDED", "reason": "BROWSER_EXECUTOR_UNAVAILABLE"}
+
+
+def find_dispatch(session: Session, plan_id: str) -> BrowserDispatch | None:
+    return session.scalar(select(BrowserDispatch).join(
+        SubmissionPlanModel, SubmissionPlanModel.job_posting_id == BrowserDispatch.posting_id,
+    ).where(SubmissionPlanModel.id == plan_id))
+
+
+def can_reinspect(record: BrowserDispatch, plan_id: str) -> bool:
+    return record.plan_id == plan_id and record.status == "REJECTED" and record.error_code in _REVIEW_AGAIN_REASONS
+
+
+def stop_unstarted_browser_task(session: Session, task: BackgroundTask, now: datetime) -> None:
+    if task.task_type != TASK_TYPE:
+        return
+    record = session.scalar(select(BrowserDispatch).where(BrowserDispatch.task_id == task.id).with_for_update())
+    if record is not None and record.status == "QUEUED":
+        record.status = "REJECTED"
+        record.completed_at = now
+        record.error_code = "BROWSER_WORKER_INTERRUPTED_BEFORE_POST"
+        record_audit_event(session, "BROWSER_APPLICATION_OUTCOME", "BROWSER_DISPATCH", record.id,
+                           {"status": record.status, "reason": record.error_code})
+
+
+def _token(fingerprint: str, form: str, expiry: str) -> str:
+    digest = hmac.digest(_REVIEW_KEY, f"{fingerprint}:{form}:{expiry}".encode(), "sha256").hex()
+    return f"{expiry}.{form}.{digest}"
+
+
+def review(session: Session, plan_id: str) -> dict:
+    existing = find_dispatch(session, plan_id)
+    if existing is not None and not can_reinspect(existing, plan_id):
+        raise BrowserDispatchError("BROWSER_POSTING_ALREADY_CLAIMED")
+    packet = _prepare(session, plan_id)
+    binding = packet.fingerprint if existing is None else f"{packet.fingerprint}:{existing.approval_sha256}"
+    session.rollback()
+    result = _run(packet)
+    form = result.get("form_sha256")
+    if result.get("status") != "PREVIEW" or not isinstance(form, str) or not _DIGEST.fullmatch(form):
+        reason = result.get("reason", "BROWSER_FORM_REVIEW_REQUIRED")
+        response = {"status": "ACTION_NEEDED", "reason": reason}
+        if reason in _ASSISTANCE_REASONS and result.get("action_url") == f"{packet.target}?step=assistance":
+            response["action_url"] = result["action_url"]
+        return response
+    return {**result, "destination": packet.target, "employer": packet.inputs["employer"], "posting_id": packet.inputs["posting"],
+            "name": packet.inputs["name"], "email": packet.inputs["email"],
+            "resume_sha256": sha256(b64decode(packet.inputs["resume"])).hexdigest(),
+            "cover_letter_sha256": sha256(b64decode(packet.inputs["cover_letter"])).hexdigest(),
+            "review_token": _token(binding, form, str(int(time.time()) + _REVIEW_TTL))}
+
+
+def _lock_dispatch_policy(session: Session) -> None:
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(update(CompensationPreference).where(CompensationPreference.id == 1).values(version=CompensationPreference.version))
+    get_minimum_compensation(session, lock=True)
+
+
+def send(session: Session, plan_id: str, token: str, *, background: bool = False) -> BrowserDispatch:
+    if not re.fullmatch(r"[0-9]{1,12}\.[a-f0-9]{64}\.[a-f0-9]{64}", token):
+        raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
+    approval_hash = sha256(token.encode()).hexdigest()
+    _lock_dispatch_policy(session)
+    existing = find_dispatch(session, plan_id)
+    if existing is not None:
+        if existing.plan_id == plan_id and hmac.compare_digest(existing.approval_sha256, approval_hash):
+            return existing
+        if not can_reinspect(existing, plan_id):
+            raise BrowserDispatchError("BROWSER_POSTING_ALREADY_CLAIMED")
+    packet = _prepare(session, plan_id)
+    expiry, form, _ = token.split(".")
+    binding = packet.fingerprint if existing is None else f"{packet.fingerprint}:{existing.approval_sha256}"
+    if int(expiry) <= time.time() or not hmac.compare_digest(_token(binding, form, expiry), token):
+        raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
+    record = existing if existing is not None else BrowserDispatch(id=uuid4().hex, posting_id=packet.posting_id, plan_id=plan_id)
+    task_id = None
+    if background:
+        task, _ = enqueue_task(session, TASK_TYPE, {"dispatch_id": record.id}, idempotency_key=f"browser:{record.id}:{approval_hash}",
+                               max_attempts=1, revive_existing=False)
+        task_id = task.id
+    record.destination = packet.target
+    record.approval_sha256 = approval_hash
+    record.form_sha256 = form
+    record.packet_fingerprint = packet.fingerprint
+    record.approval_expires_at = datetime.fromtimestamp(int(expiry), timezone.utc)
+    record.task_id = task_id
+    record.status = "QUEUED" if background else "CLAIMED"
+    record.completed_at = None
+    record.error_code = None
+    session.add(record)
+    event = "BROWSER_APPLICATION_QUEUED" if background else "BROWSER_APPLICATION_CLAIMED"
+    record_audit_event(session, event, "BROWSER_DISPATCH", record.id, {"plan_id": plan_id, "task_id": task_id})
+    session.commit()
+    return record if background else _execute_claim(session, record.id)
+
+
+def run_browser_task(payload: dict, session: Session) -> dict:
+    dispatch_id = payload.get("dispatch_id")
+    lease = session.info.get("background_task_lease")
+    if not isinstance(dispatch_id, str) or not lease:
+        return {"status": "REJECTED", "reason": "BROWSER_WORKER_LEASE_REQUIRED"}
+    _lock_dispatch_policy(session)
+    task = session.get(BackgroundTask, lease[0], with_for_update=True, populate_existing=True)
+    record = session.get(BrowserDispatch, dispatch_id, with_for_update=True, populate_existing=True)
+    if task is None or record is None or record.task_id != task.id or not _lease_is_current(task, lease[1], _get_db_wall_clock(session)):
+        return {"status": "REJECTED", "reason": "BROWSER_WORKER_LEASE_REQUIRED"}
+    if record.status != "QUEUED":
+        return {"status": "CONFIRMATION_UNKNOWN" if record.status == "CLAIMED" else record.status}
+    session.rollback()
+    return {"status": _execute_claim(session, dispatch_id, lease=lease).status}
+
+
+def _execute_claim(session: Session, claim_id: str, *, lease: tuple[str, str] | None = None) -> BrowserDispatch:
+    record = session.get(BrowserDispatch, claim_id)
+    assert record is not None
+    if record.status not in {"QUEUED", "CLAIMED"} or (lease and record.task_id != lease[0]):
+        return record
+    plan_id, form_sha256, approval_sha256 = record.plan_id, record.form_sha256, record.approval_sha256
+
+    def revalidate(locked: BrowserDispatch) -> BrowserPacket:
+        packet = _prepare(session, plan_id, claim_id=claim_id)
+        if locked.packet_fingerprint != packet.fingerprint:
+            raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
+        return packet
+
+    def gate(expected_status: str) -> BrowserDispatch:
+        _lock_dispatch_policy(session)
+        if lease:
+            task = session.get(BackgroundTask, lease[0], with_for_update=True, populate_existing=True)
+            if task is None or not _lease_is_current(task, lease[1], _get_db_wall_clock(session) + timedelta(seconds=_POST_BUDGET)):
+                raise BrowserDispatchError("BROWSER_WORKER_LEASE_EXPIRED")
+        locked = session.get(BrowserDispatch, claim_id, with_for_update=True, populate_existing=True)
+        if locked is None or locked.status != expected_status or locked.approval_sha256 != approval_sha256:
+            raise BrowserDispatchError("BROWSER_DISPATCH_CANCELLED")
+        return locked
+
+    current: BrowserPacket | None = None
+    owns_intent = lease is None
+
+    def permit() -> int:
+        nonlocal current, owns_intent
+        locked = gate("QUEUED" if lease else "CLAIMED")
+        if locked.status == "QUEUED":
+            revalidate(locked)
+            locked.status = "CLAIMED"
+            record_audit_event(session, "BROWSER_APPLICATION_CLAIMED", "BROWSER_DISPATCH", claim_id, {"plan_id": plan_id})
+            session.commit()
+            owns_intent = True
+            # Recover the policy and lease locks after the durable intent commit.
+            locked = gate("CLAIMED")
+        current = revalidate(locked)
+        session.get(TrackedApplication, current.application_id, with_for_update=True, populate_existing=True)
+        expires = locked.approval_expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        remaining = expires.timestamp() - time.time()
+        if remaining < _POST_BUDGET:
+            raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
+        return int(min(expires.timestamp(), time.time() + _POST_BUDGET) * 1000)
+
+    try:
+        prepared = revalidate(record)
+        expires = record.approval_expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if expires.timestamp() - time.time() < _POST_BUDGET:
+            raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
+    except BrowserDispatchError as exc:
+        result = {"status": "ACTION_NEEDED", "reason": exc.code}
+        session.rollback()
+    else:
+        session.rollback()
+        result = _run(prepared, form_sha256, permit)
+        if result.get("status") == "ACTION_NEEDED":
+            session.rollback()
+
+    stale_worker = False
+    if lease and not owns_intent:
+        task = session.get(BackgroundTask, lease[0], with_for_update=True, populate_existing=True)
+        stale_worker = task is None or task.lease_token != lease[1]
+    record = session.get(BrowserDispatch, claim_id, with_for_update=True, populate_existing=True)
+    assert record is not None
+    if (stale_worker or record.approval_sha256 != approval_sha256
+            or record.status not in ({"CLAIMED", "QUEUED"} if owns_intent else {"QUEUED"})):
+        return record
+    receipt, receipt_sha = result.get("receipt"), result.get("receipt_sha256")
+    confirmed = (current is not None and result.get("status") == "CONFIRMED" and isinstance(receipt, str)
+                 and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", receipt) and isinstance(receipt_sha, str) and _DIGEST.fullmatch(receipt_sha)
+                 and session.scalar(select(BrowserDispatch.id).where(
+                     BrowserDispatch.destination == record.destination, BrowserDispatch.provider_application_id == receipt,
+                 )) is None)
+    record.status = "CONFIRMED" if confirmed else "REJECTED" if result.get("status") == "ACTION_NEEDED" else "CONFIRMATION_UNKNOWN"
+    record.completed_at = datetime.now(timezone.utc)
+    record.error_code = None if confirmed else result.get("reason", "BROWSER_RECEIPT_UNVERIFIED")
+    record_audit_event(session, "BROWSER_APPLICATION_OUTCOME", "BROWSER_DISPATCH", claim_id, {"status": record.status})
+    if confirmed:
+        assert current is not None
+        record.provider_application_id, record.receipt_sha256 = receipt, receipt_sha
+        confirm_application_submission(session, current.application_id, SubmissionConfirmRequest(
+            expected_version=current.application_version, resume_markdown=current.resume, cover_letter_markdown=current.cover_letter,
+        ), provider_confirmed=True)
+    else:
+        session.commit()
+    return record

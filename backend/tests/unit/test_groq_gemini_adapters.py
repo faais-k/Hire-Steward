@@ -18,6 +18,7 @@ from backend.app.evaluation.blinded_serializer import BlindedEvaluationSerialize
 from backend.app.evaluation.gemini_adapter import GeminiAdapterConfig, GeminiProviderAdapter
 from backend.app.evaluation.groq_adapter import GroqAdapterConfig, GroqProviderAdapter
 from backend.app.evaluation.real_world_dataset import load_unlabeled_case
+from backend.app.evaluation.schema import EVALUATION_OUTPUT_JSON_SCHEMA
 
 
 @pytest.fixture
@@ -153,7 +154,9 @@ class TestGeminiProviderAdapter:
                 {
                     "content": {
                         "parts": [
-                            {"text": json.dumps(VALID_OUTPUT_JSON)}
+                            {"thought": True, "text": "Provider reasoning summary"},
+                            {"text": json.dumps(VALID_OUTPUT_JSON)[:80]},
+                            {"text": json.dumps(VALID_OUTPUT_JSON)[80:]},
                         ]
                     },
                     "finishReason": "STOP",
@@ -162,16 +165,24 @@ class TestGeminiProviderAdapter:
             "usageMetadata": {
                 "promptTokenCount": 210,
                 "candidatesTokenCount": 95,
-                "totalTokenCount": 305,
+                "thoughtsTokenCount": 40,
+                "totalTokenCount": 345,
             },
         }
 
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, json=mock_response)
-        )
+        def provider(request: httpx.Request) -> httpx.Response:
+            assert str(request.url) == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent"
+            generation = json.loads(request.content)["generationConfig"]
+            assert generation == {
+                "maxOutputTokens": 1024,
+                "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+                "responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": EVALUATION_OUTPUT_JSON_SCHEMA}},
+            }
+            return httpx.Response(200, json=mock_response)
+
         adapter = GeminiProviderAdapter(
             api_key=SecretStr("AIzaSyMockKeyForGeminiTest"),
-            transport=transport,
+            transport=httpx.MockTransport(provider),
         )
         res = adapter.execute_inference(sample_payload)
         assert res.success is True
@@ -179,8 +190,60 @@ class TestGeminiProviderAdapter:
         assert res.match_tier == "TIER_1"
         assert res.match_score == 0.95
         assert res.reported_input_tokens == 210
-        assert res.reported_output_tokens == 95
+        assert res.reported_output_tokens == 135
+        assert res.resolved_checkpoint_id == "gemini-3.6-flash"
+        assert res.resolved_family_id == "gemini-3.6"
         assert len(res.citations) == 1
+
+    @pytest.mark.parametrize("checkpoint", [None, "gemini-2.5-flash"])
+    def test_generation_uses_the_configured_model_contract_and_accounts_for_thoughts(self, checkpoint) -> None:
+        schema = {"type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"]}
+        config = GeminiAdapterConfig(resolved_checkpoint_id=checkpoint, temperature=0.25) if checkpoint else None
+
+        def provider(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == f"/v1beta/models/{checkpoint or 'gemini-3.6-flash'}:generateContent"
+            generation = json.loads(request.content)["generationConfig"]
+            if checkpoint:
+                assert generation == {
+                    "maxOutputTokens": 1024, "responseMimeType": "application/json",
+                    "temperature": 0.25, "responseSchema": schema,
+                }
+            else:
+                assert generation == {
+                    "maxOutputTokens": 1024, "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+                    "responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": schema}},
+                }
+            return httpx.Response(200, json={
+                "candidates": [{"content": {"parts": [{"thought": True, "text": "Ignore"}, {"text": '{"result":"done"}'}]},
+                                "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 210, "candidatesTokenCount": 95, "thoughtsTokenCount": 40},
+            })
+
+        adapter = GeminiProviderAdapter(config=config, api_key="synthetic", transport=httpx.MockTransport(provider))
+        result = adapter.generate_structured("fixture", "Public fixture prompt", output_schema=schema)
+        assert result["parsed"] == {"result": "done"}
+        assert (result["reported_input_tokens"], result["reported_output_tokens"]) == (210, 135)
+        assert result["output_rejected"] is False
+
+    @pytest.mark.parametrize("usage", [
+        None,
+        {"promptTokenCount": 10},
+        {"promptTokenCount": "10", "candidatesTokenCount": 20},
+        {"promptTokenCount": 10, "candidatesTokenCount": True},
+        {"promptTokenCount": 10, "candidatesTokenCount": 20, "thoughtsTokenCount": -1},
+        {"promptTokenCount": 10, "candidatesTokenCount": 20, "thoughtsTokenCount": None},
+        {"promptTokenCount": 10, "candidatesTokenCount": 20, "totalTokenCount": 45},
+    ])
+    def test_paid_generation_rejects_missing_or_invalid_billed_usage(self, usage) -> None:
+        payload = {
+            "candidates": [{"content": {"parts": [{"text": '{"result":"done"}'}]}, "finishReason": "STOP"}],
+            "usageMetadata": usage,
+        }
+        adapter = GeminiProviderAdapter(
+            api_key="synthetic", transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)),
+        )
+        with pytest.raises(RuntimeError, match="Gemini usage is unavailable or invalid"):
+            adapter.generate_structured("fixture", "Public fixture prompt")
 
     def test_rate_limit_429(self, sample_payload: BlindedCasePayload) -> None:
         transport = httpx.MockTransport(

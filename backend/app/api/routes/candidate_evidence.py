@@ -22,7 +22,7 @@ from backend.app.db.models import (
     CandidateFactEvidence,
 )
 from backend.app.domain.candidate_evidence import (
-    CandidateEvidenceError, DocumentState, FactType, FactVerificationState, sanitize_filename,
+    CandidateEvidenceError, DocumentState, FactType, FactVerificationState, is_quarantined_evidence_name, sanitize_filename,
 )
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.services import candidate_evidence as service
@@ -219,7 +219,7 @@ def get_document_versions(
         409: error_response("DOCUMENT_RETIRED"),
         413: error_response("DOCUMENT_TOO_LARGE"),
         415: error_response("UNSUPPORTED_MEDIA_TYPE"),
-        422: error_response("INVALID_REQUEST or INVALID_DOCUMENT_CONTENT"),
+        422: error_response("INVALID_REQUEST, INVALID_DOCUMENT_CONTENT, or EVIDENCE_SOURCE_RESTRICTED"),
         503: STORAGE_UNAVAILABLE,
     },
     openapi_extra={
@@ -247,6 +247,8 @@ async def create_document_version(
         filename = sanitize_filename(request.headers.get("x-original-filename", ""))
     except (ValueError, CandidateEvidenceError) as exc:
         raise HTTPException(status_code=422, detail="INVALID_DOCUMENT_CONTENT") from exc
+    if is_quarantined_evidence_name(filename):
+        raise HTTPException(status_code=422, detail="EVIDENCE_SOURCE_RESTRICTED")
     storage = _storage(request)
     settings = _settings(request)
     try:

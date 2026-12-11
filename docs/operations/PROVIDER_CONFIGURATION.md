@@ -1,94 +1,53 @@
-# Hire-Steward — AI Provider Configuration & Credential Management
+# AI provider configuration
 
-**Product:** Hire-Steward / JobPilot  
-**Security Standard:** Strict Secret Encapsulation, Disabled-by-Default Inference, Pre-Socket Budget Fencing  
+Hire-Steward starts in deterministic local mode. Matching and drafting work without a provider credential. The installed Fieldwork release accepts settings from its process environment. The automation build also accepts a private JSON file and adds a connection check in **AI & Usage**.
 
----
+## Store credentials locally
 
-## 1. Overview
+Keep provider keys in the launcher process environment or in a private file outside the checkout, evidence storage, and ordinary backups. Restrict the file to your Windows account using NTFS permissions. The application reads JSON values directly, so the file is plaintext at rest. Use a private directory on an encrypted local drive if your device supports one.
 
-Hire-Steward features a provider-neutral AI architecture supporting five primary inference and evaluation providers:
-1. **Groq LPU:** Ultra-fast open-weights inference (Llama 3.3, Mixtral).
-2. **Google Gemini:** Multimodal and reasoning models (Gemini 2.0 Flash, Gemini 1.5 Pro).
-3. **Anthropic Claude:** High-precision evaluation (Claude Sonnet 3.5).
-4. **OpenAI GPT:** Structured schema generation (GPT-4o, reasoning models).
-5. **Local Ollama:** Self-hosted, private offline inference on `http://127.0.0.1:11434`.
+| Setting | Purpose |
+| --- | --- |
+| `HIRE_STEWARD_GROQ_API_KEY` | Groq API credential |
+| `HIRE_STEWARD_GEMINI_API_KEY` | Gemini API credential |
+| `HIRE_STEWARD_OPENAI_API_KEY` | OpenAI API credential |
+| `HIRE_STEWARD_ANTHROPIC_API_KEY` | Anthropic API credential |
+| `HIRE_STEWARD_OLLAMA_BASE_URL` | Literal HTTP loopback endpoint. Defaults to `http://127.0.0.1:11434`. |
+| `HIRE_STEWARD_OLLAMA_MODEL` | Installed local model tag. Defaults to `llama3.2:1b`. |
 
-By default, the application operates in **OFFLINE_MOCK** mode (`IMPLEMENTED_AND_VERIFIED`) with **zero paid external API calls**, zero network egress, and zero credential assumptions.
+Use those exact names as JSON keys with string values. Include only the settings you use. Supply an absolute path with `-ProviderConfigFile` or `HIRE_STEWARD_PROVIDER_CONFIG_FILE`. Inherited variables take precedence over the file even when explicitly empty. The launcher runs Uvicorn with `--no-env-file`. By default it takes hosted keys only from the process environment or an explicitly selected provider file. [Windows launch and rollout](../operations-deployment.md#opt-in-automation-configuration).
 
-External cloud AI providers (Groq, Gemini, Anthropic, OpenAI) are classified as `IMPLEMENTED_NOT_FULLY_VERIFIED`: the adapters, payload builders, response parsers, SecretStr protections, and pre-socket budget reservations are implemented and verified via deterministic mock contracts; live production inference will be enabled only when the user sets the appropriate API keys below.
+### Use a key already in the ignored `.env`
 
----
+From the automation checkout, use the explicit launcher switch below. It reads only the four hosted API key assignments and applies them to the app child process. Inherited keys take precedence. Use one assignment per line with an optional matching quote pair. The import rejects ambiguous or multiline values. The existing database identity check, external action opt-ins and spend approvals still apply. The provider JSON option and the `.env` option are mutually exclusive.
 
-## 2. Setting Up API Keys
-
-When you are ready to enable frontier or cloud AI providers, set the appropriate environment variables in your system or in your local `.env` file.
-
-### Supported Environment Variables:
-
-```env
-# Groq Cloud API Key
-HIRE_STEWARD_GROQ_API_KEY=gsk_your_groq_api_key_here
-
-# Google Gemini API Key
-HIRE_STEWARD_GEMINI_API_KEY=AIzaSy_your_gemini_api_key_here
-
-# Anthropic Claude API Key
-HIRE_STEWARD_ANTHROPIC_API_KEY=sk-ant-your_anthropic_api_key_here
-
-# OpenAI API Key
-HIRE_STEWARD_OPENAI_API_KEY=sk-proj-your_openai_api_key_here
-
-# Local Ollama Base URL (Optional - defaults to http://127.0.0.1:11434)
-HIRE_STEWARD_OLLAMA_BASE_URL=http://127.0.0.1:11434
+```powershell
+./start-workspace.ps1 -ImportProviderKeysFromDotEnv
 ```
 
-> [!IMPORTANT]
-> Never commit `.env` or files containing plaintext API keys to Git. The `.gitignore` is pre-configured to exclude all `.env*` files and local credential caches.
+Keep existing PostgreSQL and Redis values and storage paths when editing `.env`. Restrict access to the file to your own Windows account and keep it out of synchronized or shared folders. The installed Fieldwork release predates this import switch.
 
----
+### Use the private JSON file
 
-## 3. How Credentials Are Protected
-
-Hire-Steward enforces four cryptographic and software security invariants:
-1. **Pydantic SecretStr Wrapping:** All API keys are loaded into Pydantic models using `SecretStr` with `repr=False`. Even if an unhandled exception or debug dump occurs, keys are masked as `**********` and will never appear in server logs, HTTP responses, or stack traces.
-2. **Pre-Flight Missing Key Classification:** If an API key is missing or empty, the adapter immediately halts and returns `HTTP_401_AUTH_REVOKED` without opening a network socket.
-3. **Hard Budget Reservation Gate:** Before any API call is dispatched, the budget tracker calculates worst-case token liability and reserves funds against the hard budget cap ($5.00 default). If remaining funds are insufficient, the request is rejected pre-socket.
-4. **Disabled-by-Default:** Paid AI features remain disabled until explicitly authorized by the user in Settings (`ai_provider_mode`).
-
----
-
-## 4. Verifying Provider Readiness
-
-To inspect the status of your configured providers without making paid inference calls:
-
-### Via Web Workbench:
-Navigate to the **AI Usage & Budget** view (`Screen 10`) at:
+```powershell
+./start-workspace.ps1 -ProviderConfigFile (Join-Path $env:LOCALAPPDATA 'HireSteward/private/providers.json')
 ```
-http://127.0.0.1:8000/#ai-usage
-```
-The provider readiness cards will show:
-- `ACTIVE_DEFAULT`: Offline mock evaluator (always ready, $0.00 cost).
-- `READY`: Key detected and ready for authorized inference.
-- `NEEDS_KEY`: Provider not yet configured (safe fallback active).
 
-### Via API Endpoint:
-```bash
-curl http://127.0.0.1:8000/api/v1/ai/status
-```
-Response:
-```json
-{
-  "active_mode": "OFFLINE_MOCK",
-  "paid_ai_enabled": false,
-  "has_groq_key": true,
-  "has_gemini_key": true,
-  "has_anthropic_key": false,
-  "has_openai_key": false,
-  "has_ollama": true,
-  "budget_cap_usd": 5.0,
-  "remaining_budget_usd": 5.0,
-  "supported_providers": ["offline_mock", "groq", "gemini", "anthropic", "openai", "ollama"]
-}
-```
-No secret keys are ever returned in API responses.
+Rotate a key in its provider account, replace the value in the same private location, and restart the launcher. Remove the value from both sources to disable that credential, or set an explicit empty process variable to mask the file. Revoke obsolete keys in the provider account. Keep provider keys out of command history, Git and the browser.
+
+Set up Gmail using its separate Desktop OAuth client and send consent. For a controlled Lever posting, supply the employer-issued key and posting fingerprints privately in the launch environment. Neither credential is imported by the hosted AI switch. [Gmail connection](../gmail-connection.md) · [Controlled Lever setup](../lever-postings-submission.md).
+
+## Check the connection
+
+Open **AI & Usage** and select **Check connection** for a configured provider. The check sends one credential-bearing metadata request to the fixed provider endpoint. Ollama uses loopback to check cloud status and the installed model. No prompt, application document, or candidate profile is sent. [Groq model API](https://console.groq.com/docs/api-reference#models-list) · [Gemini models](https://aistudio.google.com/api-reference/models) · [OpenAI models](https://developers.openai.com/api/reference/resources/models/methods/list) · [Claude models](https://platform.claude.com/docs/en/api/models/list) · [Ollama models](https://docs.ollama.com/api/tags).
+
+| Result | Meaning |
+| --- | --- |
+| `NOT_CONFIGURED` | The applicable configuration is absent or invalid. |
+| `CONFIGURED_UNVERIFIED` | A key or local model configuration was detected. |
+| `VERIFIED` | The model metadata check succeeded. Inference remains untested. |
+| `UNAVAILABLE` | The endpoint, response or installed local model could not be verified. |
+| `AUTH_FAILED` | The provider rejected the credential or its access. |
+| `RATE_LIMITED` | The provider throttled the check. Wait before retrying. |
+
+The connection result applies to that check. Paid inference uses separate policy and spend approval. The workbench offers Groq public-requirement ranking only with the independent hosted-draft switch and approval of one estimated request. It assembles the resume locally. Other hosted adapters have separate transport contracts. For installed Ollama, set `OLLAMA_NO_CLOUD=1` on the daemon and choose the matching installed local tag in Hire-Steward. [Operating modes and provider switches](../operations-deployment.md#opt-in-automation-configuration).

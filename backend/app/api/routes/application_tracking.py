@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import PlanApprovalResponse, error_response
+from backend.app.adapters.candidate_handoff import exact_candidate_application_url
 from backend.app.adapters.simulated_ats import SimulatedAtsAdapter
 from backend.app.domain.application_preparation import ApplicationPreparationError
 from backend.app.domain.job_posting import InvalidJobIntakeError, validate_reference_url
@@ -21,6 +22,7 @@ from backend.app.domain.submission_plan import SubmissionPlan
 from backend.app.services.answer_bank import list_answer_items
 from backend.app.services.application_preparation import automatic_tailoring_enabled, prepare_application_draft
 from backend.app.services.candidate_profile import get_or_create_profile
+from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
@@ -36,19 +38,25 @@ from backend.app.services.simulation_service import (
     verify_reviewed_facts,
 )
 from backend.app.services.submission_eligibility import (
+    DAILY_APPLICATION_CAP_REACHED,
     evaluate_compensation_eligibility,
+    evaluate_daily_application_cap,
     evaluate_same_company_cooldown,
 )
 from backend.app.db.models import (
     AnswerBankItem,
     ApplicationAttempt,
     AuditEvent,
+    BrowserDispatch,
     EmployerSubscription,
+    GmailDispatch,
     JobPosting,
     JobPostingSnapshot,
+    LeverDispatch,
     SubmissionPlanModel,
     TrackedApplication,
 )
+from backend.app.services.browser_dispatch import configured_target as configured_browser_target
 from backend.app.domain.application_tracking import (
     AlreadySubmittedError,
     ApplicationNotFoundError,
@@ -142,6 +150,9 @@ class ManualHandoffResponse(BaseModel):
     application_id: str
     application_version: int
     handoff_plan_id: str | None
+    gmail_dispatch_plan_id: str | None
+    lever_dispatch_plan_id: str | None
+    browser_dispatch_plan_id: str | None = None
     job_title: str
     employer_handle: str
     destination_url: str | None
@@ -793,6 +804,8 @@ def _build_manual_handoff_packet(
     cooldown = evaluate_same_company_cooldown(session, posting, current_application_id=app.id)
     if not cooldown.is_clear:
         unresolved_gates.append(cooldown.reason_code)
+    if not evaluate_daily_application_cap(session):
+        unresolved_gates.append(DAILY_APPLICATION_CAP_REACHED)
     if posting.lifecycle_status != "ACTIVE":
         unresolved_gates.append("JOB_POSTING_NOT_ACTIVE")
 
@@ -837,10 +850,36 @@ def _build_manual_handoff_packet(
             "After submitting there, use Confirm Manual Submission to record it here."
         )
 
+    gmail_plan_id = session.scalar(select(GmailDispatch.plan_id).where(GmailDispatch.posting_id == posting.id))
+    lever_plan_id = session.scalar(select(LeverDispatch.plan_id).where(LeverDispatch.posting_id == posting.id))
+    browser_claim = session.scalar(select(BrowserDispatch).where(BrowserDispatch.posting_id == posting.id))
+    if browser_claim and browser_claim.status != "REJECTED":
+        unresolved_gates.append("BROWSER_DELIVERY_REQUIRES_RECONCILIATION")
+        destination_url = None
+    if (
+        not unresolved_gates and gmail_plan_id is None and lever_plan_id is None
+        and sub is not None and sub.source_name in {"ashby", "lever"}
+    ):
+        witnessed = get_recent_public_observation(session, posting)
+        if witnessed is not None:
+            current, subscription, _ = witnessed
+            application_url = exact_candidate_application_url(
+                subscription.source_name, subscription.employer_handle, posting.posting_id,
+                current.canonical_url, current.apply_url,
+            )
+            observed_url = (posting.public_snapshot_observation or {}).get(f"{subscription.source_name}_application_url")
+            if application_url and application_url == observed_url:
+                destination_url = application_url
+
     return {
         "application_id": app.id,
         "application_version": app.version,
         "handoff_plan_id": plan.id if plan is not None and not unresolved_gates else None,
+        "gmail_dispatch_plan_id": gmail_plan_id,
+        "lever_dispatch_plan_id": lever_plan_id,
+        "browser_dispatch_plan_id": browser_claim.plan_id if browser_claim else (
+            plan.id if plan and not unresolved_gates and configured_browser_target(session) else None
+        ),
         "job_title": job_title,
         "employer_handle": employer_handle,
         "destination_url": destination_url,

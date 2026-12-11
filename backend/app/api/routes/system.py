@@ -27,6 +27,7 @@ from backend.app.db.models import (
     BackgroundTask,
     BackgroundTaskRun,
     BackgroundWorker,
+    BrowserDispatch,
     CandidateDocument,
     CandidateFact,
     JobPosting,
@@ -35,6 +36,8 @@ from backend.app.db.models import (
 from backend.app.evaluation.budget import BudgetExceededError
 from backend.app.evaluation.credentials import load_provider_credentials
 from backend.app.services import ai_spend
+from backend.app.services.audit import record_audit_event
+from backend.app.services.browser_dispatch import TASK_TYPE as BROWSER_DISPATCH_TASK
 
 router = APIRouter(prefix="/api/v1/system", tags=["System"])
 WORKER_UNAVAILABLE = error_response("WORKER_UNAVAILABLE: The worker in this process could not be controlled.")
@@ -449,7 +452,7 @@ def retry_task(
             "task_id": task.id,
             "message": "Task is already pending execution.",
         }
-    if task.status not in {"FAILED", "CANCELLED"}:
+    if task.status not in {"FAILED", "CANCELLED"} or task.task_type == BROWSER_DISPATCH_TASK:
         raise HTTPException(status_code=409, detail="TASK_NOT_RETRYABLE")
 
     now_utc = datetime.now(timezone.utc)
@@ -495,7 +498,11 @@ def cancel_task(
     if task is None:
         raise HTTPException(status_code=404, detail="TASK_NOT_FOUND")
 
-    if task.status == "RUNNING":
+    dispatch = None
+    if task.task_type == BROWSER_DISPATCH_TASK:
+        dispatch = session.scalar(select(BrowserDispatch).where(BrowserDispatch.task_id == task_id).with_for_update())
+
+    if task.status == "RUNNING" and (dispatch is None or dispatch.status != "QUEUED"):
         raise HTTPException(status_code=409, detail="CANNOT_CANCEL_RUNNING_TASK")
 
     if task.status in ("COMPLETED", "FAILED", "CANCELLED"):
@@ -511,6 +518,13 @@ def cancel_task(
     task.lease_token = None
     task.lease_expires_at = None
     task.updated_at = now_utc
+
+    if dispatch is not None and dispatch.status == "QUEUED":
+        dispatch.status = "REJECTED"
+        dispatch.completed_at = now_utc
+        dispatch.error_code = "BROWSER_DISPATCH_CANCELLED"
+        record_audit_event(session, "BROWSER_APPLICATION_OUTCOME", "BROWSER_DISPATCH", dispatch.id,
+                           {"status": "REJECTED", "reason": dispatch.error_code})
 
     session.commit()
     redis_runtime = getattr(request.app.state, "redis_runtime", None)

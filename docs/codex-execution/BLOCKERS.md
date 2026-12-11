@@ -1,5 +1,92 @@
 # Execution constraints and blockers
 
+## Stage 4A stabilization — December 11
+
+- **FR-46 full release timing — FAIL.** The latest fast result passed in 6.310 seconds. The complete suite ran to exit 0 twice but missed 240 seconds at 347.327 and 346.747 seconds. The prior pass at 238.236 seconds and the 309.116- and 300.767-second misses remain recorded. The next benchmark needs a quiet Windows reference window with comparable host counters. [Timing assessment](STAGE_4_READINESS.md#fr-46-assessment).
+- **Compose Redis 7 runtime — NOT RUN.** The `desktop-linux` and `default` Docker contexts could not open their Windows named pipes. The Compose image is `redis:7-alpine`. Run the new authenticated, AOF-enabled Redis fixture bound to loopback and isolated storage once a daemon is available. Redis 8 evidence remains distinct.
+- **Publication and owner operations — NOT AUTHORIZED.** Staging, commit, push and exact-commit hosted CI remain pending. The synthetic `0020` restore passed and verified the original application's compatibility. An owner recovery plan requires an approved restore method for the protected archive in addition to its own authorization and verified target. The existing Fieldwork installation stays at its last verified state.
+- **External delivery — NOT AUTHORIZED.** No bounded hosted ATS contract, controlled Gmail destination or new inference grant is active. The prior Groq grant is consumed. [Authorization forms](LIVE_TEST_AUTHORIZATIONS.md).
+
+## Stage 4 external readiness — December 11
+
+- No authorized hosted ATS tenant, posting and form contract are available for external submission. Browser automation stays loopback-only. Greenhouse, Lever and Ashby provision sandboxes through qualifying customer access or approved partner workflows. [Provider matrix](STAGE_4_READINESS.md#hosted-ats-access).
+- Gmail live OAuth needs an exact dedicated account and project, then separate permission for one recipient and message. GitHub live import needs explicit repository and file approval. Hosted AI needs a new, independently approved synthetic request. The previous Groq approval is spent. [Approval forms](LIVE_TEST_AUTHORIZATIONS.md#requests-to-activate-after-prerequisites-are-confirmed).
+- Docker's local Windows engines were unavailable. Exact Compose Redis 7 tests and hosted CI remain unrun. The current fingerprint is an unpublished working tree. [Release gate](STAGE_4_READINESS.md#release-and-owner-gate).
+- Current Windows FR-46 full timings exceed 240 seconds. Confirm repeatable headroom on the reference Windows environment before production approval. Owner password rotation, migration and deployment still need a separate owner maintenance window and fresh backup verification. [Performance evidence](STAGE_4_READINESS.md#fr-46-assessment) · [Owner procedure](../operations-deployment.md#upgrade-an-existing-fieldwork-installation-to-the-automation-candidate).
+
+## Stage 3B — December 11
+
+- Production browser execution remains isolated and loopback-only. Greenhouse, Lever and Ashby hosted browser form verification is **NOT RUN**. Public discovery and candidate-operated handoff retain their existing boundaries. The employer-authorized Lever API remains a separate integration.
+- Cookie-bound authenticated continuation, third-party OAuth browser sessions, OTP collection, CAPTCHA automation, custom JavaScript controls, cross-origin frames and arbitrary ATS forms remain manual-only. The supported candidate-assisted route resumes an employer-owned draft after a human action, using a fresh browser inspection and explicit approval.
+- Platform-wide disk exhaustion, hard orphan fencing on non-Windows systems and production stress recovery remain outside the local Windows fixture evidence. Windows scratch failure and process-tree cleanup use isolated fixtures. [Failure-mode register](STAGE_3_FAILURE_MODES.md).
+- Both local FR-46 gates passed on `a557d94ab542`. The offline measurement retained 1.764 seconds of margin. Historical timing misses remain recorded. Compose Docker Redis, hosted CI, publication, owner rollout, Gmail delivery, further Groq inference and employer delivery require separate prerequisites or authorization. [Stage 4 prerequisites](LIVE_TEST_AUTHORIZATIONS.md#stage-4-prerequisites).
+
+## Stage 3 — December 10
+
+- The implemented native HTML contract is limited to isolated loopback execution. Greenhouse, Lever and Ashby hosted browser forms still require candidate handoff. An exact published form contract and written provider/employer permission are required for an external browser adapter. The existing credentialed Lever channel remains available under its separate conditions.
+- Dynamic questionnaires, multistep and browser-authenticated flows, and resuming an authenticated challenge require further implementation and acceptance. The current contract stops unsupported forms before sending materials.
+- GitHub file collection covers an explicit set of regular, commit-pinned public files. Live use, release and contribution API ingestion and confidential source permission remain outside executed verification. PDF extraction covers born-digital page text. Complex table reconstruction and bounded OCR are open.
+- Broader browser fault injection remains in the [failure-mode register](STAGE_3_FAILURE_MODES.md). The Groq grant is consumed. Employer/Gmail live writes, owner changes and Git publication are outside Stage 3 authorization.
+- Compose Redis 7 remains unrun because the Docker Linux engine was unavailable. The installed Redis 8.0.5 run covered queue, cache, restart and joint PostgreSQL/Chroma startup. Exact-candidate hosted CI remains unrun while the working tree is unpublished.
+- Both FR-46 limits passed on `ee16f78b685d`. Keep the first full Stage 3 timing miss in the ledger. The final timing began only after the disposable fixtures stopped. [Final verification](EVIDENCE.md#december-11-final-frozen-acceptance).
+
+## December 10 interrupted-candidate recovery
+
+### Implementation limits
+
+- Background Autopilot stops after preparing a locally frozen packet. FR-37 still requires exact candidate review and approval. Existing controlled Gmail and Lever services retain durable claims, replay protections and reconciliation. Employer-specific browser submission has no production entry point. Candidate-operated handoff and the offline browser fixture are the supported form paths.
+- The evidence adapter imports public README files for explicitly permitted repositories. Private repository access, other repository files, and confidential project material remain outside this capability. Bulk facts still require individual verification.
+
+### External authorization and release
+
+- The Groq inference grant was consumed on December 5. No additional inference is authorized.
+- Employer and Gmail live verification each require a specific permitted destination, approved data, and a separate one-use grant. [Authorization requests](LIVE_TEST_AUTHORIZATIONS.md).
+- Only a synthetic PostgreSQL role was rotated. Owner credential maintenance, deployment, migrations and changes to Docker volumes remain outside authorization. Exact-candidate hosted CI requires a published commit.
+- Docker Desktop's Linux engine was unavailable. All seven Redis queue checks, the AOF restart and the joint PostgreSQL/Redis/Chroma smoke passed on installed Ubuntu Redis 8.0.5. Compose Redis 7 verification on this exact candidate remains unrun. [Service evidence](EVIDENCE.md#december-10-interrupted-candidate-verification).
+- The final FR-46 repeat passed both approved timing limits. The first full run on the same source exceeded the limit at 267.335 seconds, so retain both measurements. [Timing evidence](EVIDENCE.md#december-10-interrupted-candidate-verification).
+- The owner configuration still matches the published example PostgreSQL password. The isolated Windows rotation and recovery procedure passed. Applying it requires separate owner authorization. [Rotation procedure](../operations-deployment.md#rotate-the-installed-fieldwork-postgresql-password).
+
+## December 5 continuation
+
+- The limited Groq inference authorization is consumed. One synthetic request returned a valid structured response and settled its isolated spend. Further hosted inference needs a new approval. [Groq evidence](EVIDENCE.md#december-5-authorized-groq-inference).
+- Employer API dispatch, employer browser submission and Gmail sending still require separate destination-specific permission. The existing candidate-assisted paths remain under exact packet review and authorization. No production browser egress has been enabled. [Test proposals](LIVE_TEST_AUTHORIZATIONS.md).
+- Owner configuration, deployment and schema are outside this continuation. Verify credential rotation and recovery on isolated targets before proposing owner maintenance.
+
+## December 4 delivery and evidence closure
+
+- Groq's prior key check proved authenticated model listing. Hosted inference still awaits one synthetic-only authorization with a USD 0.01 ceiling. Employer and Gmail live checks require exact approved test destinations. [Individual test authorizations](LIVE_TEST_AUTHORIZATIONS.md).
+- FR-37 exact-packet review and confirmation remain required. Ashby and global Lever direct forms are candidate-operated. Unattended browser filling and submission remain unimplemented. Greenhouse uses the existing candidate-operated posting handoff.
+- Candidate evidence intake accepts user-selected files from authorized repositories. Remote GitHub import and automatic claim extraction across the batch remain outside the verified feature. Restricted project contents remain quarantined.
+- PyMuPDF needs approved AGPL-compatible distribution or an Artifex commercial grant. The existing bounded parser remains in use. The MIT alternative's geometry and fidelity work is still open. [License decision](../decisions/ADR-0038-pdf-extractor-licensing.md).
+- The current candidate has no hosted CI result or owner deployment. An owner rollout from `0020` to `0025` requires an independently recoverable pre-upgrade owner backup and explicit authorization. [Windows runbook](../operations-deployment.md).
+- The private Windows configuration still references the published PostgreSQL example password. A controlled owner rollout should replace it with a private value and validate the database credential and launcher together. The authorizations for isolation and release review leave owner credentials and the existing database unchanged.
+
+## December 4 integration continuation
+
+- The local campaign can report whether the exact linked packet passes its current checks. Unattended dispatch remains held under FR-37. The [scoped proposal](AUTOMATION_ACCEPTANCE.md#proposal-for-campaign-authorization) needs separate approval before any code can revise that boundary.
+- The live Groq key authentication is recorded. A synthetic-only live inference test still needs an authorized budget. A controlled Lever test and live Gmail OAuth and delivery need their own credentials, exact destinations and authorization.
+- PyMuPDF cannot enter the distribution until its licensing approach is confirmed. The current upload path rejects metadata fallback for new PDFs. Reader order, positional provenance, OCR, complex form objects and broader Unicode/font handling still need a vetted extractor. Existing v1 output remains replayable.
+- The owner archive remains `6bd6781` with `0020_profile_revisions` last verified. Both owner containers were stopped, and port 8000 had no listener. The new candidate is unpublished, so exact-commit hosted CI and an owner migration and deployment remain open.
+- Company report access remains blocked until local employment disclosure permission is established. Personal-project manifests support explicit review and individual uploads. Bulk ingestion and claim review still need implementation.
+
+## December 4 controlled submission
+
+- The new Lever adapter requires a controlled global Lever posting, employer-issued site credential and explicit authorization for the exact destination and transmitted fields. Real submissions are NOT AUTHORIZED. Automatic processing stops at exact-packet review and approval under FR-37. Browser submission, CAPTCHA handoff and unattended external dispatch remain open.
+- The public project needs a confirmed AGPL compliance decision or a commercial license covering the intended PyMuPDF use. A new parser also needs versioned extraction to preserve historical evidence hashes.
+- Company report ingestion awaits company policy permission for a personal local evidence store. Public project inventory and bounded personal-file preview have no owner data writes. Candidate assertions require user verification.
+- Groq is verified for read-only model metadata using the owner-supplied key. Hosted inference still requires an authorized test input and spend limit. Installed Ollama, Google OAuth and Gmail delivery need the relevant local runtime or credentials and separate authorizations.
+- The final isolated regression for `0025_lever_dispatches` passed. Hosted CI for a new commit and the backed-up personal migration remain open. The Fieldwork owner database was last verified at `0020_profile_revisions`. Both owner services were stopped at the December 4 inspection. A redacted configuration check matched the existing service credentials. [Current evidence](EVIDENCE.md#december-4-final-frozen-verification-and-groq-reconnection).
+
+## December 3 automation extension
+
+- Hosted Groq inference remains NOT AUTHORIZED for live verification. No configured key or per-call spend approval was present. Configuration, consent, supported output, request minimization and spend settlement have synthetic transport evidence.
+- The latest Ollama check found no executable in PATH or the standard user install path and no listener on 11434. Installed local inference remains NOT RUN.
+- Previous approved public job reads establish only those recorded reads. Recurring polling requires an explicit employer-board allowlist and current provider terms review. No owner live polling was started.
+- Employer ATS write adapters and unattended submission remain unimplemented. The project needs a supported channel and employer authorization or an explicitly permitted sandbox to implement and verify end-to-end submission. Candidate-confirmed Gmail has synthetic verification and stays disabled pending local Google OAuth registration, account consent and authorization for the exact destination and send limits. No real message or application was sent.
+- Greenhouse question previews have local transport coverage. Workday, LinkedIn and arbitrary employer sites use manual handoff. The Gmail send-only grant cannot read or search Sent. An operator reconciles an uncertain dispatch using Gmail directly and records employer confirmation separately.
+- PDF exports preserve supported glyphs and explicitly stop on unsupported characters. Use the reviewed Word export for documents containing characters outside the bundled PDF font. Live follow-up emails and background notification delivery remain outside the implemented in-app reminder workflow.
+- The production owner install uses `0020_profile_revisions`. Automation changes use separate source and disposable environments. An upgrade requires a verified personal backup and its own rollout decision.
+
 ## December 2 personal onboarding candidate
 
 - The initial Docker Desktop blocker was resolved. A new isolated Redis service passed two standalone and five PostgreSQL-backed cases. The candidate has its own results in the onboarding ledger.

@@ -34,6 +34,13 @@ class CompensationPreference(Base):
         CheckConstraint("currency = 'INR'", name="ck_compensation_preferences_currency_inr"),
         CheckConstraint("period = 'YEAR'", name="ck_compensation_preferences_period_year"),
         CheckConstraint("version >= 1", name="ck_compensation_preferences_version_positive"),
+        CheckConstraint(
+            "(remote_compensation_floor_inr_monthly IS NULL AND onsite_hybrid_compensation_floor_inr_monthly IS NULL) "
+            "OR (remote_compensation_floor_inr_monthly IS NOT NULL AND onsite_hybrid_compensation_floor_inr_monthly IS NOT NULL "
+            "AND remote_compensation_floor_inr_monthly BETWEEN 0 AND 833333333333333.33 "
+            "AND onsite_hybrid_compensation_floor_inr_monthly BETWEEN 0 AND 833333333333333.33)",
+            name="ck_comp_preferences_workplace_floors",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -41,6 +48,8 @@ class CompensationPreference(Base):
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
     period: Mapped[str] = mapped_column(String(8), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
+    remote_compensation_floor_inr_monthly: Mapped[Decimal | None] = mapped_column(Numeric(17, 2))
+    onsite_hybrid_compensation_floor_inr_monthly: Mapped[Decimal | None] = mapped_column(Numeric(17, 2))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
@@ -557,6 +566,7 @@ class JobPosting(Base):
     )
     last_seen_run_id: Mapped[str] = mapped_column(String(36), nullable=False)
     compensation_provenance: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    public_snapshot_observation: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True)
 
 
 class InterviewAttempt(Base):
@@ -792,8 +802,8 @@ class UserSettingsModel(Base):
     target_locations: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     workplace_arrangements: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     sponsorship_requirement: Mapped[str] = mapped_column(String(32), nullable=False, default="not_required")
-    same_company_cooldown_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30, server_default="30")
-    daily_application_cap: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    same_company_cooldown_days: Mapped[int] = mapped_column(Integer, nullable=False, default=14, server_default="14")
+    daily_application_cap: Mapped[int | None] = mapped_column(Integer)
     auto_tailor_resume: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     dry_run_simulation_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     ai_provider_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="OFFLINE_MOCK")
@@ -913,6 +923,81 @@ class ApplicationAttempt(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class GmailDispatch(Base):
+    __tablename__ = "gmail_dispatches"
+    __table_args__ = (
+        UniqueConstraint("posting_id", name="uq_gmail_dispatch_posting"),
+        CheckConstraint("status IN ('CLAIMED', 'ACCEPTED', 'REJECTED', 'CONFIRMATION_UNKNOWN')", name="ck_gmail_dispatch_status"),
+        Index("ix_gmail_dispatches_created", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    posting_id: Mapped[str] = mapped_column(ForeignKey("job_postings.id", ondelete="RESTRICT"), nullable=False)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("submission_plans.id", ondelete="RESTRICT"), nullable=False)
+    recipient: Mapped[str] = mapped_column(String(254), nullable=False)
+    subject: Mapped[str] = mapped_column(String(200), nullable=False)
+    message_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    body_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    attachment_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    provider_message_id: Mapped[str | None] = mapped_column(String(256))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LeverDispatch(Base):
+    __tablename__ = "lever_dispatches"
+    __table_args__ = (
+        UniqueConstraint("posting_id", name="uq_lever_dispatch_posting"),
+        CheckConstraint(
+            "status IN ('CLAIMED', 'CONFIRMED', 'REJECTED', 'CONFIRMATION_UNKNOWN')",
+            name="ck_lever_dispatch_status",
+        ),
+        Index("ix_lever_dispatches_created", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    posting_id: Mapped[str] = mapped_column(ForeignKey("job_postings.id", ondelete="RESTRICT"), nullable=False)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("submission_plans.id", ondelete="RESTRICT"), nullable=False)
+    submission_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    resume_pdf_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    provider_application_id: Mapped[str | None] = mapped_column(String(128))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BrowserDispatch(Base):
+    __tablename__ = "browser_dispatches"
+    __table_args__ = (
+        UniqueConstraint("posting_id", name="uq_browser_dispatch_posting"),
+        UniqueConstraint("destination", "provider_application_id", name="uq_browser_dispatch_receipt"),
+        CheckConstraint(
+            "status IN ('QUEUED', 'CLAIMED', 'CONFIRMED', 'REJECTED', 'CONFIRMATION_UNKNOWN')",
+            name="ck_browser_dispatch_status",
+        ),
+        Index("ix_browser_dispatches_created", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    posting_id: Mapped[str] = mapped_column(ForeignKey("job_postings.id", ondelete="RESTRICT"), nullable=False)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("submission_plans.id", ondelete="RESTRICT"), nullable=False)
+    destination: Mapped[str] = mapped_column(String(256), nullable=False)
+    approval_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    packet_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    approval_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    task_id: Mapped[str | None] = mapped_column(ForeignKey("background_tasks.id", ondelete="SET NULL"), unique=True)
+    form_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    provider_application_id: Mapped[str | None] = mapped_column(String(128))
+    receipt_sha256: Mapped[str | None] = mapped_column(String(64))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
     __table_args__ = (
@@ -930,6 +1015,58 @@ class AuditEvent(Base):
     payload_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class LocalCampaign(Base):
+    __tablename__ = "local_campaign"
+    __table_args__ = (
+        CheckConstraint("id = 'default'", name="ck_local_campaign_singleton"),
+        CheckConstraint("revision >= 1", name="ck_local_campaign_revision"),
+        CheckConstraint("candidate_limit BETWEEN 1 AND 100", name="ck_local_campaign_limit"),
+        CheckConstraint("NOT scheduled OR enabled", name="ck_local_campaign_schedule_permission"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=sa.false())
+    scheduled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=sa.false())
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    candidate_limit: Mapped[int] = mapped_column(Integer, nullable=False, server_default="25")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
+    )
+
+
+class CampaignCandidate(Base):
+    __tablename__ = "campaign_candidates"
+    __table_args__ = (
+        UniqueConstraint("campaign_revision", "posting_id", "snapshot_id", name="uq_campaign_candidate_snapshot"),
+        CheckConstraint(
+            "stage IN ('DISCOVERED', 'MATCHED', 'POLICY_CHECKED', 'READY_FOR_REVIEW', "
+            "'REVIEW_REQUIRED', 'BLOCKED', 'STALE', 'STOPPED')",
+            name="ck_campaign_candidate_stage",
+        ),
+        Index("ix_campaign_candidates_updated", "updated_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    campaign_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    posting_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("job_postings.id", ondelete="CASCADE"), nullable=False,
+    )
+    snapshot_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("job_posting_snapshots.id", ondelete="CASCADE"), nullable=False,
+    )
+    stage: Mapped[str] = mapped_column(String(24), nullable=False)
+    reason_code: Mapped[str | None] = mapped_column(String(80))
+    fit_tier: Mapped[str | None] = mapped_column(String(40))
+    fit_score: Mapped[float | None] = mapped_column(Float)
+    resume_markdown: Mapped[str | None] = mapped_column(Text)
+    cover_letter_markdown: Mapped[str | None] = mapped_column(Text)
+    fact_hashes: Mapped[dict[str, str] | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
     )
 
 

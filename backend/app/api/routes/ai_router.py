@@ -13,21 +13,26 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
-from backend.app.api.schemas import error_response
+from backend.app.api.schemas import ExplicitConfirmation, StrictRequest, error_response
+from backend.app.domain import hosted_drafting
 from backend.app.domain.application_preparation import (
     ApplicationDraft,
     ApplicationPreparationError,
 )
 from backend.app.evaluation.budget import BudgetExceededError
+from backend.app.evaluation.credentials import load_provider_credentials
+from backend.app.evaluation.provider_connection import ConnectionStatus, ProviderName, check_provider_connection
 from backend.app.services import answer_bank as answer_service
 from backend.app.services import candidate_profile as profile_service
 from backend.app.services.ai_service import ai_service
-from backend.app.services.application_preparation import local_tailoring_error_status, prepare_application_draft
+from backend.app.services.application_preparation import (
+    approve_hosted_draft, local_tailoring_error_status, prepare_application_draft, prepare_hosted_application_draft,
+)
 from backend.app.services.job_search import job_vector_store, rebuild_job_vectors
 from backend.app.services.rag_retrieval import RAGProvenanceItem, rag_service
 from backend.app.services.user_settings import get_user_settings
@@ -38,6 +43,14 @@ router = APIRouter(prefix="/api/v1/ai", tags=["AI Assistant & Usage"])
 class GenerateDraftRequest(BaseModel):
     job_posting_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
     fact_ids: list[str] | None = Field(default=None, description="Optional subset of facts to include")
+    hosted_approval_token: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class ApproveHostedDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_posting_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    consent_version: Literal[hosted_drafting.CONSENT_VERSION]
 
 
 class AnswerQuestionRequest(BaseModel):
@@ -69,6 +82,9 @@ class GatewayStatus(BaseModel):
     active_mode: str
     paid_ai_enabled: bool
     live_inference_authorized: bool
+    hosted_drafting_available: bool
+    hosted_draft_consent_version: str
+    provider_configuration_error: str | None
     has_anthropic_key: bool
     has_openai_key: bool
     has_groq_key: bool
@@ -96,6 +112,17 @@ class ProviderStatus(BaseModel):
     cost_per_evaluation_usd: float | None = None
     base_url: str | None = None
     models: list[str] | None = None
+    connection_status: ConnectionStatus | None = None
+
+
+class ProviderConnectionRequest(StrictRequest):
+    provider: ProviderName
+    confirm_connection_check: ExplicitConfirmation
+
+
+class ProviderConnectionResponse(BaseModel):
+    provider: ProviderName
+    connection_status: ConnectionStatus
 
 
 class SpendApprovalResponse(BaseModel):
@@ -107,7 +134,7 @@ class SpendApprovalResponse(BaseModel):
 
 
 class AiDraftResponse(ApplicationDraft):
-    generation_mode: Literal["OFFLINE_MOCK", "OLLAMA"]
+    generation_mode: Literal["OFFLINE_MOCK", "OLLAMA", "GROQ_PUBLIC_RANKING"]
     cost_usd: float
 
 
@@ -153,7 +180,7 @@ def get_ai_status(session: Session = Depends(get_session)) -> dict[str, Any]:
     return {
         **gateway_status,
         "provider_configuration_guidance": {
-            "groq": "HIRE_STEWARD_GROQ_API_KEY configures credentials. Hosted inference is disabled.",
+            "groq": "Groq public ranking requires operator opt-in, credentials and individual spend approval.",
             "gemini": "HIRE_STEWARD_GEMINI_API_KEY configures credentials. Hosted inference is disabled.",
             "anthropic": "HIRE_STEWARD_ANTHROPIC_API_KEY configures credentials. Hosted inference is disabled.",
             "openai": "HIRE_STEWARD_OPENAI_API_KEY configures credentials. Hosted inference is disabled.",
@@ -168,6 +195,18 @@ def list_ai_providers(session: Session = Depends(get_session)) -> list[dict[str,
     return ai_service.list_providers(session)
 
 
+@router.post("/providers/check", response_model=ProviderConnectionResponse)
+def verify_provider_connection(
+    payload: ProviderConnectionRequest, response: Response, _guard: None = Depends(require_local_same_origin),
+) -> ProviderConnectionResponse:
+    """Opt in to one read-only connection check. No inference or candidate data."""
+    response.headers["Cache-Control"] = "no-store"
+    return ProviderConnectionResponse(
+        provider=payload.provider,
+        connection_status=check_provider_connection(payload.provider, load_provider_credentials()),
+    )
+
+
 @router.post("/approve-spend", response_model=SpendApprovalResponse, responses={400: {"description": "Spend not permitted"}})
 def approve_ai_spend(
     payload: ApproveSpendRequest,
@@ -177,6 +216,8 @@ def approve_ai_spend(
 ) -> dict[str, Any]:
     """Approve spend for a specific AI task and issue a pre-dispatch reservation token."""
     response.headers["Cache-Control"] = "no-store"
+    if payload.task.startswith(hosted_drafting.TASK_PREFIX):
+        raise HTTPException(status_code=400, detail="USE_HOSTED_DRAFT_APPROVAL")
     try:
         return ai_service.approve_spend(
             session=session,
@@ -189,6 +230,24 @@ def approve_ai_spend(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"BUDGET_EXCEEDED: {exc}",
         )
+
+
+@router.post("/approve-hosted-draft", response_model=SpendApprovalResponse, responses={
+    403: error_response("Hosted drafting disabled"), 404: error_response("Posting not found"),
+    409: error_response("Posting provenance or budget unavailable"), 503: error_response("Groq unavailable"),
+})
+def approve_groq_draft(
+    payload: ApproveHostedDraftRequest,
+    response: Response,
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return approve_hosted_draft(session, payload.job_posting_id)
+    except ApplicationPreparationError as exc:
+        status_code = 404 if exc.code == "POSTING_NOT_FOUND" else local_tailoring_error_status(exc.code) or 422
+        raise HTTPException(status_code=status_code, detail=exc.code) from None
 
 
 @router.post("/generate-draft", response_model=AiDraftResponse, responses={
@@ -212,16 +271,18 @@ def generate_application_draft(
             status_code=400,
             detail="AI_FEATURES_DISABLED: Enable AI Assistant in Settings to generate drafts.",
         )
-    if mode not in {"OFFLINE_MOCK", "OLLAMA"}:
+    if payload.hosted_approval_token is None and mode not in {"OFFLINE_MOCK", "OLLAMA"}:
         raise HTTPException(status_code=409, detail="AI_PROVIDER_DRAFT_UNAVAILABLE")
 
     try:
-        draft = prepare_application_draft(
-            session,
-            posting_id=payload.job_posting_id,
-            fact_ids=payload.fact_ids,
-            use_local_model=mode == "OLLAMA",
-        )
+        if payload.hosted_approval_token:
+            draft, cost = prepare_hosted_application_draft(session, payload.job_posting_id, payload.hosted_approval_token, payload.fact_ids)
+            mode = "GROQ_PUBLIC_RANKING"
+        else:
+            draft = prepare_application_draft(
+                session, posting_id=payload.job_posting_id, fact_ids=payload.fact_ids, use_local_model=mode == "OLLAMA",
+            )
+            cost = 0.0
     except ApplicationPreparationError as exc:
         if exc.code in {"POSTING_NOT_FOUND", "SNAPSHOT_NOT_FOUND"}:
             raise HTTPException(status_code=404, detail=exc.code)
@@ -231,7 +292,7 @@ def generate_application_draft(
 
     draft_dict = draft.model_dump()
     draft_dict["generation_mode"] = mode
-    draft_dict["cost_usd"] = 0.00  # Local offline synthesis
+    draft_dict["cost_usd"] = cost
     return draft_dict
 
 

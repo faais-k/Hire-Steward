@@ -126,6 +126,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>Preparation</span>
           </button>
 
+          <button type="button" className={`nav-item ${currentView === 'autopilot' ? 'active' : ''}`}
+            id="nav-autopilot-btn" data-view="autopilot" aria-current={currentView === 'autopilot' ? 'page' : undefined}
+            onClick={() => onSelectView('autopilot')}>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" width="16" height="16" aria-hidden="true">
+              <path d="M2.5 4h11M2.5 8h8M2.5 12h5m4-1 1.5 1.5 2.5-3" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span>Autopilot</span>
+          </button>
+
           <button
             type="button"
             className={`nav-item ${currentView === 'interview' ? 'active' : ''}`}

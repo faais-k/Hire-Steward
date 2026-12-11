@@ -41,7 +41,7 @@ from backend.app.domain.user_settings import (
     is_role_taxonomy_compliant,
 )
 from backend.app.services.application_preparation import prepare_application_draft
-from backend.app.services.job_discovery import create_user_job_intake
+from backend.app.services.job_discovery import create_user_job_intake, get_recent_public_observation
 from backend.app.services.job_matching import (
     evaluate_job_posting_match,
     load_candidate_evidence,
@@ -378,6 +378,11 @@ def get_job_detail(
         source_type = "USER_INTAKE" if is_user_entered else ("SYNTHETIC_FIXTURE" if is_fixture else "ATS_DISCOVERY")
 
     pub_iso = snapshot.published_at.isoformat() if snapshot.published_at else None
+    lever_review_fields: dict[str, str] = {}
+    if sub is not None and sub.source_name == "lever":
+        observation = get_recent_public_observation(session, posting)
+        if observation is not None and observation[0].id == snapshot.id:
+            lever_review_fields["lever_submission_fingerprint"] = f"{posting.posting_id}:{snapshot.source_raw_hash}"
 
     return {
         "posting": {
@@ -414,6 +419,7 @@ def get_job_detail(
             "lists_json": snapshot.lists_json,
             "additional_plain": snapshot.additional_plain,
             "captured_at": snapshot.captured_at.isoformat(),
+            **lever_review_fields,
         },
         "assessment": {
             "id": assessment.id,

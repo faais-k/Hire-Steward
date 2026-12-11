@@ -1,6 +1,6 @@
 """Commit public-source request permits before dispatch."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from math import ceil, isfinite
 
@@ -24,12 +24,16 @@ def _state_unavailable() -> JobDiscoveryError:
 class SourceRequestBudget:
     """One source's rolling minute/day limits across manual and scheduled discovery."""
 
-    def __init__(self, bind: Engine | Connection, source_name: str, subscription_id: str) -> None:
+    def __init__(
+        self, bind: Engine | Connection, source_name: str, subscription_id: str,
+        *, validate_request: Callable[[Session], None] | None = None,
+    ) -> None:
         if not isinstance(bind, Engine):
             raise _state_unavailable()
         self._engine = bind
         self._source_name = source_name
         self._subscription_id = subscription_id
+        self._validate_request = validate_request
 
     @contextmanager
     def _transaction(self) -> Iterator[tuple[Session, JobSourceRequestState, float]]:
@@ -65,6 +69,8 @@ class SourceRequestBudget:
     def claim(self) -> None:
         with self._transaction() as (session, state, now):
             source, _ = verify_source_authorization_gate(session, self._source_name, self._subscription_id)
+            if self._validate_request is not None:
+                self._validate_request(session)
             timestamps = state.request_times
             if (
                 not isinstance(timestamps, list)

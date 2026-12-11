@@ -11,6 +11,7 @@ export interface JobPosting {
   salary_currency: string | null;
   url: string | null;
   observed_at: string;
+  source_name?: string;
   match_tier?: string;
   match_score?: number;
   match_explanation?: {
@@ -126,6 +127,23 @@ export interface DocumentSection {
   byte_end: number;
 }
 
+export type EvidenceSourceClassification = 'PERSONAL' | 'PUBLIC';
+
+export interface GitHubEvidenceSource {
+  repository: string;
+  commit_sha: string;
+  path: string;
+  source_url: string;
+}
+
+export interface EvidenceSuggestionSelection {
+  document_id: string;
+  document_version_id: string;
+  original_sha256: string;
+  byte_start: number;
+  byte_end: number;
+}
+
 export interface ParsedDocumentResult {
   document_id: string | null;
   document_version_id: string | null;
@@ -136,7 +154,9 @@ export interface ParsedDocumentResult {
   sections_count?: number;
   sections?: DocumentSection[];
   raw_text: string;
-  metadata?: { format?: string; provenance_cells?: Array<{
+  metadata?: { format?: string; declared_source_classification?: EvidenceSourceClassification; github_source?: GitHubEvidenceSource;
+    page_count?: number; pdf_text_blocks?: Array<{ page: number; bbox: number[]; byte_start: number; byte_end: number }>;
+    provenance_cells?: Array<{
     sheet?: string;
     coordinate: string;
     value: string;
@@ -156,6 +176,7 @@ export interface EvidenceDocument {
 export interface EvidenceDocumentVersion {
   document_version_id: string;
   document_id: string;
+  blob_hash: string;
   version_number: number;
   filename: string;
   extraction_status: string;
@@ -186,6 +207,8 @@ export interface TrackedApplication {
 
 export interface TrackedApplicationDetail extends TrackedApplication {
   status_history: ApplicationHistory[];
+  submitted_resume_snapshot?: string | null;
+  submitted_cover_letter_snapshot?: string | null;
 }
 
 export interface AnswerBankItem {
@@ -199,7 +222,10 @@ export interface AnswerBankItem {
   updated_at: string;
 }
 
+export type SourceAction = 'PUBLIC_READ' | 'PUBLIC_FORM_PREVIEW' | 'AUTHORIZED_API_SUBMIT' | 'MANUAL_ONLY' | 'UNSUPPORTED';
+
 export interface SourceConnectorConfig {
+  supported_actions?: SourceAction[];
   source_name: string;
   display_name: string;
   capability_status: string;
@@ -214,6 +240,7 @@ export interface SourceConnectorConfig {
 }
 
 export interface SourceSubscription {
+  live_board_allowed?: boolean;
   id: string;
   source_name: string;
   employer_handle: string;
@@ -237,6 +264,9 @@ export interface SourceSyncResult {
 }
 
 export interface AiStatus {
+  provider_configuration_error?: string | null;
+  hosted_drafting_available?: boolean;
+  hosted_draft_consent_version?: string;
   active_mode?: string;
   provider_mode: string;
   anthropic_configured: boolean;
@@ -248,6 +278,9 @@ export interface AiStatus {
   active_reservations_usd?: number;
   remaining_budget_usd?: number;
 }
+
+export type CheckableAiProvider = 'groq' | 'gemini' | 'openai' | 'anthropic' | 'ollama';
+export type AiConnectionStatus = 'NOT_CONFIGURED' | 'CONFIGURED_UNVERIFIED' | 'VERIFIED' | 'UNAVAILABLE' | 'AUTH_FAILED' | 'RATE_LIMITED';
 
 export interface AiProviderInfo {
   provider_id: string;
@@ -261,6 +294,7 @@ export interface AiProviderInfo {
   description?: string;
   models?: string[];
   base_url?: string;
+  connection_status?: AiConnectionStatus;
 }
 
 export interface AiSpendApprovalResponse {
@@ -332,11 +366,153 @@ export interface BackgroundTask {
   } | null;
 }
 
+export interface CampaignSettings {
+  enabled: boolean;
+  scheduled: boolean;
+  revision: number;
+  candidate_limit: number;
+  updated_at: string;
+  automatic_packet_freeze?: boolean;
+}
+
+export interface CampaignCandidate {
+  id: string;
+  posting_id: string;
+  snapshot_id: string;
+  job_title: string;
+  task_status: string | null;
+  stage: 'DISCOVERED' | 'MATCHED' | 'POLICY_CHECKED' | 'READY_FOR_REVIEW' | 'REVIEW_REQUIRED' | 'BLOCKED' | 'STALE' | 'STOPPED';
+  reason_code: string | null;
+  fit_tier: string | null;
+  fit_score: number | null;
+  updated_at: string;
+}
+
+export interface CampaignStatus extends CampaignSettings {
+  candidates: CampaignCandidate[];
+  latest_run: {
+    task_id: string;
+    status: string;
+    phase: 'APPROVED_BOARD_POLL' | 'LOCAL_SCAN';
+    outcome: string | null;
+  } | null;
+  packet_validation: {
+    candidate_id: string;
+    plan_id: string | null;
+  state: 'ACTION_NEEDED' | 'VALIDATED' | 'EXECUTING' | 'RECONCILE' | 'TRACKING';
+    reason_code: string | null;
+    packet_sha256: string | null;
+    application_id: string | null;
+    application_status: string | null;
+    dispatches: Array<{
+      channel: 'GMAIL' | 'LEVER' | 'BROWSER';
+      plan_id: string;
+      status: 'QUEUED' | 'ACCEPTED' | 'CONFIRMED' | 'REJECTED' | 'CONFIRMATION_UNKNOWN';
+      provider_id: string | null;
+    }>;
+  } | null;
+}
+
+export interface CampaignDraft {
+  candidate_id: string;
+  posting_id: string;
+  snapshot_id: string;
+  review_state: 'UNREVIEWED';
+  resume_markdown: string;
+  cover_letter_markdown: string;
+  fact_hashes: Record<string, string>;
+  frozen_packet?: { plan_id: string; packet_hash: string; review_state: 'UNREVIEWED' | 'USER_REVIEWED' } | null;
+}
+
+export interface GmailConnectionStatus {
+  state: 'not_configured' | 'unavailable' | 'connecting' | 'disconnected' | 'connect_failed' | 'connected' | 'expired' | 'revocation_pending';
+  error: string | null;
+  send_available?: boolean;
+}
+
+export interface GmailReview {
+  recipient: string;
+  subject: string;
+  body: string;
+  attachment_name: string;
+  attachment_sha256: string;
+  message_sha256: string;
+}
+
+export interface GmailDelivery {
+  plan_id: string;
+  status: 'ACCEPTED' | 'REJECTED' | 'CONFIRMATION_UNKNOWN';
+  provider_message_id: string | null;
+  error_code: string | null;
+}
+
+export interface LeverReview {
+  site: string;
+  posting_id: string;
+  applicant_name: string;
+  applicant_email: string;
+  cover_letter: string;
+  resume_pdf_sha256: string;
+  submission_sha256: string;
+}
+
+export interface LeverDelivery {
+  plan_id: string;
+  status: 'CONFIRMED' | 'REJECTED' | 'CONFIRMATION_UNKNOWN';
+  provider_application_id: string | null;
+  error_code: string | null;
+}
+
+export interface LeverDeliveryView {
+  configured: boolean;
+  delivery: LeverDelivery | null;
+}
+
+export interface BrowserDelivery extends Omit<LeverDelivery, 'status'> {
+  id: string;
+  status: LeverDelivery['status'] | 'QUEUED';
+  task_id: string | null;
+  receipt_sha256: string | null;
+  review_available?: boolean;
+  phase?: 'QUEUED' | 'FILLING' | 'SUBMITTING' | 'RECONCILING' | 'COMPLETE' | 'STOPPED';
+}
+
+export type BrowserReview = { status: 'ACTION_NEEDED'; reason: string; action_url?: string } | {
+  status: 'PREVIEW';
+  review_token: string;
+  destination: string;
+  employer: string;
+  posting_id: string;
+  disclosure: string;
+  fields: Array<{ name: string; label: string; source: string }>;
+  name: string;
+  email: string;
+  resume_sha256: string;
+  cover_letter_sha256: string;
+};
+
+export interface EmployerApplicationQuestions {
+  posting_id: string;
+  snapshot_id: string;
+  observed_at: string;
+  review_required: boolean;
+  data_consent_review_required: boolean;
+  questions: Array<{
+    label: string;
+    required: boolean;
+    category: 'STANDARD' | 'CUSTOM' | 'LOCATION' | 'COMPLIANCE' | 'DEMOGRAPHIC';
+    review_required: boolean;
+    fields: Array<{ name: string; kind: string; options: string[] }>;
+  }>;
+}
+
 export interface UserSettings {
   application_cooldown_days: number;
-  daily_submission_cap: number;
+  daily_submission_cap: number | null;
   same_company_cooldown_days?: number;
-  daily_application_cap?: number;
+  daily_application_cap?: number | null;
+  remote_compensation_floor_inr_monthly?: string | null;
+  onsite_hybrid_compensation_floor_inr_monthly?: string | null;
   target_roles?: string[];
   target_locations?: string[];
   workplace_arrangements?: string[];
@@ -416,6 +592,9 @@ export interface ManualHandoffPacket {
   application_id: string;
   application_version: number;
   handoff_plan_id?: string | null;
+  gmail_dispatch_plan_id?: string | null;
+  lever_dispatch_plan_id?: string | null;
+  browser_dispatch_plan_id?: string | null;
   job_title: string;
   employer_handle: string;
   destination_url?: string;

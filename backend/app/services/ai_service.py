@@ -7,11 +7,12 @@ Enforces:
 4. Per-provider circuit breakers (trip after 3 consecutive errors, 60s half-open cooldown).
 5. Ordered fallback chains without silent paid model engagement.
 6. Privacy validation: fail-closed on SECRET, redact PII for external providers.
-7. Zero-retention request parameters (store=False, X-No-Store=true).
+7. Provider retention follows the configured account and provider terms.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -38,6 +39,7 @@ from backend.app.domain.ai_gateway import (
     TaskPayload,
     validate_privacy_and_sanitize,
 )
+from backend.app.domain import hosted_drafting
 from backend.app.evaluation.adapters import MockAdapterConfig, MockProviderAdapter
 from backend.app.evaluation.anthropic_adapter import AnthropicAdapterConfig, AnthropicProviderAdapter
 from backend.app.evaluation.budget import (
@@ -225,6 +227,12 @@ class AIGatewayService:
             "active_mode": mode,
             "paid_ai_enabled": False,
             "live_inference_authorized": False,
+            "hosted_drafting_available": (
+                mode != "DISABLED" and budget_summary.remaining_budget_usd > 0
+                and self.hosted_ranking_available()
+            ),
+            "hosted_draft_consent_version": hosted_drafting.CONSENT_VERSION,
+            "provider_configuration_error": creds.configuration_error,
             "has_anthropic_key": creds.has_anthropic,
             "has_openai_key": creds.has_openai,
             "has_groq_key": creds.has_groq,
@@ -238,6 +246,23 @@ class AIGatewayService:
             "supported_providers": [*DEFAULT_PROVIDER_FALLBACK_ORDER, LOCAL_EMBEDDING_PROVIDER],
             "supported_models": list(self._model_ids().values()),
         }
+
+    def hosted_ranking_available(self) -> bool:
+        return (
+            hosted_drafting.runtime_enabled()
+            and (self._groq_adapter is not None or load_provider_credentials().has_groq)
+            and self.circuit_breaker.is_available(hosted_drafting.PROVIDER)
+        )
+
+    def hosted_ranking_cost(self, payload: TaskPayload) -> float:
+        return self._paid_cost(payload, hosted_drafting.MODEL, hosted_drafting.MAX_COMPLETION_TOKENS)
+
+    def _paid_cost(self, payload: TaskPayload, model: str, max_tokens: int) -> float:
+        input_bytes = len(payload.prompt.encode()) + len((payload.system_instruction or "").encode())
+        return estimate_call_cost(
+            model, estimated_input_tokens=input_bytes + REQUEST_FRAMING_TOKENS,
+            max_output_tokens=max_tokens, pricing_table=self.budget_tracker.pricing_table,
+        )
 
     def _model_ids(self) -> dict[str, str]:
         """Model IDs selected by the installed adapters or their built-in configuration."""
@@ -341,6 +366,10 @@ class AIGatewayService:
         model_ids = self._model_ids()
         for provider in results:
             provider["models"] = [model_ids[provider["provider_id"]]]
+            if provider["provider_id"] == "ollama":
+                provider["connection_status"] = "CONFIGURED_UNVERIFIED" if creds.has_ollama else "NOT_CONFIGURED"
+            elif provider["requires_key"]:
+                provider["connection_status"] = "CONFIGURED_UNVERIFIED" if provider["has_key"] else "NOT_CONFIGURED"
         return results
 
     def _execute_mock_task(self, payload: TaskPayload) -> AIGatewayResponse:
@@ -381,6 +410,7 @@ class AIGatewayService:
         reservation_token: str | None = None,
         candidate_name: str | None = None,
         allow_fallback: bool = True,
+        authorize_hosted_dispatch: Callable[[], bool] | None = None,
     ) -> AIGatewayResponse:
         """Execute AI task respecting privacy, budgets, circuit breakers, and fallbacks.
 
@@ -390,6 +420,16 @@ class AIGatewayService:
         4. Invokes Provider: On failure, trips breaker and attempts ordered fallback.
         5. Reconciles Budget: Adjusts reservation to actual spend.
         """
+        hosted_ranking = payload.task_name.startswith(hosted_drafting.TASK_PREFIX)
+        if hosted_ranking and (
+            session is None or preferred_provider != hosted_drafting.PROVIDER or allow_fallback
+            or authorize_hosted_dispatch is None
+            or not self.hosted_ranking_available() or not hosted_drafting.is_public_ranking_payload(payload)
+        ):
+            return AIGatewayResponse(
+                success=False, provider_id=hosted_drafting.PROVIDER, model_alias=hosted_drafting.MODEL,
+                http_status=403, error_type="NOT_AUTHORIZED", error_message="Public ranking is unavailable.",
+            )
         creds = load_provider_credentials()
 
         # Determine configured providers
@@ -499,7 +539,13 @@ class AIGatewayService:
 
             if is_external:
                 if provider_id == "groq":
-                    paid_adapter = self._groq_adapter or GroqProviderAdapter()
+                    if hosted_ranking:
+                        paid_adapter = self._groq_adapter or GroqProviderAdapter(config=GroqAdapterConfig(
+                            model_alias=hosted_drafting.MODEL, resolved_checkpoint_id=hosted_drafting.MODEL,
+                            max_tokens=hosted_drafting.MAX_COMPLETION_TOKENS,
+                        ))
+                    else:
+                        paid_adapter = self._groq_adapter or GroqProviderAdapter()
                 elif provider_id == "gemini":
                     paid_adapter = self._gemini_adapter or GeminiProviderAdapter()
                 elif provider_id == "anthropic":
@@ -534,12 +580,7 @@ class AIGatewayService:
                     continue
                 # UTF-8 bytes bound the text tokens. The fixed margin covers message framing
                 # and the adapters' short default instructions.
-                estimated_cost = estimate_call_cost(
-                    checkpoint_id,
-                    estimated_input_tokens=input_bytes + REQUEST_FRAMING_TOKENS,
-                    max_output_tokens=paid_adapter.config.max_tokens,
-                    pricing_table=pricing,
-                )
+                estimated_cost = self._paid_cost(sanitized_payload, checkpoint_id, paid_adapter.config.max_tokens)
                 try:
                     if session is None:
                         authorized = self.verify_and_redeem_approval(
@@ -620,6 +661,19 @@ class AIGatewayService:
                     )
 
                 elif paid_adapter is not None:
+                    if hosted_ranking:
+                        assert session is not None and reservation_token is not None and authorize_hosted_dispatch is not None
+                        try:
+                            may_dispatch = authorize_hosted_dispatch()
+                        except Exception:
+                            may_dispatch = False
+                        if not may_dispatch:
+                            ai_spend.reconcile(session, reservation_token, 0)
+                            return AIGatewayResponse(
+                                success=False, provider_id=provider_id, model_alias=checkpoint_id,
+                                http_status=409, error_type="HOSTED_AUTHORIZATION_CHANGED",
+                                error_message="Hosted ranking authorization changed before dispatch.",
+                            )
                     structured = paid_adapter.generate_structured(
                         task_name=sanitized_payload.task_name,
                         prompt=sanitized_payload.prompt,

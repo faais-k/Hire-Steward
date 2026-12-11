@@ -22,9 +22,10 @@ import hashlib
 import uuid
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
@@ -45,18 +46,22 @@ from backend.app.domain.application_preparation import (
     TailoredClaim,
 )
 from backend.app.domain.application_tracking import ConcurrencyConflictError
-from backend.app.domain.submission_plan import SubmissionPlan
 from backend.app.services.answer_bank import list_answer_items
 from backend.app.services.application_preparation import (
     check_application_readiness,
     draft_evidence_facts,
     draft_evidence_token,
+    freeze_submission_packet,
     local_tailoring_enabled,
     local_tailoring_error_status,
     prepare_application_draft,
+    prepare_hosted_application_draft,
     prepare_recruiter_message,
 )
 from backend.app.services.application_tracking import application_can_be_confirmed, update_current_application
+from backend.app.services.local_campaign import CampaignError, get_candidate_draft
+from backend.app.services.packet_docx import DOCX_MEDIA_TYPE, PacketDocxError, render_packet_docx
+from backend.app.services.packet_pdf import PDF_MEDIA_TYPE, PacketPdfError, render_packet_pdf
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
     SimulationMaterialsError,
@@ -65,6 +70,7 @@ from backend.app.services.simulation_service import (
     SimulationPolicyError,
     approve_submission_plan_and_application,
     execute_simulation,
+    load_reviewed_packet_materials,
 )
 from backend.app.services.submission_eligibility import (
     evaluate_submission_eligibility,
@@ -76,6 +82,7 @@ router = APIRouter(prefix="/api/v1/preparation", tags=["Application Preparation"
 class TailorDraftRequest(BaseModel):
     job_posting_id: str = Field(..., description="ID of persisted job posting")
     fact_ids: list[str] | None = Field(default=None, description="Optional subset of facts to include")
+    hosted_approval_token: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class CreatePlanRequest(BaseModel):
@@ -84,6 +91,7 @@ class CreatePlanRequest(BaseModel):
     cover_letter_text: str | None = Field(default=None, description="Reviewed cover letter markdown")
     approve: bool = Field(default=False, description="Legacy flag. Review and authorization require separate actions.")
     draft_evidence_token: str | None = Field(default=None, max_length=131072)
+    campaign_candidate_id: str | None = Field(default=None, min_length=1, max_length=36)
 
 
 class SimulateSubmissionRequest(BaseModel):
@@ -106,7 +114,8 @@ class GroundedClaimResponse(BaseModel):
 class TailorDraftResponse(BaseModel):
     tailored_resume: str
     tailored_cover_letter: str
-    generation_mode: Literal["DETERMINISTIC", "OLLAMA"]
+    generation_mode: Literal["DETERMINISTIC", "OLLAMA", "GROQ_PUBLIC_RANKING"]
+    cost_usd: float
     grounded_claims: list[GroundedClaimResponse]
     has_sufficient_evidence: bool
     addressed_requirements: list[AddressedRequirement]
@@ -158,14 +167,16 @@ def generate_tailored_materials(
     _guard: None = Depends(require_local_same_origin),
 ) -> dict[str, Any]:
     """Generate tailored resume and cover letter deterministically grounded in candidate facts."""
-    use_local_model = local_tailoring_enabled(session)
     try:
-        draft = prepare_application_draft(
-            session,
-            posting_id=payload.job_posting_id,
-            fact_ids=payload.fact_ids,
-            use_local_model=use_local_model,
-        )
+        if payload.hosted_approval_token:
+            draft, cost = prepare_hosted_application_draft(session, payload.job_posting_id, payload.hosted_approval_token, payload.fact_ids)
+            mode = "GROQ_PUBLIC_RANKING"
+        else:
+            use_local_model = local_tailoring_enabled(session)
+            draft = prepare_application_draft(
+                session, posting_id=payload.job_posting_id, fact_ids=payload.fact_ids, use_local_model=use_local_model,
+            )
+            mode, cost = ("OLLAMA" if use_local_model else "DETERMINISTIC"), 0.0
     except ApplicationPreparationError as exc:
         if exc.code in {"POSTING_NOT_FOUND", "SNAPSHOT_NOT_FOUND"}:
             raise HTTPException(status_code=404, detail=exc.code)
@@ -193,7 +204,8 @@ def generate_tailored_materials(
     return {
         "tailored_resume": draft.resume_markdown,
         "draft_evidence_token": draft_evidence_token(draft),
-        "generation_mode": "OLLAMA" if use_local_model else "DETERMINISTIC",
+        "generation_mode": mode,
+        "cost_usd": cost,
         "tailored_cover_letter": draft.cover_letter_markdown,
         "grounded_claims": grounded_claims,
         "has_sufficient_evidence": draft.has_sufficient_evidence,
@@ -223,10 +235,20 @@ def create_application_submission_plan(
     if posting is None:
         raise HTTPException(status_code=404, detail="POSTING_NOT_FOUND")
     try:
-        artifact_facts = (
-            draft_evidence_facts(payload.draft_evidence_token, posting.id)
-            if payload.draft_evidence_token is not None else {}
-        )
+        if payload.campaign_candidate_id:
+            if payload.draft_evidence_token is not None:
+                raise HTTPException(status_code=422, detail="DRAFT_SOURCE_CONFLICT")
+            campaign_draft = get_candidate_draft(session, payload.campaign_candidate_id)
+            if campaign_draft["posting_id"] != posting.id:
+                raise HTTPException(status_code=409, detail="CAMPAIGN_DRAFT_STALE")
+            artifact_facts = campaign_draft["fact_hashes"]
+        else:
+            artifact_facts = (
+                draft_evidence_facts(payload.draft_evidence_token, posting.id)
+                if payload.draft_evidence_token is not None else {}
+            )
+    except CampaignError:
+        raise HTTPException(status_code=409, detail="CAMPAIGN_DRAFT_STALE") from None
     except ApplicationPreparationError as exc:
         raise HTTPException(status_code=409, detail=exc.code) from exc
 
@@ -245,8 +267,14 @@ def create_application_submission_plan(
             reviewed_resume_markdown=payload.resume_text,
             reviewed_cover_letter_markdown=payload.cover_letter_text,
         )
-        session.add(app)
-        session.flush()
+        try:
+            with session.begin_nested():
+                session.add(app)
+                session.flush()
+        except IntegrityError:
+            if session.scalar(select(TrackedApplication.id).where(TrackedApplication.job_posting_id == posting.id)):
+                raise HTTPException(status_code=409, detail="CONCURRENCY_CONFLICT") from None
+            raise
     elif not application_can_be_confirmed(app):
         raise HTTPException(status_code=409, detail="APPLICATION_NOT_OPEN_FOR_SUBMISSION")
 
@@ -305,7 +333,6 @@ def create_application_submission_plan(
 
     # Creating a plan must never imply user approval; all new plans remain UNREVIEWED
     # until the candidate reviews the exact stored packet.
-    review_state = "UNREVIEWED"
     if not app.approved_submission_plan_id:
         app.review_approval_state = "REVIEW_REQUIRED"
 
@@ -323,54 +350,97 @@ def create_application_submission_plan(
         for a in consented_items
     ]
 
-    plan_id = str(uuid.uuid4())
-    plan = SubmissionPlan.create(
-        plan_id=plan_id,
-        application_id=app.id,
-        job_posting_id=posting.id,
+    plan = freeze_submission_packet(
+        session, app, posting,
         employer_handle=employer_handle,
-        target_role=job_title,
-        resume_markdown=resume_content,
-        cover_letter_markdown=cover_content,
+        job_title=job_title,
+        resume=resume_content,
+        cover_letter=cover_content,
         answers=answers,
-        is_compensation_eligible=eligibility.is_compensation_eligible,
-        is_cooldown_clear=eligibility.is_cooldown_clear,
-        compensation_threshold_version=1,
-        review_state=review_state,
+        compensation_eligible=eligibility.is_compensation_eligible,
+        cooldown_clear=eligibility.is_cooldown_clear,
+        fact_hashes=artifact_facts,
+        campaign_candidate_id=payload.campaign_candidate_id,
     )
-
-    plan_model = SubmissionPlanModel(
-        id=plan.plan_id,
-        application_id=plan.application_id,
-        job_posting_id=plan.job_posting_id,
-        employer_handle=plan.employer_handle,
-        target_role=plan.target_role,
-        resume_sha256=plan.resume_sha256,
-        cover_letter_sha256=plan.cover_letter_sha256,
-        packet_sha256=plan.packet_sha256,
-        answers_json=[a.to_dict() for a in plan.answers],
-        is_compensation_eligible=plan.is_compensation_eligible,
-        is_cooldown_clear=plan.is_cooldown_clear,
-        compensation_threshold_version=plan.compensation_threshold_version,
-        status=plan.status,
-        resume_markdown=plan.resume_markdown,
-        cover_letter_markdown=plan.cover_letter_markdown,
-        review_state=plan.review_state,
-        review_evidence={"posting_hash": posting.current_raw_hash, "artifact_fact_hashes": artifact_facts},
-    )
-    session.add(plan_model)
     session.commit()
 
     return {
-        "plan_id": plan.plan_id,
+        "plan_id": plan.id,
         "plan_hash": plan.packet_sha256,
         "is_compensation_eligible": plan.is_compensation_eligible,
         "is_cooldown_clear": plan.is_cooldown_clear,
         "message": "Submission plan created and cryptographically signed for review.",
-        "answers": [answer.to_dict() for answer in plan.answers],
+        "answers": plan.answers_json,
         "resume_markdown": plan.resume_markdown,
         "cover_letter_markdown": plan.cover_letter_markdown,
     }
+
+
+_ExportKind = Literal["resume", "cover_letter"]
+
+
+def _reviewed_export_material(session: Session, plan_id: str, kind: _ExportKind) -> tuple[str, str]:
+    try:
+        resume, cover_letter = load_reviewed_packet_materials(session, plan_id)
+        return (resume, "resume") if kind == "resume" else (cover_letter, "cover-letter")
+    except SimulationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=exc.code) from None
+    except SimulationPolicyError as exc:
+        raise HTTPException(status_code=409, detail=exc.code) from None
+    except (SimulationIntegrityError, SimulationMaterialsError, SimulationMismatchError) as exc:
+        raise HTTPException(status_code=422, detail=exc.code) from None
+
+
+def _material_attachment(content: bytes, media_type: str, filename: str) -> Response:
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/plan/{plan_id}/export.docx", response_class=Response, responses={
+    200: {"content": {DOCX_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}}},
+    403: error_response("Local same-origin request required"),
+    404: error_response("Plan, application or posting unavailable"),
+    409: error_response("Current packet review required"),
+    422: error_response("Frozen packet failed integrity or DOCX validation"),
+})
+def export_reviewed_packet_docx(
+    plan_id: str,
+    kind: _ExportKind = "resume",
+    _guard: None = Depends(require_local_same_origin),
+    session: Session = Depends(get_session),
+) -> Response:
+    """Download the selected frozen, reviewed material as a Word document."""
+    text, stem = _reviewed_export_material(session, plan_id, kind)
+    try:
+        content = render_packet_docx(text)
+    except PacketDocxError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return _material_attachment(content, DOCX_MEDIA_TYPE, f"{stem}.docx")
+
+
+@router.get("/plan/{plan_id}/export.pdf", response_class=Response, responses={
+    200: {"content": {PDF_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}}},
+    403: error_response("Local same-origin request required"),
+    404: error_response("Plan, application or posting unavailable"),
+    409: error_response("Current packet review required"),
+    422: error_response("Frozen packet failed integrity or PDF validation"),
+})
+def export_reviewed_packet_pdf(
+    plan_id: str,
+    kind: _ExportKind = "resume",
+    _guard: None = Depends(require_local_same_origin),
+    session: Session = Depends(get_session),
+) -> Response:
+    """Download the selected frozen, reviewed material as a searchable PDF."""
+    text, stem = _reviewed_export_material(session, plan_id, kind)
+    try:
+        content = render_packet_pdf(text)
+    except PacketPdfError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return _material_attachment(content, PDF_MEDIA_TYPE, f"{stem}.pdf")
 
 
 @router.post("/plan/{plan_id}/review", response_model=PlanApprovalResponse, responses={

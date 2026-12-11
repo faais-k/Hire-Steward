@@ -2,13 +2,170 @@ import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { LOOPBACK_AUTH_HEADERS } from '../helpers/auth_headers';
+import { LOOPBACK_AUTH_HEADERS, LOOPBACK_BASE_URL } from '../helpers/auth_headers';
 import { projectRoot, runPython, verifyE2eDatabaseIdentity } from '../helpers/db';
+import { reviewFrozenPlan } from '../helpers/approval';
 
 /* =========================================================================
    Feature 42: 14 React 18 / Vite Screens
    ========================================================================= */
 test.describe('Tier 1: Feature 42 - 14 React 18 / Vite Screens', () => {
+  test('Local Autopilot persists a queued scan and stops without submitting anything', async ({ page, request }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Toggle navigation' }).click();
+    await page.getByRole('button', { name: 'Autopilot' }).click();
+    const panel = page.getByRole('main').filter({ has: page.getByRole('heading', { name: 'Autopilot', exact: true }) });
+    await expect(panel).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Queue today’s scan' })).toBeDisabled();
+    await panel.getByRole('button', { name: 'Enable local Autopilot' }).click();
+    await panel.getByRole('button', { name: 'Queue today’s scan' }).click();
+    await expect(panel.getByText(/Scan queued\./)).toBeVisible();
+    await panel.getByRole('button', { name: 'Stop Autopilot' }).click();
+    await expect(panel.getByText(/Autopilot stopped\./)).toBeVisible();
+    const status = await request.get('/api/v1/campaign', { headers: LOOPBACK_AUTH_HEADERS });
+    expect(status.status()).toBe(200);
+    expect(await status.json()).toMatchObject({ enabled: false, scheduled: false, candidates: [] });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  });
+
+  test('Local Autopilot recovers from a failed portal tab and reconciles a durable uncertain delivery', async ({
+    page, context, request,
+  }) => {
+    test.slow();
+    const title = 'AI Engineer - Campaign Reconciliation Fixture';
+    const skill = 'Python';
+    const uploaded = await request.post('/api/v1/profile/parse-document', {
+      headers: { ...LOOPBACK_AUTH_HEADERS, 'Content-Type': 'text/plain', 'X-Filename': 'campaign-evidence.txt' },
+      data: Buffer.from(skill),
+    });
+    await expect(uploaded).toBeOK();
+    const { document_version_id } = await uploaded.json();
+    const mapped = await request.post('/api/v1/profile/map-fact', {
+      headers: LOOPBACK_AUTH_HEADERS,
+      data: {
+        document_version_id, fact_type: 'SKILL', value: { name: skill },
+        byte_start: 0, byte_end: Buffer.byteLength(skill), excerpt: skill,
+      },
+    });
+    await expect(mapped).toBeOK();
+    const { fact_id } = await mapped.json();
+    await expect(await request.post(`/api/v1/facts/${fact_id}/verify`, { headers: LOOPBACK_AUTH_HEADERS })).toBeOK();
+    const candidate = JSON.parse(runPython(`
+import json, os
+from datetime import date
+from sqlalchemy import select
+from backend.app.db.models import CampaignCandidate
+from backend.app.db.session import make_session_factory
+from backend.app.services.background_worker import BackgroundWorker
+from backend.app.services.local_campaign import configure_campaign, enqueue_campaign_scan, get_campaign
+from backend.tests.unit.test_local_campaign import add_posting
+
+factory = make_session_factory(os.environ["DATABASE_URL"])
+os.environ["HIRE_STEWARD_AUTOPILOT_FREEZE_PACKETS"] = "true"
+with factory.begin() as session:
+    posting_id = add_posting(session, trusted=True, title=${JSON.stringify(title)}).id
+    campaign = get_campaign(session)
+    prior_limit = campaign.candidate_limit
+    configure_campaign(session, expected_revision=campaign.revision, enabled=True, candidate_limit=1)
+    _, created = enqueue_campaign_scan(session, local_date=date(2000, 1, 1))
+    assert created
+worker = BackgroundWorker(factory)
+while worker.run_once():
+    pass
+with factory() as session:
+    candidate = session.scalar(select(CampaignCandidate).where(CampaignCandidate.posting_id == posting_id))
+    assert candidate.stage == "READY_FOR_REVIEW"
+    print(json.dumps({"id": candidate.id, "posting_id": posting_id, "prior_limit": prior_limit}))
+`)) as { id: string; posting_id: string; prior_limit: number };
+    const draftResponse = await request.get(`/api/v1/campaign/candidates/${candidate.id}/draft`, { headers: LOOPBACK_AUTH_HEADERS });
+    await expect(draftResponse).toBeOK();
+    const draft = await draftResponse.json();
+    const plan = draft.frozen_packet;
+    expect(plan).toMatchObject({ plan_id: expect.any(String), packet_hash: expect.any(String), review_state: 'UNREVIEWED' });
+    const premature = await request.post(`/api/v1/preparation/plan/${plan.plan_id}/approve`, {
+      headers: LOOPBACK_AUTH_HEADERS,
+    });
+    expect(premature.status()).toBe(422);
+    expect(await premature.json()).toEqual({ detail: 'USER_REVIEW_REQUIRED' });
+    await reviewFrozenPlan(request, plan.plan_id, plan.packet_hash);
+    const approval = await request.post(`/api/v1/preparation/plan/${plan.plan_id}/approve`, { headers: LOOPBACK_AUTH_HEADERS });
+    await expect(approval).toBeOK();
+    const { application_id: applicationId } = await approval.json();
+    const applicationPath = `/api/v1/applications/${applicationId}`;
+
+    await context.route('**/*', route =>
+      new URL(route.request().url()).origin === LOOPBACK_BASE_URL ? route.continue() : route.abort());
+    await page.goto('/');
+    await page.locator('#nav-autopilot-btn').click();
+    const campaignEntry = page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
+    await campaignEntry.getByRole('button', { name: 'Validate frozen packet' }).click();
+    await campaignEntry.getByRole('button', { name: 'Open approved handoff' }).click();
+    const portal = page.getByRole('dialog').getByRole('link', { name: /jobs\.ashbyhq\.com/ });
+    await expect(portal).toBeVisible();
+    const destination = await portal.getAttribute('href');
+    await Promise.all([
+      context.waitForEvent('request', item => item.url() === destination),
+      portal.click(),
+    ]);
+    for (const tab of context.pages()) {
+      if (tab !== page) await tab.close();
+    }
+    expect(await (await request.get(applicationPath, { headers: LOOPBACK_AUTH_HEADERS })).json()).toMatchObject({
+      status: 'READY_FOR_REVIEW', applied_at: null,
+    });
+
+    const currentSettings = await request.get('/api/v1/settings', { headers: LOOPBACK_AUTH_HEADERS });
+    await expect(currentSettings).toBeOK();
+    const { auto_tailor_resume: previousTailoring } = await currentSettings.json();
+    await expect(await request.patch('/api/v1/settings', {
+      headers: LOOPBACK_AUTH_HEADERS, data: { auto_tailor_resume: false },
+    })).toBeOK();
+    runPython(`
+import os
+from uuid import uuid4
+from backend.app.db.models import GmailDispatch, TrackedApplication
+from backend.app.db.session import make_session_factory
+
+factory = make_session_factory(os.environ["DATABASE_URL"])
+with factory.begin() as session:
+    session.add(GmailDispatch(
+        id=str(uuid4()), posting_id=${JSON.stringify(candidate.posting_id)}, plan_id=${JSON.stringify(plan.plan_id)},
+        recipient="fixture@example.test", subject="Synthetic", message_sha256="a" * 64,
+        body_sha256="b" * 64, attachment_sha256="c" * 64, status="CLAIMED",
+    ))
+    tracked = session.get(TrackedApplication, ${JSON.stringify(applicationId)})
+    tracked.reviewed_resume_markdown = tracked.reviewed_cover_letter_markdown = None
+`);
+    const unavailable = await request.get(`${applicationPath}/handoff`, { headers: LOOPBACK_AUTH_HEADERS });
+    expect(unavailable.status()).toBe(422);
+    await page.reload();
+    await page.locator('#nav-autopilot-btn').click();
+    await campaignEntry.getByRole('button', { name: 'Validate frozen packet' }).click();
+    await campaignEntry.getByRole('button', { name: 'Reconcile outcome' }).click();
+    const reconciliation = page.getByRole('dialog', { name: 'Reconcile application submission' });
+    await expect(reconciliation.getByRole('link')).toHaveCount(0);
+    await expect(reconciliation.getByRole('button', { name: /send|copy/i })).toHaveCount(0);
+    await reconciliation.getByLabel('Confirmation Notes').fill('Verified the synthetic confirmation separately.');
+    await reconciliation.getByRole('button', { name: 'Record Past Submission' }).click();
+    await expect(reconciliation.getByText('APPLIED', { exact: true })).toBeVisible();
+    expect(await (await request.get(applicationPath, { headers: LOOPBACK_AUTH_HEADERS })).json()).toMatchObject({
+      status: 'APPLIED', submitted_resume_sha256: null,
+    });
+    await reconciliation.getByRole('button', { name: 'Close handoff' }).click();
+    await expect(campaignEntry.getByRole('button', { name: 'Open Pipeline' })).toBeVisible();
+    await expect(await request.patch('/api/v1/settings', {
+      headers: LOOPBACK_AUTH_HEADERS, data: { auto_tailor_resume: previousTailoring },
+    })).toBeOK();
+    await expect(await request.get('/api/v1/data/export', { headers: LOOPBACK_AUTH_HEADERS })).toBeOK();
+    const campaign = await request.get('/api/v1/campaign', { headers: LOOPBACK_AUTH_HEADERS });
+    await expect(campaign).toBeOK();
+    await expect(await request.patch('/api/v1/campaign', {
+      headers: LOOPBACK_AUTH_HEADERS,
+      data: { expected_revision: (await campaign.json()).revision, enabled: false, candidate_limit: candidate.prior_limit },
+    })).toBeOK();
+  });
+
   test('T1.42.1: Navigate to Overview Dashboard; assert all KPI cards and quick actions render', async ({ page }) => {
     await page.goto('/');
     const overviewView = page.locator('#overview-view');
@@ -307,7 +464,8 @@ test.describe('Tier 1: Feature 47 - Master 26-Step Chrome CDP E2E', () => {
     // Step 5-8: Evidence library and document ingestion
     await page.click('#nav-evidence-btn');
     await expect(page.locator('#evidence-view')).toBeVisible();
-    await expect(page.locator('#evidence-view input[type="file"]')).toBeAttached();
+    await expect(page.getByLabel('Select evidence files', { exact: true })).toBeAttached();
+    await expect(page.getByLabel('Preview a personal project folder', { exact: true })).toHaveAttribute('webkitdirectory', '');
 
     // Step 9-10: Candidate Profile facts overview
     await page.click('#nav-overview-btn');

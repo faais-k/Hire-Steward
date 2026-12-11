@@ -96,6 +96,7 @@ class SnapshotDetail(BaseModel):
     description_plain: str
     lists_json: list[dict[str, Any]]
     additional_plain: str | None
+    lever_submission_fingerprint: str | None = None
     captured_at: str
 
 

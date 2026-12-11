@@ -6,21 +6,10 @@ Supports:
 - greenhouse: Greenhouse public boards API
 - ashby: Ashby public job-board API
 
-The registry is the SOLE authority for adapter instantiation.  Callers MUST
-retrieve adapters via ``get_source_adapter()``.  Direct adapter construction
-(e.g. ``GreenhouseAdapter(client=httpx.Client())``) bypasses offline safety
-checks and source approval gates; this module enforces that callers cannot do
-so without the ``LIVE_DISCOVERY_ENABLED=true`` environment variable.
-
-Offline mode (default):
-  - ``get_source_adapter()`` returns adapters with ``_client=None``.
-  - Adapters raise ``NotImplementedError`` when their ``fetch_page`` is called
-    without an injected client, so live HTTP calls cannot be made accidentally.
-
-Live mode (opt-in, explicit env var):
-  - ``LIVE_DISCOVERY_ENABLED=true`` must be set.
-  - Only sources with ``capability_status == 'VERIFIED_READ_ONLY'`` may receive
-    a live httpx.Client.  All other sources remain offline.
+Use ``get_offline_adapter()`` for parsing and ``open_public_source()`` for
+live discovery. The application checks source review and subscription state
+before opening the client. Every request must target an explicitly allowed
+board on its provider's public listing endpoint.
 """
 
 from __future__ import annotations
@@ -29,6 +18,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import ipaddress
 import os
+import re
 import socket
 from threading import Lock
 from typing import Any, Protocol
@@ -38,13 +28,20 @@ import httpx
 from backend.app.adapters.ashby import ASHBY_DEFAULT_BASE_URL, AshbyAdapter, ASHBY_SOURCE_NAME
 from backend.app.adapters.base import check_anti_bot_challenge, parse_retry_after
 from backend.app.adapters.greenhouse import GREENHOUSE_DEFAULT_BASE_URL, GreenhouseAdapter, GREENHOUSE_SOURCE_NAME
+from backend.app.adapters.greenhouse_form import GREENHOUSE_FORM_JOB_ID
 from backend.app.adapters.job_sources import JobSourceAdapter
 from backend.app.adapters.lever import LEVER_DEFAULT_BASE_URL, LeverAdapter, LEVER_SOURCE_NAME
-from backend.app.domain.job_posting import SourceHttpError, SourceNotApprovedError, SourceRateLimitError
+from backend.app.domain.job_posting import (
+    ASHBY_HANDLE_PATTERN,
+    EMPLOYER_HANDLE_PATTERN,
+    SourceHttpError,
+    SourceNotApprovedError,
+    SourceRateLimitError,
+)
 
 
 class SourceDisabledError(Exception):
-    """Raised when live discovery is requested but offline mode is enforced."""
+    """Raised when runtime settings prevent a live discovery request."""
 
     def __init__(self, message: str, code: str = "SOURCE_OFFLINE_ENFORCED") -> None:
         self.code = code
@@ -62,12 +59,39 @@ _PUBLIC_ORIGINS = {
     GREENHOUSE_SOURCE_NAME: GREENHOUSE_DEFAULT_BASE_URL,
     ASHBY_SOURCE_NAME: ASHBY_DEFAULT_BASE_URL,
 }
+_PUBLIC_BOARD_PATHS = {
+    LEVER_SOURCE_NAME: re.compile(r"/v0/postings/([^/]+)"),
+    GREENHOUSE_SOURCE_NAME: re.compile(r"/v1/boards/([^/]+)/jobs"),
+    ASHBY_SOURCE_NAME: re.compile(r"/posting-api/job-board/([^/]+)"),
+}
 _active_runs = {source_name: Lock() for source_name in _PUBLIC_ORIGINS}
+_verified_public_adapters: dict[int, JobSourceAdapter] = {}
+BOARD_NOT_ALLOWED = "SOURCE_BOARD_NOT_ALLOWED"
 
 
 def _live_discovery_enabled() -> bool:
     """Return True only if the ``LIVE_DISCOVERY_ENABLED=true`` env var is set."""
     return os.environ.get("LIVE_DISCOVERY_ENABLED", "").strip().lower() == "true"
+
+
+def is_public_board_authorized(source_name: str, employer_handle: str) -> bool:
+    pattern = ASHBY_HANDLE_PATTERN if source_name == ASHBY_SOURCE_NAME else EMPLOYER_HANDLE_PATTERN
+    if source_name in _PUBLIC_ORIGINS and pattern.fullmatch(employer_handle):
+        for entry in os.environ.get("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "").split(","):
+            vendor, _, handle = entry.strip().partition("/")
+            if vendor.lower() != source_name or not ASHBY_HANDLE_PATTERN.fullmatch(handle):
+                continue
+            if source_name != ASHBY_SOURCE_NAME:
+                handle = handle.lower()
+            if handle == employer_handle:
+                return True
+    return False
+
+
+def require_public_board_authorization(source_name: str, employer_handle: str) -> None:
+    """Require an exact operator-approved provider and employer board."""
+    if not is_public_board_authorized(source_name, employer_handle):
+        raise SourceDisabledError("The employer board is outside the operator live discovery allowlist", BOARD_NOT_ALLOWED)
 
 
 def get_source_adapter(
@@ -77,21 +101,17 @@ def get_source_adapter(
     require_offline: bool = False,
     base_url: str | None = None,
 ) -> JobSourceAdapter:
-    """Retrieve an initialized JobSourceAdapter instance for the given source name.
+    """Retrieve an offline JobSourceAdapter instance for the given source name.
 
     Args:
         source_name: Machine-safe source identifier (e.g. 'lever', 'greenhouse').
-        client: Optional injected httpx.Client for live HTTP transport.
-            If ``None`` (default), the adapter operates in offline/mock mode.
-            Live clients are only accepted when ``LIVE_DISCOVERY_ENABLED=true``.
-        require_offline: If True, raises SourceDisabledError even when live mode
-            is enabled.  Use in test harnesses and policy-enforced contexts.
+        client: Live clients are only created by ``open_public_source()``.
+        require_offline: Explicitly requests the offline adapter.
         base_url: Optional custom base URL for the ATS provider.
 
     Raises:
         SourceNotApprovedError: Source name is not registered.
-        SourceDisabledError: Live client provided but offline mode is enforced
-            (env var not set, or require_offline=True).
+        SourceDisabledError: A caller attempted to supply a live HTTP client.
     """
     factory = _ADAPTER_FACTORIES.get(source_name.lower().strip())
     if factory is None:
@@ -101,14 +121,10 @@ def get_source_adapter(
             f"Supported sources: {supported}"
         )
 
-    # Enforce offline mode: if a live client is supplied, check env var
     if client is not None:
         if require_offline or not _live_discovery_enabled():
-            raise SourceDisabledError(
-                f"Live HTTP client supplied for source '{source_name}' but "
-                "LIVE_DISCOVERY_ENABLED is not set. Set LIVE_DISCOVERY_ENABLED=true "
-                "to allow live discovery requests.",
-            )
+            raise SourceDisabledError("Live public discovery requires LIVE_DISCOVERY_ENABLED=true")
+        raise SourceDisabledError("Use the public discovery boundary to open a live HTTP client")
 
     return factory(client=client, base_url=base_url)
 
@@ -134,6 +150,11 @@ def list_registered_sources() -> list[str]:
 def is_live_discovery_enabled() -> bool:
     """Return True if live job discovery is currently enabled."""
     return _live_discovery_enabled()
+
+
+def is_verified_public_adapter(adapter: JobSourceAdapter) -> bool:
+    """Identify an active public adapter using the production pinned transport."""
+    return _verified_public_adapters.get(id(adapter)) is adapter
 
 
 class _RequestBudget(Protocol):
@@ -177,6 +198,7 @@ def open_public_source(
     request_budget: _RequestBudget,
     *,
     transport: httpx.BaseTransport | None = None,
+    greenhouse_question_target: tuple[str, str] | None = None,
 ) -> Iterator[JobSourceAdapter]:
     """Open the approved, credential-free client for one explicitly enabled discovery run."""
     origin = _PUBLIC_ORIGINS.get(source_name)
@@ -185,6 +207,13 @@ def open_public_source(
     if not _live_discovery_enabled():
         raise SourceDisabledError("Live public discovery is disabled")
     approved_host = httpx.URL(origin).host
+    question_path = None
+    if greenhouse_question_target is not None:
+        handle, job_id = greenhouse_question_target
+        if source_name != GREENHOUSE_SOURCE_NAME or not GREENHOUSE_FORM_JOB_ID.fullmatch(job_id):
+            raise SourceNotApprovedError("Greenhouse form target is invalid")
+        require_public_board_authorization(source_name, handle)
+        question_path = f"/v1/boards/{handle}/jobs/{job_id}?questions=true".encode("ascii")
 
     def guard_request(request: httpx.Request) -> None:
         if (
@@ -195,6 +224,18 @@ def open_public_source(
             or request.url.userinfo
         ):
             raise SourceNotApprovedError("Public discovery request is outside the approved origin")
+        if not _live_discovery_enabled():
+            raise SourceDisabledError("Live public discovery is disabled")
+        if greenhouse_question_target is not None:
+            if request.url.raw_path != question_path:
+                raise SourceNotApprovedError("Public question request is outside the selected Greenhouse job")
+            require_public_board_authorization(source_name, greenhouse_question_target[0])
+        else:
+            path = request.url.raw_path.partition(b"?")[0].decode("ascii")
+            board = _PUBLIC_BOARD_PATHS[source_name].fullmatch(path)
+            if board is None:
+                raise SourceDisabledError("Public discovery request is outside the board listing endpoint", BOARD_NOT_ALLOWED)
+            require_public_board_authorization(source_name, board[1])
         for header in ("authorization", "proxy-authorization", "cookie"):
             request.headers.pop(header, None)
         request_budget.claim()
@@ -208,7 +249,7 @@ def open_public_source(
             raise SourceRateLimitError("Public source rate limit reached", wait_seconds)
         if 300 <= response.status_code < 400:
             raise SourceHttpError("Public source redirected the discovery request", response.status_code)
-        if response.status_code in {403, 503}:
+        if question_path is None and response.status_code in {403, 503}:
             response.read()
             check_anti_bot_challenge(response, source_name)
 
@@ -223,9 +264,20 @@ def open_public_source(
             trust_env=False,
             event_hooks={"request": [guard_request], "response": [respect_response]},
         ) as client:
+            adapter: JobSourceAdapter
             if source_name == ASHBY_SOURCE_NAME:
-                yield AshbyAdapter(client=client, base_url=origin, capture_compensation=True)
+                adapter = AshbyAdapter(client=client, base_url=origin, capture_compensation=True)
+            elif source_name == LEVER_SOURCE_NAME:
+                adapter = LeverAdapter(
+                    client=client, base_url=origin, capture_compensation=transport is None and question_path is None,
+                )
             else:
-                yield get_source_adapter(source_name, client=client, base_url=origin)
+                adapter = _ADAPTER_FACTORIES[source_name](client=client, base_url=origin)
+            if transport is None and question_path is None:
+                _verified_public_adapters[id(adapter)] = adapter
+            try:
+                yield adapter
+            finally:
+                _verified_public_adapters.pop(id(adapter), None)
     finally:
         active_run.release()

@@ -4,7 +4,7 @@ import pytest
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session, sessionmaker
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
-from backend.tests.trusted_compensation_fixtures import seed_trusted_compensation
+from backend.tests.trusted_compensation_fixtures import seed_matching_posting_descriptions, seed_trusted_compensation
 from fastapi.testclient import TestClient
 
 from backend.app.db.models import (
@@ -52,6 +52,7 @@ def test_db():
             run_id="run-1",
             source_raw_hash="a" * 64,
             title="Backend Engineer",
+            workplace_type="remote",
             description_plain="Build scalable systems.",
         )
         session.add(snap)
@@ -90,7 +91,7 @@ def test_submission_plan_unverified_compensation_is_ineligible(test_db: Session)
 
 
 def test_submission_plan_verified_compensation_meets_threshold(test_db: Session):
-    seed_trusted_compensation(test_db, "job-1", amount=150_000)
+    seed_trusted_compensation(test_db, "job-1", amount=300_000)
     test_db.commit()
 
     app = create_app()
@@ -123,7 +124,8 @@ def test_submission_plan_cooldown_blocked_by_recent_application(test_db: Session
         last_seen_run_id="run-1",
     )
     test_db.add(posting2)
-    # Add an active application submitted 10 days ago (within 90 day cooldown)
+    seed_matching_posting_descriptions(test_db, test_db.get_one(JobPosting, "job-1"), posting2)
+    # Add an active application submitted 10 days ago, within the default cooldown.
     prior_app = TrackedApplication(
         id="app-prior",
         job_posting_id="job-2",

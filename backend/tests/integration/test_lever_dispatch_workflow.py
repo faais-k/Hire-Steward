@@ -1,0 +1,489 @@
+"""Exercise mounted dispatch, frozen artifacts, and provider settlement without live sends."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from errno import ENOSPC
+from email import policy
+from email.parser import BytesParser
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import sqlite3
+from threading import Thread
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
+
+from backend.app.adapters.lever_application_submission import LeverSubmissionResult
+from backend.app.db.models import (
+    AuditEvent, BackgroundTask, BrowserDispatch, GmailDispatch, JobPosting, JobPostingSnapshot, LeverDispatch, SubmissionPlanModel, TrackedApplication,
+)
+from backend.app.domain.compensation_provenance import capture_lever_compensation
+from backend.app.domain.public_job_observation import public_job_digest
+from backend.app.evidence_config import EvidenceSettings
+from backend.app.main import create_app
+from backend.app.services import browser_dispatch, lever_dispatch
+from backend.app.services.background_worker import BackgroundWorker, claim_next_task, reap_zombies
+from backend.tests.integration.conftest import local_headers, upgrade
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
+from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet
+
+
+@pytest.fixture(scope="module")
+def isolated_browser_employer():
+    # Approval binds the form digest to the exact URL and posting. Keep both stable
+    # so only the identical, read-only form inspection can be reused across cases.
+    with ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield server, {}
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)])
+def controlled_lever_plan(request, tmp_path, monkeypatch):
+    engine = None
+    if request.param == "postgres":
+        database = request.getfixturevalue("postgres_database")
+        upgrade(database)
+        factory = database.session_factory
+    else:
+        engine = create_migrated_sqlite_engine()
+        factory = sessionmaker(bind=engine, expire_on_commit=False)
+    board, provider_id = "fixture-lever-board", "88715232-2405-4df3-8009-dd063437e39e"
+    url = f"https://jobs.lever.co/{board}/{provider_id}"
+    salary = {"min": 400_000, "max": 500_000, "currency": "INR", "interval": "per-year-salary"}
+
+    def public_board(request):
+        assert request.method == "GET" and request.url.host == "api.lever.co"
+        assert request.url.path == f"/v0/postings/{board}"
+        return httpx.Response(200, json=[{
+            "id": provider_id, "text": "Python Backend Engineer", "descriptionPlain": "Maintain Python APIs.",
+            "workplaceType": "remote", "hostedUrl": url, "applyUrl": f"{url}/apply", "salaryRange": salary,
+        }])
+
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", f"lever/{board}")
+    monkeypatch.setenv("HIRE_STEWARD_ENABLE_LEVER_SUBMISSION", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LEVER_SUBMISSION_SITE", board)
+    monkeypatch.setenv("HIRE_STEWARD_LEVER_SUBMISSION_KEY", "fixture-key")
+    app = create_app(session_factory=factory, evidence_settings=EvidenceSettings(storage_root=tmp_path / "evidence"),
+                     enable_background_services=False)
+    app.state.discovery_transport = httpx.MockTransport(public_board)
+    headers = local_headers()
+    try:
+        with TestClient(app, base_url="http://localhost") as client:
+            subscription = client.post("/api/v1/sources/lever/subscriptions", headers=headers, json={"employer_handle": board})
+            assert subscription.status_code == 201, subscription.text
+            subscription_id = subscription.json()["id"]
+            enabled = client.patch("/api/v1/sources/lever", headers=headers, json={
+                "is_enabled": True, "capability_status": "VERIFIED_READ_ONLY",
+                "terms_reviewed_at": datetime.now(timezone.utc).isoformat(), "terms_review_reference": "Fixture terms",
+            })
+            assert enabled.status_code == 200, enabled.text
+            discovery = client.post("/api/v1/sources/lever/sync", headers=headers, json={"subscription_id": subscription_id})
+            assert discovery.status_code == 200, discovery.text
+            with factory.begin() as db:
+                job = db.scalars(select(JobPosting).where(JobPosting.posting_id == provider_id)).one()
+                snapshot = db.scalars(select(JobPostingSnapshot).where(JobPostingSnapshot.posting_id == job.id)).one()
+                # Tests mint their own evidence. Injected transports cannot mint real source attestations.
+                assert job.compensation_provenance is None and job.public_snapshot_observation is None
+                job.compensation_provenance = capture_lever_compensation(
+                    board=board, posting_id=provider_id, job_url=url, raw_hash=snapshot.source_raw_hash,
+                    title=snapshot.title, description=snapshot.description_plain, compensation=salary,
+                    observed_at=datetime.now(timezone.utc),
+                )
+                job.public_snapshot_observation = {"run_id": job.last_seen_run_id, "digest": public_job_digest(
+                    source="lever", board=board, posting_id=provider_id, raw_hash=snapshot.source_raw_hash,
+                    title=snapshot.title, description=snapshot.description_plain, lists=snapshot.lists_json,
+                    canonical_url=url, additional_plain=snapshot.additional_plain,
+                )}
+                job_id, raw_hash = job.id, snapshot.source_raw_hash
+            detail = client.get(f"/api/v1/jobs/{job_id}")
+            assert detail.status_code == 200
+            assert detail.json()["snapshot"]["lever_submission_fingerprint"] == f"{provider_id}:{raw_hash}"
+            monkeypatch.setenv("HIRE_STEWARD_LEVER_SUBMISSION_POSTINGS", f"{provider_id}:{raw_hash}")
+            profile = client.put("/api/v1/profile", headers=headers, json={
+                "name": "Synthetic Candidate", "contact_info": {"email": "candidate@example.test"},
+            })
+            assert profile.status_code == 200, profile.text
+            plan = client.post("/api/v1/preparation/plan", headers=headers, json={
+                "job_posting_id": job_id, "resume_text": "# Reviewed resume", "cover_letter_text": "Reviewed cover letter.",
+            })
+            assert plan.status_code == 200, plan.text
+            plan_id = plan.json()["plan_id"]
+            assert review_frozen_test_packet(client, plan.json(), headers=headers).status_code == 200
+            approve = client.post(f"/api/v1/preparation/plan/{plan_id}/approve", headers=headers)
+            assert approve.status_code == 200, approve.text
+            path = f"/api/v1/integrations/lever/plans/{plan_id}"
+            review = client.post(f"{path}/review", headers=headers)
+            assert review.status_code == 200, review.text
+            yield client, factory, path, review.json()
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+@pytest.mark.parametrize("outcome", [
+    "confirmed", "lost-receipt", "authorization-revoked", "cancelled", "commit-failure", "materials-changed",
+    "interactive-resume", "interactive-revoked", "interactive-cancelled", "interactive-form-change",
+    "interactive-reopen", "reaped-before-intent",
+    "interactive-expired-lease", "storage-unavailable",
+])
+def test_browser_executor_persists_loopback_employer_receipt(controlled_lever_plan, isolated_browser_employer, monkeypatch, tmp_path, outcome):
+    client, factory, path, lever_review = controlled_lever_plan
+    def forbid_lever_transport(*args, **kwargs):
+        pytest.fail("A conflicting channel reached the employer transport")
+
+    monkeypatch.setattr(lever_dispatch.LeverApplicationSubmissionAdapter, "submit", forbid_lever_transport)
+    if outcome == "commit-failure":
+        def fail_settlement(*args, **kwargs):
+            raise RuntimeError("Synthetic transaction interruption before receipt commit")
+
+        monkeypatch.setattr(browser_dispatch, "confirm_application_submission", fail_settlement)
+    plan_id = path.rsplit("/", 1)[-1]
+    with factory() as session:
+        job = session.scalars(select(JobPosting)).one()
+        posting_id = job.posting_id
+        job_id = job.id
+        monkeypatch.setenv("HIRE_STEWARD_BROWSER_TEST_POSTING", f"{posting_id}:{job.current_raw_hash}")
+
+    employer_db = tmp_path / "employer.sqlite"
+    with sqlite3.connect(employer_db) as receipts:
+        receipts.execute("CREATE TABLE receipts (id TEXT PRIMARY KEY, applicant TEXT, resume_sha256 TEXT, cover_sha256 TEXT)")
+    interactive = outcome.startswith("interactive-")
+    employer_draft_interrupted = outcome == "interactive-resume"
+    interruption_seen = False
+    queued_task_id = None
+
+    class Employer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, code, html):
+            body = html.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            nonlocal employer_draft_interrupted, interruption_seen
+            marker = f'<main data-hire-steward-form="{2 if interactive else 1}" data-employer="fixture-lever-board" data-posting="{posting_id}">'
+            if interactive and self.path == "/apply?step=assistance":
+                employer_draft_interrupted = False
+                self.reply(200, "Candidate completed the synthetic portal challenge.")
+                return
+            if interactive and self.path == "/apply":
+                if outcome == "interactive-reopen" and queued_task_id and not interruption_seen:
+                    employer_draft_interrupted = interruption_seen = True
+                body = ('<p data-human-verification="SESSION_EXPIRED">Resume the test draft</p>' if employer_draft_interrupted
+                        else '<p>Test posting details.</p><a rel="next" href="/apply?step=documents">Continue to documents</a>')
+                self.reply(200, f"{marker}{body}</main>")
+                return
+            assert self.path == ("/apply?step=documents" if interactive else "/apply")
+            if queued_task_id and outcome == "interactive-revoked":
+                with factory.begin() as session:
+                    session.scalars(select(TrackedApplication)).one().approved_submission_plan_id = None
+            if queued_task_id and outcome == "interactive-cancelled":
+                cancellation = client.post(f"/api/v1/system/tasks/{queued_task_id}/cancel", headers=local_headers())
+                assert cancellation.status_code == 200 and cancellation.json()["status"] == "CANCELLED", cancellation.text
+            if queued_task_id and outcome == "interactive-expired-lease":
+                with factory.begin() as session:
+                    session.get(BackgroundTask, queued_task_id).lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=20)
+            details = "New material terms." if queued_task_id and outcome == "interactive-form-change" else "Test materials only."
+            options = '''<label>Contact <input name="contact_channel" list="methods" required></label>
+                <datalist id="methods"><option value="email">Email</option></datalist>
+                <label>Format <select name="attachment_format"><option value="pdf">PDF</option></select></label>
+                <label>Cover letter <input type="checkbox" name="include_cover_letter" value="yes" required></label>
+                <label>Reply <input type="radio" name="reply_channel" value="email" checked></label>''' if interactive else ""
+            cover = '<label>Cover letter <input name="cover_letter" type="file" required></label>'
+            if interactive:
+                cover = f'<details data-hire-steward-when="include_cover_letter"><summary>Cover letter attachment</summary>{cover}</details>'
+            self.reply(200, f'''{marker}<p>{details}</p><form action="/apply" method="post" enctype="multipart/form-data">
+                <label>Full name <input name="name" required></label><label>Email <input name="email" type="email" required></label>
+                <label>Resume <input name="resume" type="file" required></label>
+                {options}{cover}<button type="submit">Submit application</button></form></main>''')
+
+        def do_POST(self):
+            assert self.path == "/apply"
+            assert self.headers["Authorization"] is None and self.headers["Cookie"] is None
+            with factory() as session:
+                dispatch = session.scalars(select(BrowserDispatch)).one()
+                assert dispatch.status == "CLAIMED" and dispatch.plan_id == plan_id
+            length = int(self.headers["Content-Length"])
+            assert 0 < length < 500_000
+            body = self.rfile.read(length)
+            form = BytesParser(policy=policy.default).parsebytes(f"Content-Type: {self.headers['Content-Type']}\r\n\r\n".encode() + body)
+            fields = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True) for part in form.iter_parts()}
+            assert fields["email"] == b"candidate@example.test"
+            assert fields["resume"].startswith(b"%PDF-") and fields["cover_letter"].startswith(b"%PDF-")
+            if interactive:
+                assert fields["contact_channel"] == fields["reply_channel"] == b"email"
+                assert fields["attachment_format"] == b"pdf" and fields["include_cover_letter"] == b"yes"
+            with sqlite3.connect(employer_db) as receipts:
+                receipts.execute("INSERT INTO receipts VALUES (?, ?, ?, ?)", (
+                    "test-app-12345", fields["email"].decode(), sha256(fields["resume"]).hexdigest(),
+                    sha256(fields["cover_letter"]).hexdigest(),
+                ))
+            if outcome == "lost-receipt":
+                self.close_connection = True
+                return
+            self.reply(201, f'<output data-browser-receipt="test-app-12345" data-posting="{posting_id}">Accepted</output>')
+
+    employer, previews = isolated_browser_employer
+    monkeypatch.setattr(employer, "RequestHandlerClass", Employer)
+    target = f"http://127.0.0.1:{employer.server_port}/apply"
+    monkeypatch.setenv("HIRE_STEWARD_BROWSER_TEST_TARGET", target)
+    base = f"/api/v1/integrations/browser/plans/{plan_id}"
+    executor = browser_dispatch._run
+    inspection_key = (interactive, target, posting_id)
+
+    def inspect_identical_form(packet):
+        if inspection_key in previews and outcome not in {"confirmed", "interactive-resume"}:
+            return previews[inspection_key]
+        preview = executor(packet)
+        if preview.get("status") == "PREVIEW":
+            previews[inspection_key] = preview
+        return preview
+
+    # Reuse the browser-observed HTML structure only. The mounted review still
+    # signs each case's exact packet, and every delivery uses the real executor.
+    with monkeypatch.context() as setup:
+        setup.setattr(browser_dispatch, "_run", inspect_identical_form)
+        preview = client.post(f"{base}/review", headers=local_headers())
+    assert preview.status_code == 200, preview.text
+    if outcome == "interactive-resume":
+        assert preview.json() == {"status": "ACTION_NEEDED", "reason": "BROWSER_SESSION_EXPIRED",
+                                  "action_url": f"http://127.0.0.1:{employer.server_port}/apply?step=assistance"}
+        assert httpx.get(preview.json()["action_url"], trust_env=False, timeout=3).status_code == 200
+        preview = client.post(f"{base}/review", headers=local_headers())
+    assert preview.json()["status"] == "PREVIEW"
+    background = outcome != "authorization-revoked"
+    approval = {"confirm_send": True, "review_token": preview.json()["review_token"], "background": background}
+    if outcome == "authorization-revoked":
+        with factory.begin() as session:
+            session.scalars(select(TrackedApplication)).one().approved_submission_plan_id = None
+    first = client.post(f"{base}/send", headers=local_headers(), json=approval)
+    if background:
+        assert first.status_code == 200 and first.json()["status"] == "QUEUED", first.text
+        task = first.json()["task_id"]
+        queued_task_id = task
+        assert client.post(f"{base}/send", headers=local_headers(), json=approval).json() == first.json()
+        if outcome == "cancelled":
+            cancelled = client.post(f"/api/v1/system/tasks/{task}/cancel", headers=local_headers())
+            assert cancelled.status_code == 200 and cancelled.json()["status"] == "CANCELLED"
+            assert client.post(f"/api/v1/system/tasks/{task}/retry", headers=local_headers()).status_code == 409
+        elif outcome == "reaped-before-intent":
+            with factory.begin() as session:
+                candidate, lease = claim_next_task(session, "interrupted-worker")
+                assert candidate is not None and candidate.id == task and lease
+                candidate.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=20)
+            with factory.begin() as session:
+                assert reap_zombies(session) == 1
+                assert session.get(BackgroundTask, task).status == "FAILED"
+            assert not BackgroundWorker(factory).run_once()
+        else:
+            if outcome == "materials-changed":
+                with factory.begin() as session:
+                    session.get(SubmissionPlanModel, plan_id).resume_markdown = "Changed after queueing."
+            if outcome == "storage-unavailable":
+                def unavailable_scratch(*args, **kwargs):
+                    raise OSError(ENOSPC, "Synthetic browser scratch space failure")
+
+                monkeypatch.setattr(browser_dispatch, "TemporaryDirectory", unavailable_scratch)
+            if factory.kw["bind"].dialect.name == "postgresql":
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    assert sum(workers.map(lambda _: BackgroundWorker(factory).run_once(), range(2))) == 1
+            else:
+                assert BackgroundWorker(factory).run_once()
+        first = client.post(f"{base}/send", headers=local_headers(), json=approval)
+        if outcome == "interactive-reopen":
+            earlier = first.json()
+            assert earlier["status"] == "REJECTED" and earlier["error_code"] == "BROWSER_SESSION_EXPIRED", first.text
+            interrupted = client.post(f"{base}/review", headers=local_headers()).json()
+            assert interrupted["status"] == "ACTION_NEEDED"
+            assert httpx.get(interrupted["action_url"], trust_env=False, timeout=3).status_code == 200
+            again = client.post(f"{base}/review", headers=local_headers()).json()
+            assert again["status"] == "PREVIEW"
+            previous_approval = approval
+            approval = {**approval, "review_token": again["review_token"]}
+            first = client.post(f"{base}/send", headers=local_headers(), json=approval)
+            assert first.status_code == 200 and first.json()["status"] == "QUEUED", first.text
+            assert first.json()["task_id"] != task and first.json()["id"] == earlier["id"]
+            assert client.post(f"{base}/send", headers=local_headers(), json=previous_approval).status_code == 409
+            assert BackgroundWorker(factory).run_once()
+            first = client.post(f"{base}/send", headers=local_headers(), json=approval)
+    if outcome == "authorization-revoked":
+        assert first.status_code == 409 and first.json()["detail"] == "CANDIDATE_PLAN_APPROVAL_REQUIRED"
+    else:
+        assert first.status_code == 200, first.text
+        assert first.json()["status"] == {
+            "confirmed": "CONFIRMED", "lost-receipt": "CONFIRMATION_UNKNOWN", "cancelled": "REJECTED",
+            "commit-failure": "CONFIRMATION_UNKNOWN", "materials-changed": "REJECTED",
+            "interactive-resume": "CONFIRMED", "interactive-revoked": "REJECTED", "interactive-cancelled": "REJECTED",
+            "interactive-form-change": "REJECTED",
+            "interactive-reopen": "CONFIRMED", "reaped-before-intent": "REJECTED",
+            "interactive-expired-lease": "REJECTED", "storage-unavailable": "REJECTED",
+        }[outcome]
+        assert first.json()["provider_application_id"] == (
+            "test-app-12345" if outcome in {"confirmed", "interactive-resume", "interactive-reopen"} else None
+        )
+        if outcome in {"interactive-revoked", "interactive-cancelled"}:
+            assert first.json()["error_code"] == ("CANDIDATE_PLAN_APPROVAL_REQUIRED" if outcome == "interactive-revoked" else "BROWSER_DISPATCH_CANCELLED")
+        if outcome in {"interactive-expired-lease", "storage-unavailable"}:
+            assert first.json()["error_code"] == ("BROWSER_WORKER_LEASE_EXPIRED" if outcome == "interactive-expired-lease" else "BROWSER_EXECUTOR_UNAVAILABLE")
+        assert client.post(f"{base}/send", headers=local_headers(), json=approval).json() == first.json()
+        assert client.get(f"{base}/delivery", headers=local_headers()).json()["delivery"] == first.json()
+        if outcome in {"confirmed", "lost-receipt", "commit-failure"}:
+            duplicate = client.post(f"{path}/send", headers=local_headers(), json={
+                "confirm_send": True, "submission_sha256": lever_review["submission_sha256"],
+            })
+            assert duplicate.status_code == 409
+    with sqlite3.connect(employer_db) as receipts:
+        rows = receipts.execute("SELECT * FROM receipts").fetchall()
+    assert rows == ([] if outcome in {"authorization-revoked", "cancelled", "materials-changed", "interactive-revoked",
+                                       "interactive-cancelled", "interactive-form-change", "reaped-before-intent",
+                                       "interactive-expired-lease", "storage-unavailable"} else [(
+        "test-app-12345", "candidate@example.test", preview.json()["resume_sha256"], preview.json()["cover_letter_sha256"],
+    )])
+    pipeline = client.get("/api/v1/applications", params={"status": "APPLIED"}, headers=local_headers())
+    assert pipeline.status_code == 200
+    confirmed = outcome in {"confirmed", "interactive-resume", "interactive-reopen"}
+    assert [row["job_posting_id"] for row in pipeline.json()] == ([job_id] if confirmed else [])
+    with factory() as session:
+        app = session.scalars(select(TrackedApplication)).one()
+        assert (app.status == "APPLIED" and app.applied_at is not None) is confirmed
+        events = list(session.scalars(select(AuditEvent.event_type).where(AuditEvent.entity_type == "BROWSER_DISPATCH")))
+        assert set(events) == {
+            "confirmed": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_CLAIMED", "BROWSER_APPLICATION_OUTCOME"},
+            "lost-receipt": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_CLAIMED", "BROWSER_APPLICATION_OUTCOME"},
+            "authorization-revoked": set(),
+            "cancelled": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+            "commit-failure": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_CLAIMED"},
+            "materials-changed": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+            "interactive-resume": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_CLAIMED", "BROWSER_APPLICATION_OUTCOME"},
+            "interactive-revoked": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+            "interactive-cancelled": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+            "interactive-form-change": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+            "interactive-reopen": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_CLAIMED", "BROWSER_APPLICATION_OUTCOME"},
+            "reaped-before-intent": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+            "interactive-expired-lease": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+            "storage-unavailable": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+        }[outcome]
+
+
+@pytest.mark.parametrize("change", ["exact", "unwitnessed", "other_site", "eu", "query", "pending_dispatch"])
+def test_global_lever_hosted_form_is_candidate_controlled_without_an_employer_key(
+    controlled_lever_plan, monkeypatch, change,
+):
+    client, factory, path, _ = controlled_lever_plan
+    monkeypatch.delenv("HIRE_STEWARD_LEVER_SUBMISSION_KEY")
+    monkeypatch.delenv("HIRE_STEWARD_ENABLE_LEVER_SUBMISSION")
+    plan_id = path.rsplit("/", 1)[-1]
+    with factory.begin() as session:
+        app = session.scalars(select(TrackedApplication)).one()
+        job = session.get(JobPosting, app.job_posting_id)
+        snapshot = session.scalars(select(JobPostingSnapshot).where(
+            JobPostingSnapshot.posting_id == job.id,
+            JobPostingSnapshot.source_raw_hash == job.current_raw_hash,
+        )).one()
+        canonical = snapshot.canonical_url
+        exact_form = f"{canonical}/apply"
+        assert snapshot.apply_url == exact_form
+        observed_form = exact_form
+        if change == "other_site":
+            observed_form = exact_form.replace("/fixture-lever-board/", "/other-site/")
+        if change == "eu":
+            observed_form = exact_form.replace("jobs.lever.co", "jobs.eu.lever.co")
+        if change == "query":
+            observed_form = f"{exact_form}?source=synthetic"
+        if change != "unwitnessed":
+            job.public_snapshot_observation = {
+                **job.public_snapshot_observation, "lever_application_url": observed_form,
+            }
+        if change == "pending_dispatch":
+            session.add(GmailDispatch(
+                id=str(uuid4()), posting_id=job.id, plan_id=plan_id, recipient="fixture@example.test",
+                subject="Fixture", message_sha256="1" * 64, body_sha256="2" * 64, attachment_sha256="3" * 64,
+                status="CONFIRMATION_UNKNOWN",
+            ))
+        app_id = app.id
+
+    def unexpected_request(_request):
+        pytest.fail("Reading a candidate handoff must not request the ATS.")
+
+    client.app.state.discovery_transport = httpx.MockTransport(unexpected_request)
+    response = client.get(f"/api/v1/applications/{app_id}/handoff", headers=local_headers())
+    assert response.status_code == 200, response.text
+    packet = response.json()
+    assert packet["destination_url"] == (exact_form if change == "exact" else canonical)
+    if change == "exact":
+        assert packet["handoff_plan_id"] == plan_id
+    with factory() as session:
+        assert session.get(TrackedApplication, app_id).applied_at is None
+        assert session.scalar(select(LeverDispatch.id)) is None
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_lever_claim_precedes_io_and_replay_never_resends(controlled_lever_plan, monkeypatch, confirmed):
+    client, factory, path, preview = controlled_lever_plan
+    assert preview["applicant_email"] == "candidate@example.test"
+    cap = client.patch("/api/v1/settings", headers=local_headers(), json={"daily_application_cap": 1})
+    assert cap.status_code == 200 and cap.json()["daily_application_cap"] == 1
+    calls = []
+
+    def submit(_adapter, application):
+        with factory() as db:
+            receipt = db.scalars(select(LeverDispatch)).one()
+            assert receipt.status == "CLAIMED" and receipt.submission_sha256 == preview["submission_sha256"]
+            assert db.scalars(select(TrackedApplication)).one().status == "READY_FOR_REVIEW"
+        assert sha256(application.resume_pdf).hexdigest() == preview["resume_pdf_sha256"]
+        assert application.comments == preview["cover_letter"]
+        calls.append(application.posting_id)
+        if confirmed:
+            return LeverSubmissionResult("confirmed", application_id="fixture-receipt")
+        return LeverSubmissionResult("uncertain", reason="transport_failed")
+
+    monkeypatch.setattr(lever_dispatch.LeverApplicationSubmissionAdapter, "submit", submit)
+    body = {"confirm_send": True, "submission_sha256": preview["submission_sha256"]}
+    for _ in range(2):
+        response = client.post(f"{path}/send", headers=local_headers(), json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == ("CONFIRMED" if confirmed else "CONFIRMATION_UNKNOWN")
+    assert calls == [preview["posting_id"]]
+    with factory() as db:
+        application = db.scalars(select(TrackedApplication)).one()
+        assert application.status == ("APPLIED" if confirmed else "READY_FOR_REVIEW")
+        assert application.submitted_cover_letter_snapshot == (preview["cover_letter"] if confirmed else None)
+        application_id = application.id
+    handoff = client.get(f"/api/v1/applications/{application_id}/handoff")
+    assert handoff.status_code == 200
+    assert handoff.json()["handoff_plan_id"] is None
+    assert handoff.json()["lever_dispatch_plan_id"] == response.json()["plan_id"]
+
+
+def test_contact_change_invalidates_exact_preview_before_claim(controlled_lever_plan, monkeypatch):
+    client, factory, path, preview = controlled_lever_plan
+
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("Changed contact details reached the provider")
+
+    monkeypatch.setattr(lever_dispatch.LeverApplicationSubmissionAdapter, "submit", unexpected_io)
+    profile = client.put("/api/v1/profile", headers=local_headers(), json={
+        "name": "Synthetic Candidate", "contact_info": {"email": "changed@example.test"},
+    })
+    assert profile.status_code == 200, profile.text
+    response = client.post(f"{path}/send", headers=local_headers(), json={
+        "confirm_send": True, "submission_sha256": preview["submission_sha256"],
+    })
+    assert response.status_code == 409 and response.json()["detail"] == "LEVER_SUBMISSION_CHANGED"
+    with factory() as db:
+        assert db.scalars(select(LeverDispatch)).first() is None

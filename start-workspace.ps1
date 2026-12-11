@@ -4,7 +4,7 @@
 .DESCRIPTION
     Verifies the named PostgreSQL container, database identity and current migration
     in a read-only check, then starts Uvicorn on loopback. CheckOnly stops after the
-    database preflight. Migrations and live discovery require separate operator steps.
+    database preflight. The default launch does not start workers or contact job boards.
 #>
 
 [CmdletBinding()]
@@ -14,10 +14,59 @@ param(
     [ValidateSet("127.0.0.1")]
     [string]$HostAddress = "127.0.0.1",
     [switch]$CheckOnly,
-    [switch]$EnableBackgroundServices
+    [switch]$EnableBackgroundServices,
+    [switch]$EnableLiveDiscovery,
+    [string[]]$LiveDiscoveryBoards = @(),
+    [string]$ProviderConfigFile,
+    [switch]$ImportProviderKeysFromDotEnv,
+    [switch]$EnableHostedDrafts,
+    [switch]$EnableGmailSend,
+    [switch]$EnableLeverSubmission
 )
 
 $ErrorActionPreference = "Stop"
+
+function Read-DotEnvProviderKeys {
+    param([string]$Path)
+
+    $invalid = 'The .env provider key assignments are invalid or duplicated.'
+    try {
+        $file = Get-Item -LiteralPath $Path -Force
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Not a regular file.'
+        }
+        $stream = [IO.File]::OpenRead($file.FullName)
+        try {
+            if ($stream.Length -gt 65536) { throw 'File exceeds the import limit.' }
+            $reader = [IO.StreamReader]::new($stream)
+            $contents = $reader.ReadToEnd()
+        } finally {
+            $stream.Dispose()
+        }
+    } catch {
+        throw 'Cannot read a regular local .env file of at most 64 KiB for provider key import.'
+    }
+
+    $keys = @{}
+    foreach ($line in ($contents -split '\r?\n')) {
+        # Require single-line assignments so a line inside an unrelated quoted value
+        # cannot be interpreted as a provider key.
+        if ($line -match '^\s*(?:#.*)?$') { continue }
+        $entry = [regex]::Match($line, '^\s*(?:export\s+)?(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?<value>.*)$')
+        if (-not $entry.Success) { throw $invalid }
+        $name = $entry.Groups['name'].Value
+        $raw = $entry.Groups['value'].Value
+        $quoted = $raw -match '^["'']'
+        if ($quoted -and $raw -cnotmatch '^(?<quote>["''])(?:\\.|(?!\\|\k<quote>).)*\k<quote>(?:\s+#.*)?\s*$') {
+            throw $invalid
+        }
+        if ($name -cnotmatch '^HIRE_STEWARD_(GROQ|GEMINI|OPENAI|ANTHROPIC)_API_KEY$') { continue }
+        $value = [regex]::Match($raw, '^(?<quote>["'']?)(?<key>[A-Za-z0-9._~+/=-]{0,512})\k<quote>(?:\s+#.*)?\s*$')
+        if ($keys.ContainsKey($name) -or -not $value.Success) { throw $invalid }
+        $keys[$name] = $value.Groups['key'].Value
+    }
+    return $keys
+}
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "      HIRE-STEWARD PERSONAL WORKSPACE LAUNCHER             " -ForegroundColor Cyan
@@ -28,6 +77,41 @@ $RepoRoot = $PSScriptRoot
 Set-Location $RepoRoot
 
 if (-not $CheckOnly) {
+    if ($EnableGmailSend -and [string]::IsNullOrWhiteSpace($env:HIRE_STEWARD_GMAIL_RECIPIENTS)) {
+        throw "-EnableGmailSend requires an explicit HIRE_STEWARD_GMAIL_RECIPIENTS allowlist."
+    }
+    if ($EnableLeverSubmission -and (-not $EnableLiveDiscovery -or
+            $env:HIRE_STEWARD_LEVER_SUBMISSION_SITE -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\z' -or
+            -not ($LiveDiscoveryBoards -ccontains "lever/$env:HIRE_STEWARD_LEVER_SUBMISSION_SITE") -or
+            [string]::IsNullOrWhiteSpace($env:HIRE_STEWARD_LEVER_SUBMISSION_KEY) -or
+            [string]::IsNullOrWhiteSpace($env:HIRE_STEWARD_LEVER_SUBMISSION_POSTINGS))) {
+        throw "-EnableLeverSubmission requires live discovery, an authorized Lever board, its credential and approved posting fingerprints."
+    }
+    if ($EnableLiveDiscovery -and -not $EnableBackgroundServices) {
+        throw "-EnableLiveDiscovery requires -EnableBackgroundServices."
+    }
+    if ($EnableLiveDiscovery -and $LiveDiscoveryBoards.Count -eq 0) {
+        throw "-EnableLiveDiscovery requires -LiveDiscoveryBoards with explicitly permitted employer boards."
+    }
+    if (-not $EnableLiveDiscovery -and $LiveDiscoveryBoards.Count -gt 0) {
+        throw "-LiveDiscoveryBoards requires -EnableLiveDiscovery."
+    }
+    foreach ($board in $LiveDiscoveryBoards) {
+        if ($board -cnotmatch '^(greenhouse|lever|ashby)/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\z') {
+            throw "Each board must use provider/board with an exact employer handle."
+        }
+    }
+    if ($PSBoundParameters.ContainsKey('ProviderConfigFile')) {
+        if ($ProviderConfigFile -notmatch '^[A-Za-z]:[\\/]') {
+            throw "-ProviderConfigFile must be an absolute local path."
+        }
+    }
+    if ($ImportProviderKeysFromDotEnv) {
+        if ($PSBoundParameters.ContainsKey('ProviderConfigFile') -or $env:HIRE_STEWARD_PROVIDER_CONFIG_FILE) {
+            throw 'Choose either -ProviderConfigFile or -ImportProviderKeysFromDotEnv.'
+        }
+        $providerKeys = Read-DotEnvProviderKeys -Path (Join-Path $RepoRoot '.env')
+    }
     $existingListener = Get-NetTCPConnection -State Listen -ErrorAction Stop |
         Where-Object { $_.LocalPort -eq $Port -and $_.LocalAddress -in @($HostAddress, "0.0.0.0", "::") }
     if ($existingListener) {
@@ -190,7 +274,21 @@ $startInfo.EnvironmentVariables["DATABASE_URL"] = $dbUrl
 $startInfo.EnvironmentVariables["EVIDENCE_STORAGE_ROOT"] = $evidenceRoot
 $startInfo.EnvironmentVariables["PYTHONPATH"] = $RepoRoot
 $startInfo.EnvironmentVariables["ENABLE_BACKGROUND_SERVICES"] = $EnableBackgroundServices.IsPresent.ToString().ToLowerInvariant()
-$startInfo.EnvironmentVariables["LIVE_DISCOVERY_ENABLED"] = "false"
+$startInfo.EnvironmentVariables["LIVE_DISCOVERY_ENABLED"] = $EnableLiveDiscovery.IsPresent.ToString().ToLowerInvariant()
+$startInfo.EnvironmentVariables["HIRE_STEWARD_LIVE_DISCOVERY_BOARDS"] = $LiveDiscoveryBoards -join ','
+$startInfo.EnvironmentVariables["HIRE_STEWARD_ENABLE_HOSTED_DRAFTS"] = $EnableHostedDrafts.IsPresent.ToString().ToLowerInvariant()
+$startInfo.EnvironmentVariables["HIRE_STEWARD_ENABLE_GMAIL_SEND"] = $EnableGmailSend.IsPresent.ToString().ToLowerInvariant()
+$startInfo.EnvironmentVariables["HIRE_STEWARD_ENABLE_LEVER_SUBMISSION"] = $EnableLeverSubmission.IsPresent.ToString().ToLowerInvariant()
+if ($PSBoundParameters.ContainsKey('ProviderConfigFile')) {
+    $startInfo.EnvironmentVariables["HIRE_STEWARD_PROVIDER_CONFIG_FILE"] = $ProviderConfigFile
+}
+if ($ImportProviderKeysFromDotEnv) {
+    foreach ($name in $providerKeys.Keys) {
+        if (-not $startInfo.EnvironmentVariables.ContainsKey($name)) {
+            $startInfo.EnvironmentVariables[$name] = $providerKeys[$name]
+        }
+    }
+}
 foreach ($key in @($startInfo.EnvironmentVariables.Keys)) {
     if ($key -like "PG*") { $startInfo.EnvironmentVariables.Remove($key) }
 }

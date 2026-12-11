@@ -1,0 +1,120 @@
+"""Same-origin access to the reviewed browser execution service."""
+
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field, StrictBool
+from sqlalchemy.orm import Session
+
+from backend.app.api.dependencies import get_session, require_local_same_origin
+from backend.app.api.schemas import ExplicitConfirmation, StrictRequest, error_response
+from backend.app.db.models import BackgroundTask, BrowserDispatch
+from backend.app.services import browser_dispatch as service
+
+router = APIRouter(prefix="/api/v1/integrations/browser/plans", tags=["Browser submission"])
+
+
+class BrowserField(BaseModel):
+    name: str
+    label: str
+    source: str
+
+
+class BrowserReview(BaseModel):
+    status: Literal["PREVIEW"]
+    review_token: str
+    form_sha256: str
+    fields: list[BrowserField]
+    disclosure: str
+    destination: str
+    employer: str
+    posting_id: str
+    name: str
+    email: str
+    resume_sha256: str
+    cover_letter_sha256: str
+
+
+class BrowserActionNeeded(BaseModel):
+    status: Literal["ACTION_NEEDED"]
+    reason: str
+    action_url: str | None = None
+
+
+class BrowserConfirm(StrictRequest):
+    confirm_send: ExplicitConfirmation
+    review_token: str = Field(pattern=r"^[0-9]{1,12}\.[a-f0-9]{64}\.[a-f0-9]{64}$")
+    background: StrictBool = False
+
+
+class BrowserDelivery(BaseModel):
+    id: str
+    plan_id: str
+    status: Literal["QUEUED", "CONFIRMED", "REJECTED", "CONFIRMATION_UNKNOWN"]
+    task_id: str | None
+    provider_application_id: str | None
+    receipt_sha256: str | None
+    error_code: str | None
+    review_available: bool
+    phase: Literal["QUEUED", "FILLING", "SUBMITTING", "RECONCILING", "COMPLETE", "STOPPED"]
+
+
+class BrowserDeliveryView(BaseModel):
+    configured: bool
+    delivery: BrowserDelivery | None
+
+
+def _delivery(session: Session, record: BrowserDispatch, plan_id: str) -> BrowserDelivery:
+    pending = record.status == "CLAIMED"
+    task = session.get(BackgroundTask, record.task_id) if record.task_id and record.status in {"QUEUED", "CLAIMED"} else None
+    running = task is not None and task.status == "RUNNING"
+    phase = {
+        "QUEUED": "FILLING" if running else "QUEUED",
+        "CLAIMED": "SUBMITTING" if running else "RECONCILING",
+        "CONFIRMATION_UNKNOWN": "RECONCILING",
+        "CONFIRMED": "COMPLETE",
+        "REJECTED": "STOPPED",
+    }[record.status]
+    return BrowserDelivery(
+        id=record.id, plan_id=record.plan_id, status="CONFIRMATION_UNKNOWN" if pending else record.status,
+        task_id=record.task_id,
+        provider_application_id=record.provider_application_id, receipt_sha256=record.receipt_sha256,
+        error_code="BROWSER_OUTCOME_UNRECORDED" if pending else record.error_code,
+        review_available=service.can_reinspect(record, plan_id),
+        phase=phase,
+    )
+
+
+_ERRORS = {
+    403: error_response("Browser submission disabled or destination blocked"),
+    404: error_response("Packet or posting not found"),
+    409: error_response("Review, source, policy or dispatch conflict"),
+}
+
+
+@router.post("/{plan_id}/review", response_model=BrowserReview | BrowserActionNeeded, response_model_exclude_none=True, responses=_ERRORS)
+def review(plan_id: str, response: Response, session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin)):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return service.review(session, plan_id)
+    except service.BrowserDispatchError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=exc.code) from None
+
+
+@router.post("/{plan_id}/send", response_model=BrowserDelivery, responses=_ERRORS)
+def send(plan_id: str, payload: BrowserConfirm, response: Response,
+         session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin)) -> BrowserDelivery:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return _delivery(session, service.send(session, plan_id, payload.review_token, background=payload.background), plan_id)
+    except service.BrowserDispatchError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=exc.code) from None
+
+
+@router.get("/{plan_id}/delivery", response_model=BrowserDeliveryView)
+def delivery(plan_id: str, response: Response,
+             session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin)) -> BrowserDeliveryView:
+    response.headers["Cache-Control"] = "no-store"
+    record = service.find_dispatch(session, plan_id)
+    return BrowserDeliveryView(configured=service.configured_target(session) is not None,
+                               delivery=_delivery(session, record, plan_id) if record else None)

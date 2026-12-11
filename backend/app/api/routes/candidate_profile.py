@@ -5,19 +5,30 @@ from __future__ import annotations
 from datetime import timezone
 import hashlib
 import re
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 from unicodedata import normalize
 from urllib.parse import quote, unquote_to_bytes
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
+from backend.app.adapters.github_evidence import (
+    COMMIT_SHA_PATTERN, REPOSITORY_PATTERN, GitHubEvidenceClient, GitHubReadme, configured_github_files, configured_github_repositories,
+)
 from backend.app.adapters.storage import EvidenceStorage
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
-from backend.app.db.models import CandidateDocumentBlob, CandidateDocumentVersion
-from backend.app.domain.candidate_evidence import CandidateEvidenceError, FactType, FactVerificationState
+from backend.app.db.models import (
+    CandidateDocument, CandidateDocumentBlob, CandidateDocumentVersion, CandidateFact, CandidateFactEvidence,
+)
+from backend.app.domain.candidate_evidence import (
+    CandidateEvidenceError, DeclaredEvidenceSource, DocumentState, FactType, FactVerificationState, GitHubEvidenceSource,
+    is_quarantined_evidence_name,
+)
 from backend.app.domain.candidate_profile import (
     CompletenessReport, ProfileEditError, ProfileUpdateRequest, calculate_profile_completeness, normalized_profile_fields,
 )
@@ -26,6 +37,8 @@ from backend.app.services import candidate_evidence
 from backend.app.services import candidate_profile as profile_service
 from backend.app.services.document_parser import (
     ALLOWED_MEDIA_TYPES,
+    DOCUMENT_EXTRACTOR_V1,
+    DOCUMENT_EXTRACTOR_V3,
     DocumentParserError,
     ParsedDocumentResult,
     parse_document_file,
@@ -39,6 +52,7 @@ _EXTENDED_FILENAME = re.compile(r"UTF-8''((?:[A-Za-z0-9!#$&+.^_\x60|~-]|%[0-9A-F
 _FILENAME_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _MAX_PROFILE_FILENAME_LENGTH = 120  # CandidateDocument.display_name column width
 _MAX_ENCODED_FILENAME_LENGTH = len("UTF-8''") + _MAX_PROFILE_FILENAME_LENGTH * 4 * 3
+_SENSITIVE_EVIDENCE_NAME = re.compile(r"(?:^|[^a-z])(?:confidential|proprietary|credentials?|passwords?)(?:[^a-z]|$)")
 
 
 def _upload_filename(request: Request) -> str:
@@ -58,10 +72,22 @@ def _upload_filename(request: Request) -> str:
     else:
         filename = request.headers.get("x-filename", "resume.txt")
 
-    filename = sanitize_filename_safe(normalize("NFC", filename))
-    if len(filename) > _MAX_PROFILE_FILENAME_LENGTH:
-        raise HTTPException(status_code=422, detail="INVALID_DOCUMENT_FILENAME")
     return filename
+
+
+def _declared_upload_source(request: Request, filename: str) -> DeclaredEvidenceSource | None:
+    values = request.headers.getlist("x-evidence-source-classification")
+    normalized_name = normalize("NFKC", filename).casefold()
+    if is_quarantined_evidence_name(filename):
+        raise HTTPException(status_code=422, detail="EVIDENCE_SOURCE_RESTRICTED")
+    if not values:
+        return None
+    if len(values) == 1 and not _SENSITIVE_EVIDENCE_NAME.search(normalized_name):
+        try:
+            return DeclaredEvidenceSource(values[0])
+        except ValueError:
+            pass
+    raise HTTPException(status_code=422, detail="EVIDENCE_SOURCE_RESTRICTED")
 
 
 def _artifact_disposition(disposition: str, filename: str) -> str:
@@ -274,6 +300,7 @@ def infer_suggested_fact_type(heading: str | None, text: str) -> str | None:
     "/parse-document",
     responses={
         400: error_response("EMPTY_DOCUMENT_BODY"),
+        409: error_response("EVIDENCE_ALREADY_IMPORTED"),
         413: error_response("DOCUMENT_TOO_LARGE"),
         422: error_response("Invalid filename, failed parsing, or invalid evidence content"),
         500: error_response("STORAGE_PERSISTENCE_FAILED"),
@@ -282,6 +309,11 @@ def infer_suggested_fact_type(heading: str | None, text: str) -> str | None:
     openapi_extra={
         "parameters": [
             {"name": "X-Filename", "in": "header", "schema": {"type": "string", "default": "resume.txt"}},
+            {
+                "name": "X-Evidence-Source-Classification", "in": "header",
+                "description": "Informational operator declaration for an eligible local selection. Does not verify provenance or grant disclosure permission.",
+                "schema": {"type": "string", "enum": [item.value for item in DeclaredEvidenceSource]},
+            },
             {
                 "name": "X-Filename-UTF8",
                 "in": "header",
@@ -304,7 +336,15 @@ async def parse_uploaded_resume(
     _guard: None = Depends(require_local_same_origin),
 ) -> ParsedDocumentView:
     """Parse raw text, markdown, docx, pdf, csv, or xlsx bytes and return extracted sections."""
-    filename = _upload_filename(request)
+    requested_filename = _upload_filename(request)
+    declared_source = _declared_upload_source(request, requested_filename)
+    filename = sanitize_filename_safe(normalize("NFC", requested_filename))
+    if len(filename) > _MAX_PROFILE_FILENAME_LENGTH:
+        raise HTTPException(status_code=422, detail="INVALID_DOCUMENT_FILENAME")
+    storage: EvidenceStorage | None = getattr(request.app.state, "evidence_storage", None)
+    settings: EvidenceSettings | None = getattr(request.app.state, "evidence_settings", None)
+    if declared_source is not None and (storage is None or settings is None):
+        raise HTTPException(status_code=503, detail="EVIDENCE_STORAGE_UNAVAILABLE")
     max_bytes = 10 * 1024 * 1024  # 10 MB limit
     chunks: list[bytes] = []
     total_bytes = 0
@@ -318,66 +358,63 @@ async def parse_uploaded_resume(
     if not body:
         raise HTTPException(status_code=400, detail="EMPTY_DOCUMENT_BODY")
 
+    extractor_version = DOCUMENT_EXTRACTOR_V3 if filename.lower().endswith(".pdf") else DOCUMENT_EXTRACTOR_V1
     try:
-        parsed = parse_document_file(filename, body)
+        parsed = await run_in_threadpool(parse_document_file, filename, body, extractor_version=extractor_version)
     except DocumentParserError as exc:
         raise HTTPException(status_code=422, detail=f"PARSE_ERROR: {exc.message}") from exc
 
-    storage: EvidenceStorage | None = getattr(request.app.state, "evidence_storage", None)
-    settings: EvidenceSettings | None = getattr(request.app.state, "evidence_settings", None)
-    document_id: str | None = None
-    document_version_id: str | None = None
-
+    document_id = document_version_id = None
     if storage is not None and settings is not None:
+        finalized = _persist_parsed_document(session, storage, settings, body, parsed, extractor_version, declared_source)
+        if declared_source is not None and not finalized.created:
+            raise HTTPException(status_code=409, detail="EVIDENCE_ALREADY_IMPORTED")
+        document_id = finalized.version.document_id
+        document_version_id = finalized.version.id
+
+    return _parsed_document_view(parsed, hashlib.sha256(body).hexdigest(), document_id, document_version_id, declared_source)
+
+
+def _persist_parsed_document(
+    session: Session, storage: EvidenceStorage, settings: EvidenceSettings, body: bytes, parsed: ParsedDocumentResult,
+    extractor_version: str, declared_source: DeclaredEvidenceSource | None, github_source: GitHubEvidenceSource | None = None,
+) -> candidate_evidence.FinalizedVersion:
+    upload_slot_held = False
+    try:
+        text_bytes = parsed.raw_text.encode("utf-8")
+        if max(len(body), len(text_bytes)) > settings.max_version_bytes:
+            raise CandidateEvidenceError("DOCUMENT_TOO_LARGE", 413)
+        if not text_bytes:
+            raise CandidateEvidenceError("INVALID_DOCUMENT_CONTENT", 422)
+        sizes = [len(body)] if text_bytes == body else [len(body), len(text_bytes)]
+        reservations = candidate_evidence.reserve_document_artifacts(session, None, storage, settings, sizes)
+        upload_slot_held = True
+        staged_original = storage.stage_binary(reservations[0].temp_key, body)
+        candidate_evidence.mark_reservation_ready(session, reservations[0].id, staged_original)
+        staged_text = None
+        if len(reservations) == 2:
+            staged_text = storage.stage_binary(reservations[1].temp_key, text_bytes)
+            candidate_evidence.mark_reservation_ready(session, reservations[1].id, staged_text)
+
+        # Finalization owns the upload slot after this point.
         upload_slot_held = False
-        try:
-            text_bytes = parsed.raw_text.encode("utf-8")
-            if max(len(body), len(text_bytes)) > settings.max_version_bytes:
-                raise CandidateEvidenceError("DOCUMENT_TOO_LARGE", 413)
-            if not text_bytes:
-                raise CandidateEvidenceError("INVALID_DOCUMENT_CONTENT", 422)
-            sizes = [len(body)] if text_bytes == body else [len(body), len(text_bytes)]
-            try:
-                with session.begin():
-                    doc = candidate_evidence.create_document(session, display_name=filename)
-                    document_id = doc.id
-                    reservations = candidate_evidence.reserve_document_artifacts(
-                        session, document_id, storage, settings, sizes
-                    )
-                    upload_slot_held = True
-                staged_original = storage.stage_binary(reservations[0].temp_key, body)
-                candidate_evidence.mark_reservation_ready(session, reservations[0].id, staged_original)
-                staged_text = None
-                if len(reservations) == 2:
-                    staged_text = storage.stage_binary(reservations[1].temp_key, text_bytes)
-                    candidate_evidence.mark_reservation_ready(session, reservations[1].id, staged_text)
-
-                # Transfer upload slot release responsibility to finalize_document_version
-                upload_slot_held = False
-                finalized = candidate_evidence.finalize_document_version(
-                    session,
-                    document_id=document_id,
-                    reservation_id=reservations[0].id,
-                    staged=staged_original,
-                    storage=storage,
-                    original_filename=filename,
-                    media_type=parsed.media_type,
-                    text_staged=staged_text,
-                    extraction_status="EXTRACTED",
-                    extractor_version="hire-steward-doc-parser-v1",
-                )
-                document_version_id = finalized.version.id
-            finally:
-                if upload_slot_held:
-                    storage.release_upload_slot()
-        except CandidateEvidenceError as exc:
-            session.rollback()
-            raise HTTPException(status_code=exc.status_code, detail=f"EVIDENCE_ERROR: {exc.code}") from exc
-        except Exception as exc:
-            session.rollback()
-            raise HTTPException(status_code=500, detail="STORAGE_PERSISTENCE_FAILED") from exc
-
-    return _parsed_document_view(parsed, hashlib.sha256(body).hexdigest(), document_id, document_version_id)
+        return candidate_evidence.finalize_document_version(
+            session, None, reservations[0].id, staged_original, storage, parsed.filename,
+            media_type=parsed.media_type, text_staged=staged_text, extraction_status="EXTRACTED",
+            extractor_version=extractor_version, declared_source=declared_source,
+            new_document_name=parsed.filename if github_source is None else github_source["repository"][:120],
+            github_source=github_source,
+        )
+    except CandidateEvidenceError as exc:
+        session.rollback()
+        detail = exc.code if exc.code == "GITHUB_PREVIEW_CHANGED" else f"EVIDENCE_ERROR: {exc.code}"
+        raise HTTPException(status_code=exc.status_code, detail=detail) from exc
+    except Exception as exc:
+        session.rollback()
+        raise HTTPException(status_code=500, detail="STORAGE_PERSISTENCE_FAILED") from exc
+    finally:
+        if upload_slot_held:
+            storage.release_upload_slot()
 
 
 def _parsed_document_view(
@@ -385,7 +422,14 @@ def _parsed_document_view(
     original_sha256: str,
     document_id: str | None,
     document_version_id: str | None,
+    declared_source: DeclaredEvidenceSource | None = None,
+    github_source: GitHubEvidenceSource | None = None,
 ) -> ParsedDocumentView:
+    metadata = dict(parsed.metadata)
+    if declared_source is not None:
+        metadata["declared_source_classification"] = declared_source.value
+    if github_source is not None:
+        metadata["github_source"] = github_source
     return {
         "document_id": document_id,
         "document_version_id": document_version_id,
@@ -407,9 +451,104 @@ def _parsed_document_view(
             }
             for s in parsed.sections
         ],
-        "metadata": parsed.metadata,
+        "metadata": metadata,
         "raw_text": parsed.raw_text,
     }
+
+
+class GitHubRepositoriesView(TypedDict):
+    repositories: list[str]
+    files: NotRequired[dict[str, list[str]]]
+
+
+class GitHubPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repository: str = Field(pattern=f"^{REPOSITORY_PATTERN}$", max_length=140)
+    path: str | None = Field(default=None, min_length=1, max_length=180)
+
+
+class GitHubImportRequest(GitHubPreviewRequest):
+    commit_sha: str = Field(pattern=f"^{COMMIT_SHA_PATTERN}$", min_length=40, max_length=40)
+    original_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+    approved: StrictBool
+
+
+def get_github_evidence_client() -> GitHubEvidenceClient:
+    return GitHubEvidenceClient()
+
+
+_GITHUB_RESPONSES = {
+    403: error_response("Repository is outside the operator allowlist or is not public."),
+    404: error_response("The public repository or README could not be found."),
+    422: error_response("Invalid input or an unsupported README."),
+    502: error_response("The GitHub response could not be used."),
+    429: error_response("GitHub rate limit reached. Review the file later."),
+}
+
+
+def _preview_github_readme(
+    github: GitHubEvidenceClient, repository: str, expected_commit: str | None = None, path: str | None = None,
+) -> tuple[GitHubReadme, ParsedDocumentResult, str]:
+    try:
+        readme = github.read_readme(repository, expected_commit, path=path) if path else github.read_readme(repository, expected_commit)
+        parsed = parse_document_file(readme.filename, readme.body, extractor_version=DOCUMENT_EXTRACTOR_V1)
+    except CandidateEvidenceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.code) from None
+    except DocumentParserError:
+        raise HTTPException(status_code=422, detail="GITHUB_README_UNSUPPORTED") from None
+    return readme, parsed, hashlib.sha256(readme.body).hexdigest()
+
+
+@router.get("/evidence/github/repositories")
+def get_github_evidence_repositories(response: Response) -> GitHubRepositoriesView:
+    response.headers["Cache-Control"] = "no-store"
+    repositories: GitHubRepositoriesView = {"repositories": list(configured_github_repositories())}
+    if files := configured_github_files():
+        repositories["files"] = files
+    return repositories
+
+
+@router.post("/evidence/github/preview", responses=_GITHUB_RESPONSES)
+def preview_github_evidence(
+    payload: GitHubPreviewRequest, response: Response, _guard: None = Depends(require_local_same_origin),
+    github: GitHubEvidenceClient = Depends(get_github_evidence_client),
+) -> ParsedDocumentView:
+    readme, parsed, digest = _preview_github_readme(github, payload.repository, path=payload.path)
+    response.headers["Cache-Control"] = "no-store"
+    return _parsed_document_view(parsed, digest, None, None, github_source=readme.source)
+
+
+@router.post("/evidence/github/import", responses={
+    **_GITHUB_RESPONSES,
+    409: error_response("The reviewed commit or README changed, or another source already has the same bytes."),
+    413: error_response("The README exceeds the configured evidence storage limit."),
+    500: error_response("STORAGE_PERSISTENCE_FAILED"),
+    503: STORAGE_UNAVAILABLE,
+})
+def import_github_evidence(
+    payload: GitHubImportRequest, request: Request, response: Response, _guard: None = Depends(require_local_same_origin),
+    session: Session = Depends(get_session), github: GitHubEvidenceClient = Depends(get_github_evidence_client),
+) -> ParsedDocumentView:
+    if not payload.approved:
+        raise HTTPException(status_code=422, detail="GITHUB_SOURCE_APPROVAL_REQUIRED")
+    storage: EvidenceStorage | None = getattr(request.app.state, "evidence_storage", None)
+    settings: EvidenceSettings | None = getattr(request.app.state, "evidence_settings", None)
+    if storage is None or settings is None:
+        raise HTTPException(status_code=503, detail="EVIDENCE_STORAGE_UNAVAILABLE")
+    readme, parsed, digest = _preview_github_readme(github, payload.repository, payload.commit_sha, payload.path)
+    if digest != payload.original_sha256:
+        raise HTTPException(status_code=409, detail="GITHUB_PREVIEW_CHANGED")
+    finalized = _persist_parsed_document(
+        session, storage, settings, readme.body, parsed, DOCUMENT_EXTRACTOR_V1, DeclaredEvidenceSource.PUBLIC, readme.source,
+    )
+    version = finalized.version
+    if not finalized.created and candidate_evidence.github_evidence_source(
+        session, version.id, commit_sha=payload.commit_sha,
+    ) != readme.source:
+        raise HTTPException(status_code=409, detail="EVIDENCE_ALREADY_IMPORTED")
+    response.headers["Cache-Control"] = "no-store"
+    return _parsed_document_view(parsed, digest, version.document_id, version.id, DeclaredEvidenceSource.PUBLIC, readme.source)
 
 
 @router.post("/map-fact", status_code=status.HTTP_201_CREATED, responses={
@@ -517,11 +656,29 @@ def _read_saved_blob(
         raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
 
 
+def _verify_saved_extraction(session: Session, request: Request, version: CandidateDocumentVersion) -> ParsedDocumentResult:
+    if version.extraction_status != "EXTRACTED":
+        raise HTTPException(status_code=409, detail="DOCUMENT_PREVIEW_NOT_EXTRACTED")
+    _, original = _read_saved_blob(session, request, version.blob_hash, "DOCUMENT_BLOB_NOT_FOUND")
+    text_hash = version.text_artifact_hash or version.blob_hash
+    if text_hash != version.blob_hash:
+        _read_saved_blob(session, request, text_hash, "TEXT_ARTIFACT_BLOB_NOT_FOUND")
+    try:
+        parsed = parse_document_file(
+            version.original_filename, original, extractor_version=version.extractor_version or DOCUMENT_EXTRACTOR_V1,
+        )
+    except DocumentParserError:
+        raise HTTPException(status_code=409, detail="DOCUMENT_PREVIEW_UNAVAILABLE") from None
+    if hashlib.sha256(parsed.raw_text.encode("utf-8")).hexdigest() != text_hash:
+        raise HTTPException(status_code=409, detail="DOCUMENT_PREVIEW_TEXT_MISMATCH")
+    return parsed
+
+
 @router.get(
     "/documents/{document_id}/versions/{version_id}/preview",
     responses={
         404: error_response("The document version or an associated blob was not found."),
-        409: error_response("Stored extraction is unavailable or the current parser produced different source bytes."),
+        409: error_response("Stored extraction is unavailable or the parser produced different source bytes."),
         503: STORAGE_UNAVAILABLE,
     },
 )
@@ -534,20 +691,114 @@ def get_saved_document_preview(
 ) -> ParsedDocumentView:
     """Reconstruct preview coordinates from a verified, previously extracted version."""
     version = _saved_document_version(session, document_id, version_id)
-    if version.extraction_status != "EXTRACTED":
-        raise HTTPException(status_code=409, detail="DOCUMENT_PREVIEW_NOT_EXTRACTED")
-    _, original = _read_saved_blob(session, request, version.blob_hash, "DOCUMENT_BLOB_NOT_FOUND")
-    text_hash = version.text_artifact_hash or version.blob_hash
-    if text_hash != version.blob_hash:
-        _read_saved_blob(session, request, text_hash, "TEXT_ARTIFACT_BLOB_NOT_FOUND")
-    try:
-        parsed = parse_document_file(version.original_filename, original)
-    except DocumentParserError:
-        raise HTTPException(status_code=409, detail="DOCUMENT_PREVIEW_UNAVAILABLE") from None
-    if hashlib.sha256(parsed.raw_text.encode("utf-8")).hexdigest() != text_hash:
-        raise HTTPException(status_code=409, detail="DOCUMENT_PREVIEW_TEXT_MISMATCH")
+    parsed = _verify_saved_extraction(session, request, version)
     response.headers["Cache-Control"] = "no-store"
-    return _parsed_document_view(parsed, version.blob_hash, document_id, version_id)
+    return _parsed_document_view(
+        parsed, version.blob_hash, document_id, version_id, candidate_evidence.declared_evidence_source(session, version_id),
+        candidate_evidence.github_evidence_source(session, version_id),
+    )
+
+
+class EvidenceSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: UUID
+    document_version_id: UUID
+    original_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+    byte_start: int = Field(ge=0, strict=True)
+    byte_end: int = Field(gt=0, strict=True)
+
+
+class EvidenceReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    selections: list[EvidenceSelection] = Field(min_length=1, max_length=12)
+
+
+class EvidenceReviewView(TypedDict):
+    facts: list[MappedFactView]
+
+
+def _suggestion_value(parsed: ParsedDocumentResult, start: int, end: int) -> tuple[FactType, dict[str, object], str]:
+    if not 0 < end - start <= 4096:
+        raise HTTPException(status_code=422, detail="INVALID_EVIDENCE_SUGGESTION")
+    cells = parsed.metadata.get("provenance_cells")
+    if cells is not None and not any(cell["byte_start"] == start and cell["byte_end"] == end for cell in cells):
+        raise HTTPException(status_code=422, detail="INVALID_EVIDENCE_SUGGESTION")
+    for section in parsed.sections:
+        if section.byte_start <= start < end <= section.byte_end and (
+            cells is not None or (section.byte_start, section.byte_end) == (start, end)
+        ):
+            category = infer_suggested_fact_type(section.heading, section.text)
+            excerpt = parsed.raw_text.encode("utf-8")[start:end].decode("utf-8")
+            if category and excerpt.strip():
+                value: dict[str, object] = {"text": excerpt, "heading": section.heading or "", "source": "Document Extraction"}
+                if category == FactType.SKILL:
+                    value["name"] = excerpt
+                return FactType(category), value, excerpt
+    raise HTTPException(status_code=422, detail="INVALID_EVIDENCE_SUGGESTION")
+
+
+@router.post("/evidence/review", responses={
+    404: error_response("A selected document, version, or artifact was not found."),
+    409: error_response("A selected source is retired, changed, or no longer has a verifiable preview."),
+    422: error_response("A selected passage is outside the supported suggestions or was selected more than once."),
+    503: STORAGE_UNAVAILABLE,
+})
+def save_evidence_suggestions(
+    payload: EvidenceReviewRequest, request: Request, session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> EvidenceReviewView:
+    storage: EvidenceStorage | None = getattr(request.app.state, "evidence_storage", None)
+    if storage is None:
+        raise HTTPException(status_code=503, detail="EVIDENCE_STORAGE_UNAVAILABLE")
+
+    facts: list[MappedFactView] = []
+    previews: dict[str, ParsedDocumentResult] = {}
+    seen: set[str] = set()
+    try:
+        with session.begin():
+            for document_id in sorted({str(item.document_id) for item in payload.selections}):
+                document = session.get(CandidateDocument, document_id, with_for_update=True)
+                if document is None:
+                    raise HTTPException(status_code=404, detail="DOCUMENT_NOT_FOUND")
+                if document.state != DocumentState.ACTIVE:
+                    raise HTTPException(status_code=409, detail="DOCUMENT_RETIRED")
+            for item in payload.selections:
+                version_id = str(item.document_version_id)
+                version = _saved_document_version(session, str(item.document_id), version_id)
+                if version.blob_hash != item.original_sha256:
+                    raise HTTPException(status_code=409, detail="EVIDENCE_PREVIEW_CHANGED")
+                if version_id not in previews:
+                    previews[version_id] = _verify_saved_extraction(session, request, version)
+                start, end = item.byte_start, item.byte_end
+                category, value, excerpt = _suggestion_value(previews[version_id], start, end)
+                fact_id = str(uuid5(NAMESPACE_URL, f"https://hire-steward.local/evidence/{version_id}/{start}/{end}/{category}"))
+                if fact_id in seen:
+                    raise HTTPException(status_code=422, detail="DUPLICATE_EVIDENCE_SUGGESTION")
+                seen.add(fact_id)
+                fact = session.get(CandidateFact, fact_id)
+                if fact is None:
+                    fact = candidate_evidence.create_fact(session, category, value, fact_id=fact_id)
+                    evidence = candidate_evidence.attach_provenance(session, fact.id, version_id, start, end, excerpt, storage)
+                else:
+                    evidence = session.scalar(select(CandidateFactEvidence).where(
+                        CandidateFactEvidence.fact_id == fact.id,
+                        CandidateFactEvidence.document_version_id == version_id,
+                        CandidateFactEvidence.byte_start == start,
+                        CandidateFactEvidence.byte_end == end,
+                        CandidateFactEvidence.evidence_hash == hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+                    ))
+                    if evidence is None or fact.fact_type != category or fact.value_json != value:
+                        raise HTTPException(status_code=409, detail="EVIDENCE_SUGGESTION_CONFLICT")
+                facts.append({
+                    "fact_id": fact.id, "fact_type": category, "value": fact.value_json,
+                    "verification_state": FactVerificationState(fact.verification_state),
+                    "provenance_id": evidence.id, "document_version_id": version_id,
+                })
+    except CandidateEvidenceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.code) from None
+    return {"facts": facts}
 
 
 @router.get(

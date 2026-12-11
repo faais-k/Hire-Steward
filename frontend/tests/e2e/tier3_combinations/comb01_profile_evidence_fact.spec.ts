@@ -173,7 +173,7 @@ test.describe('Tier 3: Combination 01 - Profile, Evidence Ingestion, Provenance 
 
     // Verify Evidence view header and upload button
     await expect(page.locator('text=Evidence Library & Document Ingestion')).toBeVisible();
-    await expect(page.locator('text=Upload Evidence Document')).toBeVisible();
+    await expect(page.getByText('Select evidence files')).toBeVisible();
 
     const evidence = page.locator('#evidence-view');
     const verified = evidence.getByRole('row').filter({ hasText: 'PyTorch & LLM Inference' });

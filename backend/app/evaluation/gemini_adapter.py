@@ -1,8 +1,8 @@
 """Google Gemini Provider Adapter for Frontier Evaluation and Inference.
 
 Enforces:
-1. Native structured JSON output via `generationConfig.responseMimeType = "application/json"`.
-2. Multimodal and reasoning support across Gemini 2.0 and Gemini 1.5 models.
+1. Native structured JSON output with documented generation settings.
+2. Explicit compatibility with historically pinned Gemini checkpoints.
 3. Strict error classification matching Evaluation Ledger invariants
    (HTTP 429, HTTP 5xx, socket timeout, schema validation failure).
 4. Secret-safe API key handling preventing secret leakage in repr or logs.
@@ -27,6 +27,8 @@ from backend.app.evaluation.schema import (
     ParsedEvaluationOutput,
 )
 
+_DEFAULT_CHECKPOINT = "gemini-3.6-flash"
+
 
 class GeminiAdapterConfig(BaseModel):
     """Configuration for Google Gemini provider adapter."""
@@ -35,9 +37,9 @@ class GeminiAdapterConfig(BaseModel):
 
     candidate_id: str = "evaluator_gemini"
     provider_id: str = "gemini"
-    model_alias: str = "gemini-2.0-flash"
-    resolved_checkpoint_id: str = "gemini-2.0-flash"
-    resolved_family_id: str = "gemini-2.0"
+    model_alias: str = _DEFAULT_CHECKPOINT
+    resolved_checkpoint_id: str = _DEFAULT_CHECKPOINT
+    resolved_family_id: str = "gemini-3.6"
     resolved_creator_entity: str = "google"
     base_url: str = "https://generativelanguage.googleapis.com"
     timeout_seconds: float = 30.0
@@ -45,6 +47,45 @@ class GeminiAdapterConfig(BaseModel):
     max_tokens: int = Field(default=1024, gt=0)
     api_key: SecretStr | None = Field(default=None, repr=False)
     system_fingerprint: str | None = None
+
+
+def _reported_usage(response: dict[str, Any]) -> tuple[int, int]:
+    usage = response.get("usageMetadata")
+    if not isinstance(usage, dict):
+        raise ValueError("Gemini usage is unavailable or invalid.")
+    prompt = usage.get("promptTokenCount")
+    candidate = usage.get("candidatesTokenCount")
+    thoughts = usage.get("thoughtsTokenCount", 0)
+    tools = usage.get("toolUsePromptTokenCount", 0)
+    if (
+        type(prompt) is not int or prompt <= 0 or type(candidate) is not int or candidate < 0
+        or type(thoughts) is not int or thoughts < 0 or type(tools) is not int or tools != 0
+    ):
+        raise ValueError("Gemini usage is unavailable or invalid.")
+    output = candidate + thoughts
+    total = usage.get("totalTokenCount", prompt + output)
+    if type(total) is not int or total != prompt + output:
+        raise ValueError("Gemini usage is unavailable or invalid.")
+    return prompt, output
+
+
+def _candidate_output(response: dict[str, Any], *, legacy_checkpoint: bool) -> tuple[str, bool]:
+    candidates = response.get("candidates")
+    if not isinstance(candidates, list) or len(candidates) != 1 or not isinstance(candidates[0], dict):
+        return "", True
+    candidate = candidates[0]
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        return "", True
+    text = "".join(
+        part["text"] for part in parts
+        if isinstance(part, dict) and part.get("thought", False) is False and isinstance(part.get("text"), str)
+    )
+    feedback = response.get("promptFeedback")
+    blocked = isinstance(feedback, dict) and bool(feedback.get("blockReason"))
+    finished = candidate.get("finishReason") == "STOP" or (legacy_checkpoint and candidate.get("finishReason") is None)
+    return text, blocked or not finished or not text
 
 
 class GeminiProviderAdapter(BaseProviderAdapter):
@@ -63,6 +104,25 @@ class GeminiProviderAdapter(BaseProviderAdapter):
             resolved_key = self.config.api_key or get_gemini_api_key()
         self.api_key = resolved_key
         self.transport = transport
+
+    @property
+    def _legacy_checkpoint(self) -> bool:
+        return self.config.resolved_checkpoint_id.startswith(("gemini-1.", "gemini-2."))
+
+    def _generation_config(self, schema: dict[str, Any] | None) -> dict[str, Any]:
+        generation: dict[str, Any] = {"maxOutputTokens": self.config.max_tokens}
+        if self._legacy_checkpoint:
+            generation["temperature"] = self.config.temperature
+            if schema is not None:
+                generation["responseSchema"] = schema
+            generation["responseMimeType"] = "application/json"
+        elif schema is None:
+            generation["responseMimeType"] = "application/json"
+        else:
+            generation["responseFormat"] = {"text": {"mimeType": "APPLICATION_JSON", "schema": schema}}
+        if self.config.resolved_checkpoint_id == _DEFAULT_CHECKPOINT:
+            generation["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+        return generation
 
     def execute_inference(self, payload: BlindedCasePayload) -> ModelInferenceResponse:
         """Execute Gemini inference using generateContent with JSON mode."""
@@ -107,11 +167,9 @@ class GeminiProviderAdapter(BaseProviderAdapter):
                     ],
                 }
             ],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": self.config.temperature,
-                "maxOutputTokens": self.config.max_tokens,
-            },
+            "generationConfig": self._generation_config(
+                None if self._legacy_checkpoint else EVALUATION_OUTPUT_JSON_SCHEMA
+            ),
         }
 
         start_time = time.perf_counter()
@@ -209,13 +267,16 @@ class GeminiProviderAdapter(BaseProviderAdapter):
         # 5. Parse response JSON
         try:
             resp_json = resp.json()
-        except Exception as exc:
+            if not isinstance(resp_json, dict):
+                raise ValueError
+            input_tokens, output_tokens = _reported_usage(resp_json)
+        except (ValueError, RecursionError):
             return ModelInferenceResponse(
                 success=False,
                 http_status=200,
                 latency_ms=elapsed_ms,
                 error_type="MALFORMED_OUTPUT_SCHEMA",
-                error_message=f"Failed to parse Gemini response JSON: {exc}",
+                error_message="Gemini response was malformed or did not report usable token usage.",
                 raw_response_body=raw_body,
                 resolved_checkpoint_id=checkpoint_id,
                 resolved_family_id=family_id,
@@ -223,12 +284,8 @@ class GeminiProviderAdapter(BaseProviderAdapter):
                 system_fingerprint=self.config.system_fingerprint,
             )
 
-        usage = resp_json.get("usageMetadata", {})
-        input_tokens = int(usage.get("promptTokenCount", 0))
-        output_tokens = int(usage.get("candidatesTokenCount", 0))
-
-        candidates = resp_json.get("candidates", [])
-        if not candidates:
+        text_content, rejected = _candidate_output(resp_json, legacy_checkpoint=self._legacy_checkpoint)
+        if rejected:
             return ModelInferenceResponse(
                 success=False,
                 http_status=200,
@@ -236,41 +293,7 @@ class GeminiProviderAdapter(BaseProviderAdapter):
                 reported_input_tokens=input_tokens,
                 reported_output_tokens=output_tokens,
                 error_type="MALFORMED_OUTPUT_SCHEMA",
-                error_message="Gemini response contained no candidates.",
-                raw_response_body=raw_body,
-                resolved_checkpoint_id=checkpoint_id,
-                resolved_family_id=family_id,
-                resolved_creator_entity=creator,
-                system_fingerprint=self.config.system_fingerprint,
-            )
-
-        parts = candidates[0].get("content", {}).get("parts", [])
-        if not parts:
-            return ModelInferenceResponse(
-                success=False,
-                http_status=200,
-                latency_ms=elapsed_ms,
-                reported_input_tokens=input_tokens,
-                reported_output_tokens=output_tokens,
-                error_type="MALFORMED_OUTPUT_SCHEMA",
-                error_message="Gemini candidate contained no parts.",
-                raw_response_body=raw_body,
-                resolved_checkpoint_id=checkpoint_id,
-                resolved_family_id=family_id,
-                resolved_creator_entity=creator,
-                system_fingerprint=self.config.system_fingerprint,
-            )
-
-        text_content = parts[0].get("text", "")
-        if not text_content:
-            return ModelInferenceResponse(
-                success=False,
-                http_status=200,
-                latency_ms=elapsed_ms,
-                reported_input_tokens=input_tokens,
-                reported_output_tokens=output_tokens,
-                error_type="MALFORMED_OUTPUT_SCHEMA",
-                error_message="Gemini part text was empty.",
+                error_message="Gemini did not return a complete final candidate.",
                 raw_response_body=raw_body,
                 resolved_checkpoint_id=checkpoint_id,
                 resolved_family_id=family_id,
@@ -335,14 +358,9 @@ class GeminiProviderAdapter(BaseProviderAdapter):
             "x-no-store": "true",
         }
 
-        generation_config: dict[str, Any] = {
-            "responseMimeType": "application/json",
-            "temperature": self.config.temperature,
-            "maxOutputTokens": self.config.max_tokens,
-        }
-        if output_schema:
-            schema = output_schema if isinstance(output_schema, dict) else json.loads(output_schema)
-            generation_config["responseSchema"] = schema
+        schema = output_schema if isinstance(output_schema, dict) else json.loads(output_schema) if output_schema else None
+        if schema is not None and not isinstance(schema, dict):
+            raise ValueError("Gemini output schema must be an object.")
 
         request_body: dict[str, Any] = {
             "contents": [
@@ -351,7 +369,7 @@ class GeminiProviderAdapter(BaseProviderAdapter):
                     "role": "user",
                 }
             ],
-            "generationConfig": generation_config,
+            "generationConfig": self._generation_config(schema),
         }
         if system_instruction:
             request_body["systemInstruction"] = {
@@ -370,19 +388,14 @@ class GeminiProviderAdapter(BaseProviderAdapter):
         if resp.status_code != 200:
             raise RuntimeError(f"Gemini error HTTP {resp.status_code}")
 
-        resp_json = resp.json()
-        usage = resp_json.get("usageMetadata", {})
-        input_tokens = usage.get("promptTokenCount")
-        output_tokens = usage.get("candidatesTokenCount")
-
-        candidates = resp_json.get("candidates") or []
-        candidate = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else {}
-        content = candidate.get("content")
-        parts = content.get("parts") if isinstance(content, dict) else None
-        raw_text = parts[0].get("text") if isinstance(parts, list) and parts and isinstance(parts[0], dict) else None
-        raw_text = raw_text if isinstance(raw_text, str) else ""
-        feedback = resp_json.get("promptFeedback")
-        blocked = isinstance(feedback, dict) and bool(feedback.get("blockReason"))
+        try:
+            resp_json = resp.json()
+            if not isinstance(resp_json, dict):
+                raise ValueError
+            input_tokens, output_tokens = _reported_usage(resp_json)
+        except (ValueError, RecursionError):
+            raise RuntimeError("Gemini usage is unavailable or invalid.") from None
+        raw_text, rejected = _candidate_output(resp_json, legacy_checkpoint=self._legacy_checkpoint)
 
         parsed: Any = None
         if raw_text:
@@ -394,7 +407,7 @@ class GeminiProviderAdapter(BaseProviderAdapter):
         return {
             "raw_text": raw_text,
             "parsed": parsed if parsed is not None else {},
-            "output_rejected": blocked or candidate.get("finishReason") not in (None, "STOP"),
+            "output_rejected": rejected,
             "latency_ms": elapsed_ms,
             "reported_input_tokens": input_tokens,
             "reported_output_tokens": output_tokens,

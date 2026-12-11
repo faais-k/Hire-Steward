@@ -46,8 +46,11 @@ from backend.app.services.application_tracking import application_can_be_confirm
 from backend.app.services.candidate_evidence import facts_with_active_sources
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.submission_eligibility import (
+    DAILY_APPLICATION_CAP_EXPLANATION,
+    DAILY_APPLICATION_CAP_REACHED,
     EligibilityDecision,
     evaluate_compensation_eligibility,
+    evaluate_daily_application_cap,
     evaluate_same_company_cooldown,
     evaluate_submission_eligibility,
 )
@@ -589,7 +592,12 @@ def execute_simulation(
 
     if eligibility.overall_decision == EligibilityDecision.BLOCKED:
         err_msg = "; ".join(eligibility.blocking_reasons)
-        err_code = "INELIGIBLE_COMPENSATION" if not eligibility.is_compensation_eligible else "ACTIVE_COOLDOWN"
+        if eligibility.compensation.outcome == EligibilityDecision.BLOCKED:
+            err_code = "INELIGIBLE_COMPENSATION"
+        elif eligibility.cooldown.outcome == EligibilityDecision.BLOCKED:
+            err_code = "ACTIVE_COOLDOWN"
+        else:
+            err_code = DAILY_APPLICATION_CAP_REACHED
         if idempotency_key:
             existing_by_key = session.scalar(
                 select(ApplicationAttempt).where(
@@ -1095,7 +1103,7 @@ def _build_result_from_attempt(
 # ---------------------------------------------------------------------------
 
 
-def _load_frozen_packet(
+def load_frozen_packet(
     session: Session, plan_id: str, application_id: str | None = None,
 ) -> tuple[SubmissionPlanModel, TrackedApplication, JobPosting]:
     plan = session.get(SubmissionPlanModel, plan_id, populate_existing=True)
@@ -1226,7 +1234,7 @@ def _review_response(plan: SubmissionPlanModel, app: TrackedApplication, message
 
 
 def review_frozen_plan(session: Session, plan_id: str, displayed_packet_sha256: str) -> dict[str, Any]:
-    plan, app, posting = _load_frozen_packet(session, plan_id)
+    plan, app, posting = load_frozen_packet(session, plan_id)
     if displayed_packet_sha256 != plan.packet_sha256:
         raise SimulationPolicyError("PLAN_CHANGED", "Reload the frozen packet before recording review.")
     _assert_current_posting(plan, posting)
@@ -1247,13 +1255,19 @@ def review_frozen_plan(session: Session, plan_id: str, displayed_packet_sha256: 
         compensation_threshold_version=plan.compensation_threshold_version,
         review_state=plan.review_state,
     )
-    plan.review_evidence = {
+    review_evidence = {
         "artifact_fact_hashes": plan.review_evidence.get("artifact_fact_hashes", {}),
         "posting_hash": posting.current_raw_hash,
         "fact_hashes": fact_hashes,
         "reviewed_at": now.isoformat(),
         "packet_sha256": plan.packet_sha256,
     }
+    campaign_candidate_id = plan.review_evidence.get("campaign_candidate_id")
+    if isinstance(campaign_candidate_id, str):
+        review_evidence["campaign_candidate_id"] = campaign_candidate_id
+    if plan.review_evidence.get("prepared_by_campaign") is True:
+        review_evidence["prepared_by_campaign"] = True
+    plan.review_evidence = review_evidence
     app.reviewed_resume_markdown = plan.resume_markdown
     app.reviewed_cover_letter_markdown = plan.cover_letter_markdown
     app.reviewed_resume_sha256 = plan.resume_sha256
@@ -1292,6 +1306,59 @@ def verify_recorded_review(plan: SubmissionPlanModel, app: TrackedApplication, p
     _assert_current_posting(plan, posting)
 
 
+def load_reviewed_packet_materials(session: Session, plan_id: str) -> tuple[str, str]:
+    """Read exact current reviewed materials without changing submission state."""
+    plan, app, posting = load_frozen_packet(session, plan_id)
+    verify_recorded_review(plan, app, posting)
+    assert plan.resume_markdown is not None and plan.cover_letter_markdown is not None
+    return plan.resume_markdown, plan.cover_letter_markdown
+
+
+def _verify_current_packet_policy(
+    session: Session, plan: SubmissionPlanModel, app: TrackedApplication, posting: JobPosting,
+    *, exclude_gmail_dispatch_id: str | None = None, exclude_lever_dispatch_id: str | None = None,
+    exclude_browser_dispatch_id: str | None = None,
+) -> None:
+    verify_recorded_review(plan, app, posting)
+    compensation = evaluate_compensation_eligibility(session, posting, require_trusted_provenance=True)
+    if not compensation.is_eligible:
+        raise SimulationPolicyError(compensation.reason_code, compensation.explanation)
+    _assert_review_facts(session, plan)
+    cooldown = evaluate_same_company_cooldown(
+        session, posting, current_application_id=app.id,
+        exclude_gmail_dispatch_id=exclude_gmail_dispatch_id, exclude_lever_dispatch_id=exclude_lever_dispatch_id,
+        exclude_browser_dispatch_id=exclude_browser_dispatch_id,
+    )
+    if not cooldown.is_clear:
+        raise SimulationPolicyError(cooldown.reason_code, cooldown.explanation)
+    if not evaluate_daily_application_cap(
+        session, exclude_gmail_dispatch_id=exclude_gmail_dispatch_id, exclude_lever_dispatch_id=exclude_lever_dispatch_id,
+        exclude_browser_dispatch_id=exclude_browser_dispatch_id,
+    ):
+        raise SimulationPolicyError(DAILY_APPLICATION_CAP_REACHED, DAILY_APPLICATION_CAP_EXPLANATION)
+
+
+def load_authorized_packet(
+    session: Session, plan_id: str, *,
+    exclude_gmail_dispatch_id: str | None = None, exclude_lever_dispatch_id: str | None = None,
+    exclude_browser_dispatch_id: str | None = None,
+) -> tuple[SubmissionPlanModel, TrackedApplication, JobPosting]:
+    """Recheck current owner authorization and the policy bound to a reviewed packet."""
+    get_minimum_compensation(session, lock=True)
+    plan, app, posting = load_frozen_packet(session, plan_id)
+    app_version = app.version
+    _verify_current_packet_policy(
+        session, plan, app, posting, exclude_gmail_dispatch_id=exclude_gmail_dispatch_id,
+        exclude_lever_dispatch_id=exclude_lever_dispatch_id,
+        exclude_browser_dispatch_id=exclude_browser_dispatch_id,
+    )
+    current = session.get(TrackedApplication, app.id, populate_existing=True, with_for_update={"read": True})
+    if (current is None or current.version != app_version or not application_can_be_confirmed(current)
+        or not has_explicit_plan_approval(current, plan)):
+        raise SimulationPolicyError("CANDIDATE_PLAN_APPROVAL_REQUIRED", "Approve the exact current packet before dispatch.")
+    return plan, current, posting
+
+
 def approve_submission_plan_and_application(
     session: Session,
     plan_id: str,
@@ -1300,15 +1367,8 @@ def approve_submission_plan_and_application(
 ) -> dict[str, Any]:
     """Authorize the exact reviewed packet after checking all current prerequisites."""
     get_minimum_compensation(session, lock=True)
-    plan, app, posting = _load_frozen_packet(session, plan_id, application_id)
-    verify_recorded_review(plan, app, posting)
-    compensation = evaluate_compensation_eligibility(session, posting, require_trusted_provenance=True)
-    if not compensation.is_eligible:
-        raise SimulationPolicyError(compensation.reason_code, compensation.explanation)
-    _assert_review_facts(session, plan)
-    cooldown = evaluate_same_company_cooldown(session, posting, current_application_id=app.id)
-    if not cooldown.is_clear:
-        raise SimulationPolicyError(cooldown.reason_code, cooldown.explanation)
+    plan, app, posting = load_frozen_packet(session, plan_id, application_id)
+    _verify_current_packet_policy(session, plan, app, posting)
 
     if app.approved_submission_plan_id != plan.id or app.review_approval_state != "APPROVED":
         _advance_review_version(session, app)

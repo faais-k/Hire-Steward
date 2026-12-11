@@ -212,6 +212,15 @@ class SubmissionConfirmRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=10000)
     expected_version: int | None = Field(default=None, ge=1)
 
+    @field_validator("applied_at")
+    @classmethod
+    def reject_future_submission_date(cls, value: datetime | None) -> datetime | None:
+        if value is not None:
+            instant = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+            if instant > datetime.now(timezone.utc):
+                raise ValueError("Submission date cannot be in the future.")
+        return value
+
     @model_validator(mode="after")
     def validate_history_only_confirmation(self) -> SubmissionConfirmRequest:
         if self.record_without_materials and (

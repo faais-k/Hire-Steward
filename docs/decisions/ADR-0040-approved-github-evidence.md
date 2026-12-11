@@ -1,0 +1,9 @@
+# ADR-0040 Approved GitHub evidence and bulk fact review
+
+The operator can opt into public README evidence for exact `owner/repository` entries. The allowlist is empty by default. The backend uses only the official GitHub API over HTTPS. It verifies public visibility and repository identity, reads the default branch commit, and retrieves a bounded README at that commit. Requests carry no credential or cookie. Redirects, unapproved destinations, unsupported paths and quarantined project names fail closed.
+
+Preview has no write effects. Import requires the operator's explicit permission assertion, the reviewed commit, and the original byte digest. The backend checks the current commit and bytes again before publishing. Changed bytes append a version to the active repository document. Identical bytes keep one version and gain a separate immutable witness for each approved commit. An exact retry returns the same version. Other documents with those bytes cannot be relabeled as a witnessed GitHub source.
+
+Each exact source witness binds the canonical repository, commit and README path to one stored document version and its original SHA-256. A protected audit event carries that witness. Portable JSON can carry the document and operator classification. It cannot create or replace a local GitHub witness. A native workspace backup retains the recorded witness and its version. The witness records acquisition, and a separate candidate decision governs fact verification and later disclosure.
+
+Bulk review selects saved excerpts for review. The backend checks document state, the version and digest, and the suggested passage boundaries again. It writes selected facts and provenance in one transaction with state `UNREVIEWED`. An exact retry returns matching facts and source references. Conflicting existing facts or provenance require review.

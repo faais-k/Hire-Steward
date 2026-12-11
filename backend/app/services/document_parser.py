@@ -4,7 +4,7 @@ Supports structured text extraction, section segmentation, and offset tracking f
 - Plain text (.txt)
 - Markdown (.md)
 - Word documents (.docx) via native zipfile/XML parsing
-- PDF (.pdf) via native stream and FlateDecode parsing
+- PDF (.pdf) with page-backed layout and historical stream-parser replay
 
 Guarantees:
 - 10MB maximum file size limit enforcement.
@@ -17,14 +17,23 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
+from pathlib import Path
 import re
+import subprocess
+import sys
+from threading import BoundedSemaphore
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from dataclasses import dataclass
 from typing import Any
 
+DOCUMENT_EXTRACTOR_V1 = "hire-steward-doc-parser-v1"
+DOCUMENT_EXTRACTOR_V2 = "hire-steward-doc-parser-v2"
+DOCUMENT_EXTRACTOR_V3 = "hire-steward-doc-parser-v3"
+_PDF_SLOT = BoundedSemaphore(1)
 MAX_DOCUMENT_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_FILE_BYTES = MAX_DOCUMENT_SIZE_BYTES  # Specification alias
 MAX_UNCOMPRESSED_DOCX_BYTES = 20 * 1024 * 1024  # 20 MB
@@ -324,7 +333,8 @@ def parse_docx(content_bytes: bytes, filename: str = "document.docx") -> ParsedD
 def _unescape_pdf_string(data: bytes) -> str:
     """Unescape PDF literal string octal escapes and standard escape characters."""
     def _oct_replace(m: re.Match[bytes]) -> bytes:
-        return bytes([int(m.group(1), 8)])
+        # ISO 32000-1 §7.3.4.2 discards the high-order overflow of octal escapes.
+        return bytes([int(m.group(1), 8) & 0xFF])
 
     unescaped = re.sub(rb"\\([0-7]{1,3})", _oct_replace, data)
     unescaped = unescaped.replace(b"\\\\", b"\x00SLASH\x00")
@@ -376,13 +386,17 @@ def _extract_pdf_stream_text(stream_data: bytes) -> str:
     return " ".join(text_chunks).strip()
 
 
-def parse_pdf(content_bytes: bytes, filename: str = "document.pdf") -> ParsedDocumentResult:
+def parse_pdf(
+    content_bytes: bytes, filename: str = "document.pdf", *, extractor_version: str = DOCUMENT_EXTRACTOR_V1,
+) -> ParsedDocumentResult:
     """Parse PDF document streams, extracting text sections and offsets."""
     if len(content_bytes) > MAX_DOCUMENT_SIZE_BYTES:
         raise DocumentParserError("File exceeds 10MB limit", code="FILE_TOO_LARGE")
 
     if not content_bytes.startswith(b"%PDF-"):
         raise DocumentParserError("Invalid PDF header", code="INVALID_PDF_HEADER")
+    if extractor_version == DOCUMENT_EXTRACTOR_V3:
+        return _parse_pdf_layout(content_bytes, filename)
 
     # Reject encrypted PDFs
     if re.search(rb"/Encrypt\s+(\d+\s+\d+\s+R|<<)", content_bytes):
@@ -393,6 +407,7 @@ def parse_pdf(content_bytes: bytes, filename: str = "document.pdf") -> ParsedDoc
 
     extracted_blocks: list[str] = []
     total_decompressed_bytes = 0
+    legacy = extractor_version == DOCUMENT_EXTRACTOR_V1
 
     pattern = re.compile(rb"stream[\r\n]+(.*?)[\r\n]+endstream", re.DOTALL)
     for match in pattern.finditer(content_bytes):
@@ -423,8 +438,8 @@ def parse_pdf(content_bytes: bytes, filename: str = "document.pdf") -> ParsedDoc
             if block_text and len(block_text) > 2:
                 extracted_blocks.append(block_text)
 
-    # Fallback for simple ASCII uncompressed PDFs without stream wrapper
-    if not extracted_blocks:
+    # Preserve the fallback only when replaying previously saved extraction bytes.
+    if legacy and not extracted_blocks:
         ascii_matches = re.findall(rb"\(([A-Za-z0-9\s.,!?:;@_/\-+=]{3,})\)", content_bytes)
         for m in ascii_matches:
             extracted_blocks.append(_unescape_pdf_string(m))
@@ -432,7 +447,7 @@ def parse_pdf(content_bytes: bytes, filename: str = "document.pdf") -> ParsedDoc
     full_text = "\n\n".join(extracted_blocks)
     if not full_text.strip():
         raise DocumentParserError(
-            "Scanned or image-only PDF detected. OCR is required to extract text.",
+            "No supported PDF page text was found. Use a text-based export, or apply OCR to a scanned document.",
             code="OCR_REQUIRED",
         )
 
@@ -467,6 +482,46 @@ def parse_pdf(content_bytes: bytes, filename: str = "document.pdf") -> ParsedDoc
         metadata={"format": "pdf"},
         char_count=len(full_text),
     )
+
+
+def _parse_pdf_layout(content_bytes: bytes, filename: str) -> ParsedDocumentResult:
+    if not _PDF_SLOT.acquire(blocking=False):
+        raise DocumentParserError("PDF extraction is busy. Try again after the current document is processed.", "PDF_EXTRACTOR_BUSY")
+    try:
+        try:
+            process = subprocess.run(
+                [sys.executable, "-I", str(Path(__file__).with_name("pdf_extraction_worker.py"))], input=content_bytes,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10,
+                env={key: value for key, value in os.environ.items() if key.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP"}},
+            )
+            result = json.loads(process.stdout)
+        except subprocess.TimeoutExpired:
+            raise DocumentParserError("PDF extraction exceeded its time limit", "PDF_TIME_LIMIT") from None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise DocumentParserError("The PDF extractor could not finish", "PDF_EXTRACTOR_UNAVAILABLE") from None
+    finally:
+        _PDF_SLOT.release()
+    if code := result.get("error"):
+        message = {
+            "OCR_REQUIRED": "No supported PDF page text was found. Use a text-based export, or apply OCR to a scanned document.",
+            "ENCRYPTED_PDF_UNSUPPORTED": "Encrypted PDFs are not supported without credentials",
+            "PDF_PAGE_LIMIT": "PDF exceeds the 40-page extraction limit",
+            "PDF_RESOURCE_FENCE_UNAVAILABLE": "This environment could not enforce the PDF extractor's memory limit",
+            "PDF_MEMORY_LIMIT": "PDF extraction exceeded its memory limit",
+            "PDF_TEXT_LIMIT": "PDF contains too much extracted text",
+        }.get(code, "Malformed or unsupported PDF")
+        raise DocumentParserError(message, code)
+    sections, text_blocks = [], []
+    char_start = byte_start = 0
+    for block in result["blocks"]:
+        text = block["text"]
+        char_end, byte_end = char_start + len(text), byte_start + len(text.encode("utf-8"))
+        sections.append(ExtractedSection(None, "paragraph", text, char_start, char_end, byte_start, byte_end))
+        text_blocks.append({"page": block["page"], "bbox": block["bbox"], "byte_start": byte_start, "byte_end": byte_end})
+        char_start, byte_start = char_end + 2, byte_end + 2
+    raw = "\n\n".join(section.text for section in sections)
+    metadata = {"format": "pdf", "page_count": result["page_count"], "pdf_text_blocks": text_blocks}
+    return ParsedDocumentResult(filename, "application/pdf", raw, sections, metadata, len(raw))
 
 
 def _col_idx_to_letters(col_idx: int) -> str:
@@ -1062,9 +1117,16 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
 
 
 def parse_document_file(
-    filename: str, content_bytes: bytes, media_type: str | None = None
+    filename: str,
+    content_bytes: bytes,
+    media_type: str | None = None,
+    *,
+    extractor_version: str = DOCUMENT_EXTRACTOR_V1,
 ) -> ParsedDocumentResult:
-    """Unified entry point to safely parse documents based on filename/media type."""
+    """Parse a document using the requested extraction version."""
+    if extractor_version not in {DOCUMENT_EXTRACTOR_V1, DOCUMENT_EXTRACTOR_V2, DOCUMENT_EXTRACTOR_V3}:
+        raise DocumentParserError("Unsupported document extractor version", code="UNSUPPORTED_EXTRACTOR_VERSION")
+
     clean_name = sanitize_filename_safe(filename)
     if len(content_bytes) > MAX_DOCUMENT_SIZE_BYTES:
         raise DocumentParserError("File exceeds 10MB limit", code="FILE_TOO_LARGE")
@@ -1093,7 +1155,7 @@ def parse_document_file(
         return parse_docx(content_bytes, filename=clean_name)
 
     if ext == ".pdf":
-        return parse_pdf(content_bytes, filename=clean_name)
+        return parse_pdf(content_bytes, filename=clean_name, extractor_version=extractor_version)
 
     if ext == ".csv":
         return parse_csv(content_bytes, filename=clean_name)

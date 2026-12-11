@@ -19,6 +19,7 @@ from backend.app.db.models import (
     JobPostingSnapshot,
     JobSource,
 )
+from backend.app.domain.compensation_provenance import capture_lever_compensation
 from backend.app.domain.job_posting import (
     CircuitBreakerTrippedError,
     ClosedPostingReappearedError,
@@ -148,17 +149,16 @@ def sqlite_session():
 
 
 def _setup_approved_source(session: Session, source_name: str = "approved_ats") -> JobSource:
-    source = JobSource(
-        source_name=source_name,
-        display_name="Approved ATS",
-        capability_status=SourceCapabilityStatus.VERIFIED_READ_ONLY.value,
-        is_enabled=True,
-        terms_reviewed_at=datetime.now(timezone.utc),
-        terms_review_reference="ADR-0012-approved",
-        rate_limit_requests_per_minute=10,
-        min_poll_interval_seconds=43200,
-    )
-    session.add(source)
+    source = session.get(JobSource, source_name)
+    if source is None:
+        source = JobSource(source_name=source_name, display_name="Approved ATS")
+        session.add(source)
+    source.capability_status = SourceCapabilityStatus.VERIFIED_READ_ONLY.value
+    source.is_enabled = True
+    source.terms_reviewed_at = datetime.now(timezone.utc)
+    source.terms_review_reference = "ADR-0012-approved"
+    source.rate_limit_requests_per_minute = 10
+    source.min_poll_interval_seconds = 43200
     session.commit()
     return source
 
@@ -238,6 +238,79 @@ def test_discovery_run_lifecycle_and_concurrent_lease_skip(sqlite_session: Sessi
     # Attempt renewal with invalid token fails
     invalid_renew = renew_subscription_lease(sqlite_session, sub.id, "wrong-token")
     assert invalid_renew is False
+
+
+def test_persistence_accepts_lever_compensation_only_from_verified_public_source(sqlite_session: Session) -> None:
+    source = sqlite_session.get(JobSource, "lever")
+    source.capability_status = SourceCapabilityStatus.VERIFIED_READ_ONLY.value
+    source.is_enabled = True
+    source.terms_reviewed_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    source.terms_review_reference = "Approved controlled test site"
+    subscription = create_employer_subscription(sqlite_session, "lever", "controlled-employer")
+    sqlite_session.commit()
+    run, token = begin_discovery_run(sqlite_session, subscription.id, page_limit=10)
+    sqlite_session.commit()
+
+    posting_id = str(uuid4())
+    raw_hash = "a" * 64
+    url = f"https://jobs.lever.co/controlled-employer/{posting_id}"
+    provenance = capture_lever_compensation(
+        board="controlled-employer", posting_id=posting_id, job_url=url, raw_hash=raw_hash,
+        title="Software Engineer", description="Build software.", observed_at=datetime.now(timezone.utc),
+        compensation={"currency": "INR", "interval": "per-year-salary", "min": 500000, "max": 650000},
+    )
+    assert provenance is not None
+    posting = NormalizedPosting(
+        source="lever", employer_handle="controlled-employer", posting_id=posting_id, canonical_url=url,
+        title="Software Engineer", description_plain="Build software.", source_raw_hash=raw_hash,
+        compensation_provenance=provenance,
+    )
+
+    for index, verified in enumerate((False, True, False)):
+        fenced_page_commit(
+            sqlite_session, subscription.id, run.id, token, [posting], index, index * 10, 10,
+            verified_public_source=verified,
+        )
+        sqlite_session.commit()
+        saved = sqlite_session.scalar(select(JobPosting).where(JobPosting.posting_id == posting_id))
+        assert saved.compensation_provenance == (provenance if verified else None)
+
+
+@pytest.mark.parametrize(("provider", "host", "suffix"), [
+    ("ashby", "jobs.ashbyhq.com", "application"),
+    ("lever", "jobs.lever.co", "apply"),
+])
+def test_only_verified_observation_witnesses_the_exact_application_url(
+    sqlite_session: Session, provider: str, host: str, suffix: str,
+) -> None:
+    _setup_approved_source(sqlite_session, provider)
+    board = "Synthetic-Employer" if provider == "ashby" else "synthetic-employer"
+    subscription = create_employer_subscription(sqlite_session, provider, board)
+    sqlite_session.commit()
+    run, token = begin_discovery_run(sqlite_session, subscription.id, page_limit=10)
+    sqlite_session.commit()
+
+    provider_id = str(uuid4())
+    canonical_url = f"https://{host}/{subscription.employer_handle}/{provider_id}"
+    apply_url = f"{canonical_url}/{suffix}"
+    for index, (verified, incoming_url, expected) in enumerate((
+        (False, apply_url, None),
+        (True, apply_url, apply_url),
+        (True, f"{apply_url}?source=test", None),
+        (False, apply_url, None),
+    )):
+        posting = NormalizedPosting(
+            source=provider, employer_handle=subscription.employer_handle, posting_id=provider_id,
+            canonical_url=canonical_url, apply_url=incoming_url, title="Software Engineer",
+            description_plain="Build software.", source_raw_hash=str(max(1, index)) * 64,
+        )
+        fenced_page_commit(
+            sqlite_session, subscription.id, run.id, token, [posting], index, index * 10, 10,
+            verified_public_source=verified,
+        )
+        sqlite_session.commit()
+        saved = sqlite_session.scalar(select(JobPosting).where(JobPosting.posting_id == provider_id))
+        assert (saved.public_snapshot_observation or {}).get(f"{provider}_application_url") == expected
 
 
 def test_fenced_page_commit_and_snapshot_creation(sqlite_session: Session) -> None:

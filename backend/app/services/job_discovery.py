@@ -20,7 +20,11 @@ from backend.app.db.models import (
     JobPostingSnapshot,
     JobSource,
 )
+from backend.app.adapters.candidate_handoff import exact_candidate_application_url
 from backend.app.adapters.job_sources import JobSourceAdapter
+from backend.app.adapters.source_registry import (
+    BOARD_NOT_ALLOWED, SourceDisabledError, is_verified_public_adapter, require_public_board_authorization,
+)
 from backend.app.domain.job_posting import (
     AntiBotChallengeError,
     PaginationLoopError,
@@ -48,6 +52,7 @@ from backend.app.domain.job_posting import (
     extract_sections_from_plain_text,
     validate_reference_url,
 )
+from backend.app.domain.public_job_observation import public_job_digest
 from backend.app.domain.user_settings import (
     CANONICAL_TARGET_ROLES,
     is_role_taxonomy_compliant,
@@ -184,6 +189,52 @@ def verify_source_authorization_gate(
             )
 
     return source, subscription
+
+
+def get_recent_public_observation(
+    session: Session, posting: JobPosting, *, lock_witness: bool = False,
+) -> tuple[JobPostingSnapshot, EmployerSubscription, str] | None:
+    """Read the unchanged snapshot from a recent, authorized public ATS run."""
+    observation = posting.public_snapshot_observation
+    if (
+        posting.lifecycle_status != PostingLifecycleStatus.ACTIVE
+        or not isinstance(observation, dict) or observation.get("run_id") != posting.last_seen_run_id
+    ):
+        return None
+    subscription = session.get(EmployerSubscription, posting.subscription_id)
+    run = session.get(DiscoveryRun, posting.last_seen_run_id, with_for_update={"read": True} if lock_witness else None)
+    if (
+        subscription is None or run is None or run.subscription_id != subscription.id
+        or run.status != DiscoveryRunStatus.SUCCEEDED or not run.finished_at
+    ):
+        return None
+    now = _get_db_wall_clock(session)
+    if not (
+        now - timedelta(hours=24) <= _as_utc(run.finished_at) <= now
+        and now - timedelta(hours=24) <= _as_utc(posting.last_observed_at) <= now
+    ):
+        return None
+    try:
+        require_public_board_authorization(subscription.source_name, subscription.employer_handle)
+        verify_source_authorization_gate(session, subscription.source_name, subscription.id)
+    except (SourceDisabledError, JobDiscoveryError):
+        return None
+    query = select(JobPostingSnapshot).where(
+        JobPostingSnapshot.posting_id == posting.id,
+        JobPostingSnapshot.subscription_id == subscription.id,
+        JobPostingSnapshot.source_raw_hash == posting.current_raw_hash,
+    )
+    if lock_witness:
+        query = query.with_for_update(read=True)
+    snapshot = session.scalar(query.execution_options(populate_existing=True))
+    if snapshot is None:
+        return None
+    digest = public_job_digest(
+        source=subscription.source_name, board=subscription.employer_handle, posting_id=posting.posting_id,
+        raw_hash=snapshot.source_raw_hash, title=snapshot.title, description=snapshot.description_plain,
+        lists=snapshot.lists_json, canonical_url=snapshot.canonical_url, additional_plain=snapshot.additional_plain,
+    )
+    return (snapshot, subscription, digest) if observation.get("digest") == digest else None
 
 
 def create_employer_subscription(
@@ -429,6 +480,8 @@ def fenced_page_commit(
     page_index: int,
     skip: int,
     page_limit: int,
+    *,
+    verified_public_source: bool = False,
 ) -> PageCommitResult:
     """Atomically commit a page of discovered postings with strict lease fencing.
 
@@ -480,6 +533,26 @@ def fenced_page_commit(
                     "POSTING_SUBSCRIPTION_MISMATCH",
                 )
 
+            lists_payload = [section.model_dump() for section in posting.lists]
+            compensation_provenance = (
+                posting.compensation_provenance if posting.source != "lever" or verified_public_source else None
+            )
+            observation = None
+            if verified_public_source:
+                observation = {
+                    "run_id": run_id,
+                    "digest": public_job_digest(
+                        source=posting.source, board=posting.employer_handle, posting_id=posting.posting_id,
+                        raw_hash=posting.source_raw_hash, title=posting.title, description=posting.description_plain,
+                        lists=lists_payload, canonical_url=posting.canonical_url, additional_plain=posting.additional_plain,
+                    ),
+                }
+                application_url = exact_candidate_application_url(
+                    posting.source, posting.employer_handle, posting.posting_id, posting.canonical_url, posting.apply_url,
+                )
+                if application_url is not None:
+                    observation[f"{posting.source}_application_url"] = application_url
+
             existing_stmt = select(JobPosting).where(
                 JobPosting.subscription_id == subscription_id,
                 JobPosting.posting_id == posting.posting_id,
@@ -495,18 +568,18 @@ def fenced_page_commit(
                     subscription_id=subscription_id,
                     posting_id=posting.posting_id,
                     current_raw_hash=posting.source_raw_hash,
-                    compensation_provenance=posting.compensation_provenance,
+                    compensation_provenance=compensation_provenance,
                     lifecycle_status=PostingLifecycleStatus.ACTIVE,
                     consecutive_misses_count=0,
                     version=1,
                     first_observed_at=now,
                     last_observed_at=now,
                     last_seen_run_id=run_id,
+                    public_snapshot_observation=observation,
                 )
                 session.add(new_posting)
                 session.flush()
 
-                lists_payload = [section.model_dump() for section in posting.lists]
                 snapshot = JobPostingSnapshot(
                     id=snapshot_id,
                     subscription_id=subscription_id,
@@ -540,7 +613,8 @@ def fenced_page_commit(
                         f"Posting '{posting.posting_id}' is marked CLOSED_CONFIRMED and cannot "
                         f"be silently reactivated without candidate confirmation"
                     )
-                existing.compensation_provenance = posting.compensation_provenance
+                existing.compensation_provenance = compensation_provenance
+                existing.public_snapshot_observation = observation
 
                 if existing.current_raw_hash != posting.source_raw_hash:
                     existing.current_raw_hash = posting.source_raw_hash
@@ -555,7 +629,6 @@ def fenced_page_commit(
                         existing.lifecycle_status = PostingLifecycleStatus.ACTIVE
 
                     snapshot_id = str(uuid4())
-                    lists_payload = [section.model_dump() for section in posting.lists]
                     snapshot = JobPostingSnapshot(
                         id=snapshot_id,
                         subscription_id=subscription_id,
@@ -995,6 +1068,7 @@ def orchestrate_discovery_run(
                 page_index=page_idx,
                 skip=skip,
                 page_limit=page_limit,
+                verified_public_source=is_verified_public_adapter(adapter),
             )
             session.commit()
 
@@ -1110,7 +1184,9 @@ def orchestrate_discovery_run(
                 lease_token=lease_token,
                 error_code=error_code,
                 error_message=error_message,
-                mutate_checkpoint=error_code not in {"RATE_LIMIT_EXCEEDED", "SOURCE_RATE_STATE_UNAVAILABLE"},
+                mutate_checkpoint=error_code not in {
+                    "RATE_LIMIT_EXCEEDED", "SOURCE_RATE_STATE_UNAVAILABLE", BOARD_NOT_ALLOWED,
+                },
             )
             session.commit()
         except Exception:

@@ -1,13 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { api, ApiError } from '../api/client';
-import type { JobPosting, TrackedApplication } from '../types';
+import type { AiSpendApprovalResponse, CampaignDraft, JobPosting, TrackedApplication } from '../types';
 import { ManualHandoffModal } from '../components/ManualHandoffModal';
+import { EmployerQuestionsPanel } from '../components/EmployerQuestionsPanel';
 
 interface PreparationViewProps {
   jobs: JobPosting[];
   selectedJobId: string | null;
   onSelectJob: (jobId: string) => void;
   applications?: TrackedApplication[];
+  campaignDraft?: CampaignDraft;
+  onCampaignDraftHandled?: () => void;
 }
 
 interface ReadinessReport {
@@ -19,11 +22,11 @@ interface ReadinessReport {
 }
 
 export interface ActionError {
-  action: 'tailor' | 'plan' | 'review' | 'approve' | 'simulate' | 'recruiter' | 'readiness';
+  action: 'tailor' | 'plan' | 'review' | 'approve' | 'simulate' | 'recruiter' | 'readiness' | 'export';
   category: 'API_UNAVAILABLE' | 'VALIDATION_FAILURE' | 'INSUFFICIENT_EVIDENCE' | 'POLICY_BLOCKED' | 'SERVER_ERROR';
   title: string;
   message: string;
-  retryFn: () => void;
+  retryFn: (() => void) | null;
 }
 
 export type WorkflowStage =
@@ -38,7 +41,7 @@ export type WorkflowStage =
 export function parseActionError(
   err: unknown,
   action: ActionError['action'],
-  retryFn: () => void
+  retryFn: (() => void) | null
 ): ActionError {
   let status = 0;
   let detail = '';
@@ -83,10 +86,16 @@ export function parseActionError(
   } else if (detail === 'AI_EVIDENCE_CHANGED' || detail === 'DRAFT_EVIDENCE_INVALID') {
     title = 'Evidence changed';
     detail = 'Save a copy of any edits, then generate the draft again using current evidence.';
+  } else if (detail === 'CAMPAIGN_DRAFT_STALE') {
+    title = 'Autopilot draft needs a fresh review';
+    detail = 'The posting or supporting evidence changed. Save any edits and generate a new draft.';
+  } else if (detail === 'PDF_MATERIAL_UNSUPPORTED_GLYPH') {
+    title = 'PDF font cannot render the reviewed text';
+    detail = 'Choose Word to preserve the original characters in this material.';
   } else if (detail === 'AI_VERIFIED_EVIDENCE_REQUIRED') {
     category = 'INSUFFICIENT_EVIDENCE';
     title = 'Insufficient Candidate Evidence';
-    detail = 'Verify relevant facts in Evidence before generating an Ollama-assisted draft.';
+    detail = 'Verify relevant facts linked to active documents in Evidence, then generate the draft again.';
   } else if (status === 0 || lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('connection refused')) {
     category = 'API_UNAVAILABLE';
     title = 'Backend Service Unavailable';
@@ -137,20 +146,28 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   selectedJobId,
   onSelectJob,
   applications,
+  campaignDraft,
+  onCampaignDraftHandled,
 }) => {
   const [currentJobId, setCurrentJobId] = useState<string>(selectedJobId || (jobs[0]?.id || ''));
   const [resumeText, setResumeText] = useState<string>('');
   const [coverText, setCoverText] = useState<string>('');
   const [draftEvidenceToken, setDraftEvidenceToken] = useState<string>();
+  const [campaignCandidateId, setCampaignCandidateId] = useState<string>();
   const [claims, setClaims] = useState<Array<{ claim: string; fact_id?: string; source_excerpt?: string }>>([]);
   const [simulationReceipt, setSimulationReceipt] = useState<string>('');
   const [createdPlanId, setCreatedPlanId] = useState<string>('');
   const [planHash, setPlanHash] = useState<string>('');
   const [workflowStage, setWorkflowStage] = useState<WorkflowStage>('DRAFT');
   const [isGenerating, setIsGenerating] = useState(false);
+  const [hostedConsentVersion, setHostedConsentVersion] = useState<string>();
+  const [hostedQuote, setHostedQuote] = useState<AiSpendApprovalResponse>();
+  const [isReviewingHostedQuote, setIsReviewingHostedQuote] = useState(false);
   const [isPlanning, setIsPlanning] = useState(false);
   const [isApproving, setIsApproving] = useState(false);
   const [isReviewing, setIsReviewing] = useState(false);
+  const [isExportingMaterial, setIsExportingMaterial] = useState(false);
+  const [materialFormat, setMaterialFormat] = useState<'docx' | 'pdf'>('docx');
   const [frozenAnswers, setFrozenAnswers] = useState<Array<{ question: string; answer: string; category: string }>>([]);
   const jobRevision = useRef(0);
   const packetBusy = isPlanning || isReviewing || isApproving;
@@ -180,7 +197,9 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     if (jobId === currentJobId) return;
     jobRevision.current += 1;
     setCurrentJobId(jobId);
+    setHostedQuote(undefined);
     setDraftEvidenceToken(undefined);
+    setCampaignCandidateId(undefined);
     setResumeText('');
     setCoverText('');
     setClaims([]);
@@ -199,6 +218,16 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     else if (!currentJobId && jobs.length > 0) changeOpportunity(jobs[0].id);
   }, [selectedJobId, jobs]);
 
+  useEffect(() => {
+    let active = true;
+    void api.getAiStatus().then(status => {
+      if (active && status.hosted_drafting_available) {
+        setHostedConsentVersion(status.hosted_draft_consent_version);
+      }
+    }).catch(() => { /* Local preparation remains available. */ });
+    return () => { active = false; };
+  }, []);
+
   const handleMaterialChange = (type: 'resume' | 'cover', value: string) => {
     if (type === 'resume') {
       setResumeText(value);
@@ -216,32 +245,81 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     }
   };
 
-  const handleGenerate = async () => {
+  const loadCampaignDraft = () => {
+    if (!campaignDraft || isGenerating || packetBusy) return;
+    changeOpportunity(campaignDraft.posting_id);
+    onSelectJob(campaignDraft.posting_id);
+    setResumeText(campaignDraft.resume_markdown);
+    setCoverText(campaignDraft.cover_letter_markdown);
+    setCampaignCandidateId(campaignDraft.candidate_id);
+    setDraftEvidenceToken(undefined);
+    setClaims([]);
+    const frozen = campaignDraft.frozen_packet;
+    setCreatedPlanId(frozen?.plan_id ?? '');
+    setPlanHash(frozen?.packet_hash ?? '');
+    setWorkflowStage(frozen?.review_state === 'USER_REVIEWED' ? 'REVIEWED' : frozen ? 'PLAN_CREATED' : 'DRAFT');
+    setFrozenAnswers([]);
+    setSimulationReceipt('');
+    setCurrentError(null);
+    setSuccessNotice(frozen?.review_state === 'USER_REVIEWED'
+      ? 'The packet review was recorded. Authorize the reviewed packet separately to proceed.'
+      : frozen ? 'Autopilot froze these materials. Review the exact packet before recording review.'
+      : 'Autopilot materials loaded. Review both documents before creating a plan.');
+    onCampaignDraftHandled?.();
+  };
+
+  const reviewHostedRequest = async () => {
+    if (!currentJobId || !hostedConsentVersion) return;
+    const revision = jobRevision.current;
+    setIsReviewingHostedQuote(true);
+    setCurrentError(null);
+    try {
+      const quote = await api.approveHostedDraft(currentJobId, hostedConsentVersion);
+      if (revision !== jobRevision.current) return;
+      if (!quote.approved || !quote.reservation_token || typeof quote.estimated_cost_usd !== 'number') {
+        throw new ApiError(409, 'Groq spend approval could not be reserved. Check AI & Usage.');
+      }
+      setHostedQuote(quote);
+    } catch (err) {
+      if (revision === jobRevision.current) setCurrentError(parseActionError(err, 'tailor', null));
+    } finally {
+      setIsReviewingHostedQuote(false);
+    }
+  };
+
+  const handleGenerate = async (hostedToken?: string) => {
     if (!currentJobId) return;
     const revision = jobRevision.current;
+    const retryLocalDraft = hostedToken ? null : () => { void handleGenerate(); };
+    setHostedQuote(undefined);
     setIsGenerating(true);
     setCurrentError(null);
     setSuccessNotice('');
     try {
-      const res = await api.generateTailoredDraft(currentJobId);
+      const res = hostedToken
+        ? await api.generateTailoredDraft(currentJobId, hostedToken)
+        : await api.generateTailoredDraft(currentJobId);
       if (revision !== jobRevision.current) return;
       if (res.has_sufficient_evidence === false) {
         setCurrentError(parseActionError(
           new ApiError(422, 'Insufficient evidence for this draft. Add or verify relevant candidate facts.'),
           'tailor',
-          handleGenerate,
+          retryLocalDraft,
         ));
         return;
       }
       setResumeText(res.tailored_resume || '');
       setCoverText(res.tailored_cover_letter || '');
       setDraftEvidenceToken(res.draft_evidence_token);
+      setCampaignCandidateId(undefined);
       setClaims(res.grounded_claims || []);
       setWorkflowStage('DRAFT');
       setCreatedPlanId('');
       setPlanHash('');
       setSimulationReceipt('');
-      if (res.generation_mode === 'OLLAMA') {
+      if (res.generation_mode === 'GROQ_PUBLIC_RANKING') {
+        setSuccessNotice('Groq ranked public job requirements. Hire-Steward generated the draft locally from verified evidence. Review both documents before approval.');
+      } else if (res.generation_mode === 'OLLAMA') {
         setSuccessNotice('Ollama selected verified evidence for this draft. Review both documents before approval.');
       } else if (res.unreviewed_claims?.length) {
         setSuccessNotice('Draft prepared. Review the unverified claims before approval.');
@@ -251,9 +329,30 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     } catch (err) {
       if (revision !== jobRevision.current) return;
       // Form data is preserved; error is surfaced explicitly without fabricating content
-      setCurrentError(parseActionError(err, 'tailor', handleGenerate));
+      setCurrentError(parseActionError(err, 'tailor', retryLocalDraft));
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const downloadReviewedMaterial = async (kind: 'resume' | 'cover_letter') => {
+    if (!createdPlanId) return;
+    const revision = jobRevision.current;
+    setIsExportingMaterial(true);
+    setCurrentError(null);
+    try {
+      const blob = await api.getReviewedMaterial(createdPlanId, kind, materialFormat);
+      if (revision !== jobRevision.current) return;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${kind === 'resume' ? 'resume' : 'cover-letter'}.${materialFormat}`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      if (revision === jobRevision.current) setCurrentError(parseActionError(err, 'export', null));
+    } finally {
+      setIsExportingMaterial(false);
     }
   };
 
@@ -269,6 +368,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         resume_text: resumeText,
         cover_letter_text: coverText,
         ...(draftEvidenceToken ? { draft_evidence_token: draftEvidenceToken } : {}),
+        ...(campaignCandidateId ? { campaign_candidate_id: campaignCandidateId } : {}),
       });
       if (revision !== jobRevision.current) return;
       setCreatedPlanId(res.plan_id);
@@ -561,14 +661,24 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
           )}
         </div>
 
+        {campaignDraft && <section aria-label="Autopilot draft" style={{ marginTop: '16px' }}>
+          <p className="state-desc">Autopilot materials are ready to load. Loading them replaces the text in these editors.</p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            <button type="button" className="btn-secondary" disabled={isGenerating || packetBusy} onClick={loadCampaignDraft}>
+              {campaignDraft.frozen_packet ? 'Load frozen Autopilot packet' : 'Load Autopilot draft'}
+            </button>
+            <button type="button" className="btn-secondary" onClick={onCampaignDraftHandled}>Keep current editors</button>
+          </div>
+        </section>}
+
         {/* Action Controls */}
         <div style={{ marginTop: '16px', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
           <button
             type="button"
             id="prep-generate-btn"
             className="btn-primary"
-            onClick={handleGenerate}
-            disabled={!currentJobId || isGenerating || packetBusy}
+            onClick={() => { void handleGenerate(); }}
+            disabled={!currentJobId || isGenerating || isReviewingHostedQuote || packetBusy}
           >
             {isGenerating ? 'Generating Drafts...' : '1. Generate Tailored Draft'}
           </button>
@@ -648,9 +758,58 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
           </button>
         </div>
 
+        {createdPlanId && ['REVIEWED', 'APPROVED', 'SIMULATION_SUCCESS'].includes(workflowStage) && (
+          <div style={{ marginTop: '16px', display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+            <label htmlFor="prep-export-format">Download format</label>
+            <select className="form-input" id="prep-export-format" style={{ width: 'auto' }} value={materialFormat}
+              onChange={event => setMaterialFormat(event.target.value === 'pdf' ? 'pdf' : 'docx')}>
+              <option value="docx">Word (.docx)</option>
+              <option value="pdf">PDF (.pdf)</option>
+            </select>
+            <button type="button" className="btn-secondary" disabled={isExportingMaterial || packetBusy}
+              onClick={() => { void downloadReviewedMaterial('resume'); }}>Download reviewed resume</button>
+            <button type="button" className="btn-secondary" disabled={isExportingMaterial || packetBusy}
+              onClick={() => { void downloadReviewedMaterial('cover_letter'); }}>Download reviewed cover letter</button>
+          </div>
+        )}
+
+        {jobs.find(job => job.id === currentJobId)?.source_name === 'greenhouse' && (
+          <EmployerQuestionsPanel key={currentJobId} postingId={currentJobId} />
+        )}
+
+        {hostedConsentVersion && currentJobId && (
+          <section aria-labelledby="prep-hosted-heading" style={{ marginTop: '16px' }}>
+            <h3 id="prep-hosted-heading">Optional Groq ranking</h3>
+            <p className="state-desc">
+              Groq receives public role and qualification keywords, requirement categories and numbered positions.
+              Your profile, evidence and drafts stay on this device. Review the{' '}
+              <a href="https://console.groq.com/docs/legal/services-agreement" target="_blank" rel="noopener noreferrer">Groq terms</a>{' '}
+              and <a href="https://console.groq.com/docs/your-data" target="_blank" rel="noopener noreferrer">data policy</a>.
+            </p>
+            {hostedQuote ? (
+              <div>
+                <p role="status">Estimated cost limit ${hostedQuote.estimated_cost_usd?.toFixed(6)} USD for one request.</p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                  <button type="button" className="btn-secondary" disabled={isGenerating || packetBusy}
+                    onClick={() => { void handleGenerate(hostedQuote.reservation_token); }}>
+                    Send one Groq request
+                  </button>
+                  <button type="button" className="btn-secondary" onClick={() => setHostedQuote(undefined)}>Cancel Groq request</button>
+                </div>
+              </div>
+            ) : (
+              <button type="button" className="btn-secondary" disabled={isGenerating || packetBusy || isReviewingHostedQuote}
+                onClick={() => { void reviewHostedRequest(); }}>
+                {isReviewingHostedQuote ? 'Checking estimated cost…' : 'Review Groq request'}
+              </button>
+            )}
+          </section>
+        )}
+
         {/* Fail-Closed Action Error Alert */}
         {currentError && (
           <div
+            role="alert"
             id="prep-error-banner"
             style={{
               marginTop: '16px',
@@ -670,7 +829,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
                 <strong style={{ fontSize: '14px' }}>{currentError.title}</strong>
               </div>
               <div style={{ display: 'flex', gap: '8px' }}>
-                <button
+                {currentError.retryFn && <button
                   type="button"
                   id="prep-retry-btn"
                   className="btn-secondary"
@@ -678,7 +837,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
                   style={{ fontSize: '12px', padding: '4px 10px' }}
                 >
                   Retry Action
-                </button>
+                </button>}
                 <button
                   type="button"
                   id="prep-dismiss-error-btn"

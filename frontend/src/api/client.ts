@@ -8,18 +8,34 @@ import type {
   ParsedDocumentResult,
   EvidenceDocument,
   EvidenceDocumentVersion,
+  EvidenceSourceClassification,
+  EvidenceSuggestionSelection,
   AnswerBankItem,
   SourceConnectorConfig,
   SourceSubscription,
   SourceSyncResult,
   AiStatus,
   AiProviderInfo,
+  AiConnectionStatus,
+  CheckableAiProvider,
   AiSpendApprovalResponse,
   SystemStatus,
   ActivityEvent,
   UserSettings,
   ImportPreviewResponse,
   BackgroundTask,
+  CampaignDraft,
+  CampaignSettings,
+  CampaignStatus,
+  GmailConnectionStatus,
+  GmailDelivery,
+  GmailReview,
+  LeverDelivery,
+  BrowserDelivery,
+  BrowserReview,
+  LeverDeliveryView,
+  LeverReview,
+  EmployerApplicationQuestions,
   InterviewQuestion,
   InterviewEvaluationResult,
   PracticeSessionRecord,
@@ -96,7 +112,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+async function requestResponse(endpoint: string, options: RequestInit = {}): Promise<Response> {
   const url = endpoint.startsWith('http') ? endpoint : endpoint;
   const headers = new Headers(options.headers || {});
   
@@ -121,7 +137,11 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       : `Request failed with status ${response.status}`;
     throw new ApiError(response.status, msg, errorData);
   }
+  return response;
+}
 
+async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+  const response = await requestResponse(endpoint, options);
   // Handle empty responses
   if (response.status === 204) {
     return {} as T;
@@ -150,6 +170,12 @@ export const api = {
 
   async getJob(id: string, signal?: AbortSignal): Promise<JobDetail> {
     return request<JobDetail>(`/api/v1/jobs/${encodeURIComponent(id)}`, { signal });
+  },
+
+  async loadGreenhouseApplicationQuestions(postingId: string): Promise<EmployerApplicationQuestions> {
+    return request('/api/v1/sources/greenhouse/postings/' + encodeURIComponent(postingId) + '/application-questions', {
+      method: 'POST',
+    });
   },
 
   async createJob(job: Partial<JobPosting>): Promise<JobPosting> {
@@ -213,12 +239,15 @@ export const api = {
     });
   },
 
-  async parseDocument(fileBytes: Uint8Array, filename: string): Promise<ParsedDocumentResult> {
+  async parseDocument(
+    fileBytes: Uint8Array, filename: string, sourceClassification?: EvidenceSourceClassification,
+  ): Promise<ParsedDocumentResult> {
     const fallback = filename.replace(/[^\x20-\x7E]/gu, '_');
     const headers: Record<string, string> = {
       'x-filename': fallback,
       'Content-Type': 'application/octet-stream',
     };
+    if (sourceClassification) headers['x-evidence-source-classification'] = sourceClassification;
     if (fallback !== filename) {
       const encoded = encodeURIComponent(filename).replace(/['()*]/g, (character) =>
         '%' + character.charCodeAt(0).toString(16).toUpperCase()
@@ -261,6 +290,24 @@ export const api = {
     );
   },
 
+  async getGitHubEvidenceRepositories(): Promise<{ repositories: string[]; files?: Record<string, string[]> }> {
+    return request('/api/v1/profile/evidence/github/repositories');
+  },
+
+  async previewGitHubEvidence(repository: string, path?: string): Promise<ParsedDocumentResult> {
+    return request('/api/v1/profile/evidence/github/preview', { method: 'POST', body: JSON.stringify({ repository, path }) });
+  },
+
+  async importGitHubEvidence(repository: string, commitSha: string, originalSha256: string, path?: string): Promise<ParsedDocumentResult> {
+    return request('/api/v1/profile/evidence/github/import', {
+      method: 'POST', body: JSON.stringify({ repository, path, commit_sha: commitSha, original_sha256: originalSha256, approved: true }),
+    });
+  },
+
+  async saveEvidenceSuggestions(selections: EvidenceSuggestionSelection[]): Promise<{ facts: CandidateFact[] }> {
+    return request('/api/v1/profile/evidence/review', { method: 'POST', body: JSON.stringify({ selections }) });
+  },
+
   async getFacts(): Promise<CandidateFact[]> {
     return request<CandidateFact[]>('/api/v1/facts');
   },
@@ -301,19 +348,38 @@ export const api = {
   },
 
   // Preparation & Tailoring
-  async generateTailoredDraft(jobPostingId: string): Promise<{
+  async approveHostedDraft(jobPostingId: string, consentVersion: string): Promise<AiSpendApprovalResponse> {
+    return request('/api/v1/ai/approve-hosted-draft', {
+      method: 'POST',
+      body: JSON.stringify({ job_posting_id: jobPostingId, consent_version: consentVersion }),
+    });
+  },
+
+  async generateTailoredDraft(jobPostingId: string, hostedApprovalToken?: string): Promise<{
     tailored_resume: string;
     tailored_cover_letter: string;
     draft_evidence_token?: string;
     grounded_claims: Array<{ claim: string; fact_id?: string; source_excerpt?: string }>;
-    generation_mode?: 'OLLAMA' | 'DETERMINISTIC';
+    generation_mode?: 'OLLAMA' | 'DETERMINISTIC' | 'GROQ_PUBLIC_RANKING';
+    cost_usd?: number;
     has_sufficient_evidence?: boolean;
     unreviewed_claims?: unknown[];
   }> {
     return request('/api/v1/preparation/tailor', {
       method: 'POST',
-      body: JSON.stringify({ job_posting_id: jobPostingId }),
+      body: JSON.stringify({ job_posting_id: jobPostingId, hosted_approval_token: hostedApprovalToken }),
     });
+  },
+
+  async getReviewedMaterial(planId: string, kind: 'resume' | 'cover_letter', format: 'docx' | 'pdf'): Promise<Blob> {
+    const response = await requestResponse(`/api/v1/preparation/plan/${encodeURIComponent(planId)}/export.${format}?kind=${kind}`, {
+      cache: 'no-store', referrerPolicy: 'same-origin',
+    });
+    const expectedType = format === 'pdf' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    if (response.headers.get('Content-Type') !== expectedType) {
+      throw new ApiError(502, 'The server returned an unexpected download format.');
+    }
+    return response.blob();
   },
 
   async createSubmissionPlan(data: {
@@ -321,6 +387,7 @@ export const api = {
     resume_text: string;
     cover_letter_text: string;
     draft_evidence_token?: string;
+    campaign_candidate_id?: string;
   }): Promise<{
     plan_id: string;
     plan_hash: string;
@@ -495,6 +562,92 @@ export const api = {
     return request<SystemStatus>('/api/v1/system/status');
   },
 
+  async getCampaign(validateCandidateId?: string): Promise<CampaignStatus> {
+    const params = new URLSearchParams({ limit: '100' });
+    if (validateCandidateId) params.set('validate_candidate_id', validateCandidateId);
+    return request(`/api/v1/campaign?${params}`, { cache: 'no-store', referrerPolicy: 'same-origin' });
+  },
+
+  async updateCampaign(revision: number, settings: Partial<Pick<CampaignSettings, 'enabled' | 'scheduled' | 'candidate_limit'>>): Promise<CampaignSettings> {
+    return request('/api/v1/campaign', {
+      method: 'PATCH', body: JSON.stringify({ expected_revision: revision, ...settings }),
+    });
+  },
+
+  async startCampaign(): Promise<{ task_id: string; created: boolean }> {
+    return request('/api/v1/campaign/runs', { method: 'POST' });
+  },
+
+  async getCampaignDraft(candidateId: string): Promise<CampaignDraft> {
+    return request(`/api/v1/campaign/candidates/${encodeURIComponent(candidateId)}/draft`, { referrerPolicy: 'same-origin' });
+  },
+
+  async getGmailConnection(): Promise<GmailConnectionStatus> {
+    return request('/api/v1/integrations/gmail/status', { cache: 'no-store', referrerPolicy: 'same-origin' });
+  },
+
+  async beginGmailConnection(): Promise<{ authorization_url: string }> {
+    return request('/api/v1/integrations/gmail/connect', { method: 'POST', cache: 'no-store' });
+  },
+
+  async revokeGmailConnection(): Promise<GmailConnectionStatus> {
+    return request('/api/v1/integrations/gmail/revoke', { method: 'POST', cache: 'no-store' });
+  },
+
+  async reviewGmailApplication(planId: string, recipient: string): Promise<GmailReview> {
+    return request(`/api/v1/integrations/gmail/plans/${encodeURIComponent(planId)}/review`, {
+      method: 'POST', body: JSON.stringify({ recipient }),
+    });
+  },
+
+  async sendGmailApplication(planId: string, preview: GmailReview): Promise<GmailDelivery> {
+    return request(`/api/v1/integrations/gmail/plans/${encodeURIComponent(planId)}/send`, {
+      method: 'POST',
+      body: JSON.stringify({ recipient: preview.recipient, message_sha256: preview.message_sha256, confirm_send: true }),
+    });
+  },
+
+  async getGmailDelivery(planId: string): Promise<{ delivery: GmailDelivery | null }> {
+    return request(`/api/v1/integrations/gmail/plans/${encodeURIComponent(planId)}/delivery`, {
+      cache: 'no-store', referrerPolicy: 'same-origin',
+    });
+  },
+
+  async getLeverDelivery(planId: string): Promise<LeverDeliveryView> {
+    return request(`/api/v1/integrations/lever/plans/${encodeURIComponent(planId)}/delivery`, {
+      cache: 'no-store', referrerPolicy: 'same-origin',
+    });
+  },
+
+  async reviewLeverApplication(planId: string): Promise<LeverReview> {
+    return request(`/api/v1/integrations/lever/plans/${encodeURIComponent(planId)}/review`, {
+      method: 'POST', cache: 'no-store',
+    });
+  },
+
+  async getBrowserDelivery(planId: string): Promise<{ configured: boolean; delivery: BrowserDelivery | null }> {
+    return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/delivery`, {
+      cache: 'no-store', referrerPolicy: 'same-origin',
+    });
+  },
+
+  async reviewBrowserApplication(planId: string): Promise<BrowserReview> {
+    return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/review`, { method: 'POST', cache: 'no-store' });
+  },
+
+  async sendBrowserApplication(planId: string, token: string): Promise<BrowserDelivery> {
+    return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/send`, {
+      method: 'POST', cache: 'no-store', body: JSON.stringify({ confirm_send: true, review_token: token, background: true }),
+    });
+  },
+
+  async sendLeverApplication(planId: string, submissionSha256: string): Promise<LeverDelivery> {
+    return request(`/api/v1/integrations/lever/plans/${encodeURIComponent(planId)}/send`, {
+      method: 'POST', cache: 'no-store',
+      body: JSON.stringify({ submission_sha256: submissionSha256, confirm_send: true }),
+    });
+  },
+
   async pauseWorker(): Promise<{ status: string }> {
     return request<{ status: string }>('/api/v1/system/worker/pause', {
       method: 'POST',
@@ -532,6 +685,13 @@ export const api = {
   // AI Multi-Provider & Spend Approval
   async getAiProviders(): Promise<AiProviderInfo[]> {
     return request<AiProviderInfo[]>('/api/v1/ai/providers');
+  },
+
+  async checkAiProvider(provider: CheckableAiProvider): Promise<{ provider: CheckableAiProvider; connection_status: AiConnectionStatus }> {
+    return request('/api/v1/ai/providers/check', {
+      method: 'POST',
+      body: JSON.stringify({ provider, confirm_connection_check: true }),
+    });
   },
 
   async approveAiSpend(data: {

@@ -7,10 +7,12 @@ deterministic tailored resumes, cover letters, and traceability records.
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import hmac
 import json
 from secrets import token_bytes
 from typing import Any
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
@@ -27,6 +29,7 @@ from backend.app.db.models import (
     TrackedApplication,
     UserSettingsModel,
 )
+from backend.app.domain import hosted_drafting
 from backend.app.domain.ai_gateway import AITaskType, ClassificationLevel, TaskPayload
 from backend.app.domain.application_preparation import (
     ApplicationDraft,
@@ -38,9 +41,13 @@ from backend.app.domain.application_preparation import (
     build_recruiter_message,
 )
 from backend.app.domain.candidate_evidence import FactVerificationState
-from backend.app.domain.job_matching import CandidateEvidenceItem
+from backend.app.domain.job_matching import CandidateEvidenceItem, extract_requirements_from_snapshot
+from backend.app.domain.submission_plan import SubmissionPlan
+from backend.app.evaluation.budget import BudgetExceededError
 from backend.app.services.ai_service import ai_service
 from backend.app.services.application_tracking import application_can_be_confirmed
+from backend.app.services.candidate_evidence import facts_with_active_sources
+from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.job_matching import load_candidate_evidence
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
@@ -53,6 +60,48 @@ from backend.app.services.simulation_service import (
 )
 
 _DRAFT_SIGNING_KEY = token_bytes(32)
+
+
+def freeze_submission_packet(
+    session: Session,
+    application: TrackedApplication,
+    posting: JobPosting,
+    *,
+    employer_handle: str,
+    job_title: str,
+    resume: str,
+    cover_letter: str,
+    answers: list[dict[str, Any]],
+    compensation_eligible: bool,
+    cooldown_clear: bool,
+    fact_hashes: dict[str, str],
+    campaign_candidate_id: str | None = None,
+    prepared_by_campaign: bool = False,
+) -> SubmissionPlanModel:
+    """Store exact materials for candidate review in the caller's transaction."""
+    plan = SubmissionPlan.create(
+        plan_id=str(uuid4()), application_id=application.id, job_posting_id=posting.id,
+        employer_handle=employer_handle, target_role=job_title, resume_markdown=resume,
+        cover_letter_markdown=cover_letter, answers=answers, is_compensation_eligible=compensation_eligible,
+        is_cooldown_clear=cooldown_clear,
+    )
+    review_evidence: dict[str, Any] = {"posting_hash": posting.current_raw_hash, "artifact_fact_hashes": fact_hashes}
+    if campaign_candidate_id is not None:
+        review_evidence["campaign_candidate_id"] = campaign_candidate_id
+    if prepared_by_campaign:
+        review_evidence["prepared_by_campaign"] = True
+    record = SubmissionPlanModel(
+        id=plan.plan_id, application_id=plan.application_id, job_posting_id=plan.job_posting_id,
+        employer_handle=plan.employer_handle, target_role=plan.target_role, resume_sha256=plan.resume_sha256,
+        cover_letter_sha256=plan.cover_letter_sha256, packet_sha256=plan.packet_sha256,
+        answers_json=[answer.to_dict() for answer in plan.answers],
+        is_compensation_eligible=plan.is_compensation_eligible, is_cooldown_clear=plan.is_cooldown_clear,
+        compensation_threshold_version=plan.compensation_threshold_version, status=plan.status,
+        resume_markdown=plan.resume_markdown, cover_letter_markdown=plan.cover_letter_markdown,
+        review_state=plan.review_state, review_evidence=review_evidence, created_at=datetime.now(timezone.utc),
+    )
+    session.add(record)
+    return record
 
 
 def draft_evidence_token(draft: ApplicationDraft) -> str:
@@ -143,6 +192,13 @@ def local_tailoring_error_status(code: str) -> int | None:
         "AI_EVIDENCE_CHANGED": 409,
         "AI_INVALID_EVIDENCE_SELECTION": 502,
         "AI_LOCAL_PROVIDER_UNAVAILABLE": 503,
+        "AI_HOSTED_DRAFTS_DISABLED": 403,
+        "AI_HOSTED_APPROVAL_REQUIRED": 403,
+        "AI_HOSTED_BUDGET_UNAVAILABLE": 409,
+        "AI_HOSTED_POSTING_NOT_VERIFIED": 409,
+        "AI_HOSTED_REQUIREMENTS_UNAVAILABLE": 422,
+        "AI_HOSTED_INVALID_RANKING": 502,
+        "AI_HOSTED_PROVIDER_UNAVAILABLE": 503,
     }.get(code)
 
 
@@ -150,6 +206,99 @@ def automatic_tailoring_enabled(session: Session) -> bool:
     return session.scalar(
         select(UserSettingsModel.auto_tailor_resume).where(UserSettingsModel.id == "default")
     ) is not False
+
+
+def _hosted_request(
+    session: Session, posting_id: str,
+) -> tuple[JobPostingSnapshot, EmployerSubscription, list[str], TaskPayload]:
+    mode = session.scalar(select(UserSettingsModel.ai_provider_mode).where(UserSettingsModel.id == "default"))
+    if not hosted_drafting.runtime_enabled() or mode == "DISABLED":
+        raise ApplicationPreparationError("Hosted drafting is disabled.", "AI_HOSTED_DRAFTS_DISABLED")
+    if not ai_service.hosted_ranking_available():
+        raise ApplicationPreparationError("Groq is unavailable.", "AI_HOSTED_PROVIDER_UNAVAILABLE")
+
+    unverified = ApplicationPreparationError("The current public posting needs a verified observation.", "AI_HOSTED_POSTING_NOT_VERIFIED")
+    posting = session.get(JobPosting, posting_id)
+    if posting is None:
+        raise ApplicationPreparationError("Job posting not found.", "POSTING_NOT_FOUND")
+    observed = get_recent_public_observation(session, posting)
+    if observed is None:
+        raise unverified
+    snapshot, subscription, digest = observed
+    required, preferred, _, _ = extract_requirements_from_snapshot(snapshot.lists_json, snapshot.description_plain)
+    reduced = hosted_drafting.build_public_ranking_input(snapshot.title, required + preferred)
+    if reduced is None:
+        raise ApplicationPreparationError("Too few rankable qualifications.", "AI_HOSTED_REQUIREMENTS_UNAVAILABLE")
+    requirement_ids, prompt = reduced
+    return snapshot, subscription, requirement_ids, TaskPayload(
+        task_name=hosted_drafting.ranking_scope(posting.id, digest, prompt),
+        privacy_level=ClassificationLevel.PUBLIC_JOB_DATA,
+        prompt=prompt, system_instruction=hosted_drafting.SYSTEM_INSTRUCTION,
+    )
+
+
+def approve_hosted_draft(session: Session, posting_id: str) -> dict[str, Any]:
+    _, _, _, payload = _hosted_request(session, posting_id)
+    try:
+        return ai_service.approve_spend(
+            session, payload.task_name, hosted_drafting.PROVIDER, ai_service.hosted_ranking_cost(payload), ttl_minutes=5,
+        )
+    except BudgetExceededError:
+        raise ApplicationPreparationError("Hosted ranking exceeds the available budget.", "AI_HOSTED_BUDGET_UNAVAILABLE") from None
+
+
+def _verified_hosted_evidence(session: Session, fact_ids: list[str] | None) -> list[CandidateEvidenceItem]:
+    verified = [
+        item for item in load_candidate_evidence(session, fact_ids=fact_ids, include_profile=False)
+        if item.is_active and not item.is_conflicted and isinstance(item.value, dict)
+        and not item.value.get("is_confidential") and item.verification_state in {
+            FactVerificationState.USER_VERIFIED.value, FactVerificationState.DOCUMENT_SUPPORTED.value,
+        }
+    ]
+    linked = facts_with_active_sources(session, [item.fact_id for item in verified])
+    return [item for item in verified if item.fact_id in linked]
+
+
+def prepare_hosted_application_draft(
+    session: Session, posting_id: str, approval_token: str, fact_ids: list[str] | None = None,
+) -> tuple[ApplicationDraft, float]:
+    snapshot, subscription, requirement_ids, payload = _hosted_request(session, posting_id)
+    evidence = _verified_hosted_evidence(session, fact_ids)
+    if not evidence:
+        raise ApplicationPreparationError("Verify relevant document evidence before drafting.", "AI_VERIFIED_EVIDENCE_REQUIRED")
+
+    def dispatch_is_current() -> bool:
+        # The spend claim is durable by this point. Read again before the first
+        # external action so that changed policy or evidence can cancel it.
+        session.expire_all()
+        _, _, _, current_payload = _hosted_request(session, posting_id)
+        return payload.task_name == current_payload.task_name and evidence == _verified_hosted_evidence(session, fact_ids)
+
+    response = ai_service.execute_task(
+        session, payload, preferred_provider=hosted_drafting.PROVIDER,
+        reservation_token=approval_token, allow_fallback=False,
+        authorize_hosted_dispatch=dispatch_is_current,
+    )
+    if not response.success:
+        code = {
+            "NOT_AUTHORIZED": "AI_HOSTED_APPROVAL_REQUIRED",
+            "BUDGET_EXCEEDED": "AI_HOSTED_BUDGET_UNAVAILABLE",
+            "HOSTED_AUTHORIZATION_CHANGED": "AI_EVIDENCE_CHANGED",
+        }.get(response.error_type, "AI_HOSTED_PROVIDER_UNAVAILABLE")
+        raise ApplicationPreparationError("Groq ranking did not complete.", code)
+    ranked = hosted_drafting.validate_ranking(response.structured_output, requirement_ids)
+    if ranked is None:
+        raise ApplicationPreparationError("Groq returned an invalid ranking.", "AI_HOSTED_INVALID_RANKING")
+    session.expire_all()
+    snapshot, subscription, _, current_payload = _hosted_request(session, posting_id)
+    if payload.task_name != current_payload.task_name or evidence != _verified_hosted_evidence(session, fact_ids):
+        raise ApplicationPreparationError("Posting or evidence changed during generation.", "AI_EVIDENCE_CHANGED")
+    draft = build_application_draft(
+        job_posting_id=posting_id, job_title=snapshot.title, employer_handle=subscription.employer_handle,
+        lists_json=snapshot.lists_json, description_plain=snapshot.description_plain, workplace_type=snapshot.workplace_type,
+        location=snapshot.location, candidate_evidence=evidence, ranked_requirement_ids=ranked,
+    )
+    return draft, response.actual_cost_usd
 
 
 def prepare_application_draft(

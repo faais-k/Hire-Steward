@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useLayoutEffect, useRef } from 'react';
 import { api } from './api/client';
-import type { JobPosting, TrackedApplication } from './types';
+import type { CampaignDraft, JobPosting, TrackedApplication } from './types';
 import { Sidebar } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
 import { AddJobModal } from './components/AddJobModal';
@@ -20,12 +20,14 @@ import { PortabilityView } from './views/PortabilityView';
 import { ActivityView } from './views/ActivityView';
 import { SystemView } from './views/SystemView';
 import { InterviewView } from './views/InterviewView';
+import { AutopilotView } from './views/AutopilotView';
 
 const pageTitles: Record<string, string> = {
   overview: 'Overview',
   opportunities: 'Opportunities',
   pipeline: 'Pipeline',
   preparation: 'Preparation',
+  autopilot: 'Autopilot',
   interview: 'Interview Prep',
   profile: 'Candidate Profile',
   evidence: 'Evidence Library',
@@ -63,6 +65,7 @@ export const App: React.FC = () => {
   const [opportunitiesCount, setOpportunitiesCount] = useState(0);
   const [trackedApplications, setTrackedApplications] = useState<TrackedApplication[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [pendingCampaignDraft, setPendingCampaignDraft] = useState<CampaignDraft>();
   const [lastIntakeId, setLastIntakeId] = useState<string | null>(null);
 
   const [factsCount, setFactsCount] = useState(0);
@@ -309,10 +312,22 @@ export const App: React.FC = () => {
             selectedJobId={selectedJobId}
             onSelectJob={setSelectedJobId}
             applications={trackedApplications}
+            campaignDraft={pendingCampaignDraft}
+            onCampaignDraftHandled={() => setPendingCampaignDraft(undefined)}
           />
         </WorkspaceView>
 
         {/* View 5: Candidate Profile */}
+        <WorkspaceView active={currentView === 'autopilot'}>
+          <AutopilotView active={currentView === 'autopilot'} onOpenPreparation={(draft) => {
+            setPendingCampaignDraft(draft);
+            setCurrentView('preparation');
+          }} onOpenPipeline={() => {
+            setCurrentView('pipeline');
+            void loadApplications();
+          }} onApplicationChanged={loadApplications} />
+        </WorkspaceView>
+
         <WorkspaceView active={currentView === 'profile'}>
           <ProfileView onProfileUpdated={setProfileScore} />
         </WorkspaceView>

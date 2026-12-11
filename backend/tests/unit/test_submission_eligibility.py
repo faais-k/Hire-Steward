@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
+from backend.tests.trusted_compensation_fixtures import seed_matching_posting_descriptions
 
 from backend.app.db.models import (
     CandidateProfile,
@@ -46,7 +47,7 @@ from backend.app.services.submission_eligibility import (
     evaluate_same_company_cooldown,
     evaluate_submission_eligibility,
 )
-from backend.app.services.user_settings import get_or_create_settings_record
+from backend.app.services.user_settings import get_or_create_settings_record, update_user_settings
 from backend.app.services.preferences import set_minimum_compensation
 
 
@@ -134,7 +135,8 @@ def test_compensation_below_persisted_floor_is_blocked(session: Session):
         id="job-low-pay", subscription_id="sub-1", posting_id="p-low", current_raw_hash="a" * 64, last_seen_run_id="r1"
     )
     session.add(posting)
-    # Floor is 100,000 INR; verified offer is 50,000 INR
+    seed_matching_posting_descriptions(session, posting)
+    # The remote floor is INR 300,000 per year; verified offer is INR 50,000.
     assessment = CompensationAssessment(
         id="assess-low",
         job_reference="job-low-pay",
@@ -169,12 +171,13 @@ def test_compensation_meeting_persisted_floor_is_eligible(session: Session):
         id="job-good-pay", subscription_id="sub-1", posting_id="p-good", current_raw_hash="a" * 64, last_seen_run_id="r1"
     )
     session.add(posting)
+    seed_matching_posting_descriptions(session, posting)
     assessment = CompensationAssessment(
         id="assess-good",
         job_reference="job-good-pay",
         reported_status="PAID",
         evidence_verification_state="VERIFIED",
-        source_amount=Decimal("250000.00"),
+        source_amount=Decimal("300000.00"),
         source_period="YEAR",
         normalized_minimum_annual=Decimal("250000.00"),
         threshold_amount=Decimal("100000.00"),
@@ -192,6 +195,37 @@ def test_compensation_meeting_persisted_floor_is_eligible(session: Session):
     assert res.outcome == EligibilityDecision.ELIGIBLE
     assert res.is_eligible is True
     assert res.requires_review is False
+
+
+@pytest.mark.parametrize(("workplace", "outcome", "reason"), [
+    ("remote", EligibilityDecision.ELIGIBLE, "MEETS_THRESHOLD"),
+    ("on-site", EligibilityDecision.BLOCKED, "BELOW_MINIMUM_COMPENSATION"),
+    ("hybrid", EligibilityDecision.BLOCKED, "BELOW_MINIMUM_COMPENSATION"),
+    (None, EligibilityDecision.REVIEW_REQUIRED, "WORKPLACE_UNKNOWN"),
+])
+def test_compensation_uses_current_snapshot_workplace(session, workplace, outcome, reason):
+    posting = JobPosting(id="job-workplace", subscription_id="sub-workplace", posting_id="p1",
+                         current_raw_hash="a" * 64, last_seen_run_id="r1")
+    session.add_all([
+        EmployerSubscription(id="sub-workplace", source_name="lever", employer_handle="workplace",
+                             display_name="Workplace", is_enabled=True),
+        posting,
+        JobPostingSnapshot(id="snapshot-workplace", posting_id=posting.id, subscription_id="sub-workplace",
+                           run_id="r1", source_raw_hash=posting.current_raw_hash, title="AI Engineer",
+                           description_plain="Build backend services", workplace_type=workplace),
+        CompensationAssessment(id="assess-workplace", job_reference=posting.id, reported_status="PAID",
+                               evidence_verification_state="VERIFIED",
+                               source_amount=Decimal("27500.00"), source_period="MONTH", source_currency="INR",
+                               source_recurring=True, threshold_amount=Decimal("100000.00"),
+                               threshold_currency="INR", threshold_period="YEAR", threshold_version=1,
+                               outcome="MEETS_THRESHOLD", reason_code="MEETS_THRESHOLD", explanation="Fixture"),
+    ])
+    session.commit()
+
+    result = evaluate_compensation_eligibility(session, posting)
+
+    assert result.outcome == outcome
+    assert result.reason_code == reason
 
 
 @pytest.mark.parametrize("normalized_minimum", [None, Decimal("250000.00")])
@@ -229,6 +263,7 @@ def test_cooldown_same_company_applied_5_days_ago_is_blocked(session: Session):
     posting1 = JobPosting(id="j1", subscription_id="sub-acme", posting_id="p1", current_raw_hash="a"*64, last_seen_run_id="r1")
     posting2 = JobPosting(id="j2", subscription_id="sub-acme", posting_id="p2", current_raw_hash="b"*64, last_seen_run_id="r1")
     session.add_all([posting1, posting2])
+    seed_matching_posting_descriptions(session, posting1, posting2)
 
     # Prior application submitted 5 days ago
     prior_app = TrackedApplication(
@@ -248,6 +283,7 @@ def test_cooldown_same_company_applied_5_days_ago_is_blocked(session: Session):
 
 
 def test_cooldown_same_company_applied_29_days_ago_is_blocked(session: Session):
+    update_user_settings(session, {"same_company_cooldown_days": 30})
     now = datetime(2026, 11, 15, 12, 0, 0, tzinfo=timezone.utc)
     sub = EmployerSubscription(
         id="sub-acme", source_name="lever", employer_handle="acme", display_name="Acme Corp", is_enabled=True
@@ -256,6 +292,7 @@ def test_cooldown_same_company_applied_29_days_ago_is_blocked(session: Session):
     posting1 = JobPosting(id="j1", subscription_id="sub-acme", posting_id="p1", current_raw_hash="a"*64, last_seen_run_id="r1")
     posting2 = JobPosting(id="j2", subscription_id="sub-acme", posting_id="p2", current_raw_hash="b"*64, last_seen_run_id="r1")
     session.add_all([posting1, posting2])
+    seed_matching_posting_descriptions(session, posting1, posting2)
 
     prior_app = TrackedApplication(
         id="app-prior-29d",
@@ -361,6 +398,7 @@ def test_cooldown_missing_timestamp_requires_review(session: Session):
     posting1 = JobPosting(id="j1", subscription_id="sub-acme", posting_id="p1", current_raw_hash="a"*64, last_seen_run_id="r1")
     posting2 = JobPosting(id="j2", subscription_id="sub-acme", posting_id="p2", current_raw_hash="b"*64, last_seen_run_id="r1")
     session.add_all([posting1, posting2])
+    seed_matching_posting_descriptions(session, posting1, posting2)
 
     # Prior active application with missing timestamps
     prior_app = TrackedApplication(
@@ -418,13 +456,14 @@ def test_cooldown_reposted_job_same_employer_is_blocked(session: Session):
     posting_old = JobPosting(id="j-old", subscription_id="sub-repost", posting_id="p-old", current_raw_hash="a"*64, last_seen_run_id="r1")
     posting_new = JobPosting(id="j-new", subscription_id="sub-repost", posting_id="p-new", current_raw_hash="b"*64, last_seen_run_id="r2")
     session.add_all([posting_old, posting_new])
+    seed_matching_posting_descriptions(session, posting_old, posting_new)
 
     prior_app = TrackedApplication(
         id="app-repost",
         job_posting_id="j-old",
         status=ApplicationStatus.INTERVIEWING.value,
-        applied_at=now - timedelta(days=14),
-        created_at=now - timedelta(days=14),
+        applied_at=now - timedelta(days=13),
+        created_at=now - timedelta(days=13),
     )
     session.add(prior_app)
     session.commit()
@@ -433,6 +472,36 @@ def test_cooldown_reposted_job_same_employer_is_blocked(session: Session):
     assert res.is_clear is False
     assert res.outcome == EligibilityDecision.BLOCKED
     assert res.reason_code == "ACTIVE_COOLDOWN"
+
+
+@pytest.mark.parametrize(("days_ago", "description", "expected"), [
+    (13, "Build reliable Python web services. Improve deployment health and write integration tests.",
+     EligibilityDecision.BLOCKED),
+    (14, "Build reliable Python web services and improve deployment health with integration tests.",
+     EligibilityDecision.ELIGIBLE),
+    (4, "Design a brand strategy for consumer retail. Negotiate publishing contracts and media budgets.",
+     EligibilityDecision.ELIGIBLE),
+])
+def test_cooldown_applies_to_substantially_identical_descriptions(session, days_ago, description, expected):
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
+    sub = EmployerSubscription(id="sub-description", source_name="lever", employer_handle="acme",
+                               display_name="Acme", is_enabled=True)
+    prior = JobPosting(id="prior-job", subscription_id=sub.id, posting_id="old", current_raw_hash="a" * 64,
+                       last_seen_run_id="r1")
+    current = JobPosting(id="current-job", subscription_id=sub.id, posting_id="new", current_raw_hash="b" * 64,
+                         last_seen_run_id="r1")
+    session.add_all([sub, prior, current])
+    for posting, body in zip([prior, current], [
+        "Build reliable Python web services and improve deployment health with integration tests.", description,
+    ], strict=True):
+        session.add(JobPostingSnapshot(id=f"snapshot-{posting.id}", posting_id=posting.id,
+                                       subscription_id=sub.id, run_id="r1", source_raw_hash=posting.current_raw_hash,
+                                       title="AI Engineer", description_plain=body))
+    session.add(TrackedApplication(id="prior-app", job_posting_id=prior.id, status="APPLIED",
+                                   applied_at=now - timedelta(days=days_ago)))
+    session.commit()
+
+    assert evaluate_same_company_cooldown(session, current, as_of=now).outcome == expected
 
 
 def test_overall_submission_eligibility_fails_closed_when_compensation_unverified(session: Session):
@@ -452,6 +521,31 @@ def test_overall_submission_eligibility_fails_closed_when_compensation_unverifie
     assert len(report.review_reasons) > 0
 
 
+def test_daily_cap_uses_kolkata_day_and_only_counts_once_per_posting(session):
+    now = datetime(2026, 11, 15, 19, 0, tzinfo=timezone.utc)  # 00:30 in Kolkata.
+    sub = EmployerSubscription(id="sub-cap", source_name="lever", employer_handle="abc", display_name="ABC")
+    posting = JobPosting(id="daily-job", subscription_id=sub.id, posting_id="daily", current_raw_hash="a" * 64,
+                         last_seen_run_id="r1")
+    old = JobPosting(id="old-job", subscription_id=sub.id, posting_id="old", current_raw_hash="b" * 64,
+                     last_seen_run_id="r1")
+    session.add_all([sub, posting, old])
+    app = TrackedApplication(id="current-day", job_posting_id=posting.id, status="REJECTED",
+                             applied_at=now - timedelta(minutes=10))
+    session.add_all([app, TrackedApplication(id="prior-day", job_posting_id=old.id, status="APPLIED",
+                                            applied_at=now - timedelta(hours=1))])
+    session.commit()
+    update_user_settings(session, {"daily_application_cap": 2})
+    assert evaluate_submission_eligibility(session, posting.id, as_of=now).is_daily_cap_clear
+
+    update_user_settings(session, {"daily_application_cap": 1})
+    blocked = evaluate_submission_eligibility(session, posting.id, as_of=now)
+    assert not blocked.is_daily_cap_clear
+    assert blocked.overall_decision == EligibilityDecision.BLOCKED
+
+    update_user_settings(session, {"daily_application_cap": None})
+    assert evaluate_submission_eligibility(session, posting.id, as_of=now).is_daily_cap_clear
+
+
 def test_asia_kolkata_timezone_boundary_cooldown(session: Session):
     # Test precisely across Asia/Kolkata date boundary (UTC+5:30)
     tz_kolkata = ZoneInfo("Asia/Kolkata")
@@ -465,14 +559,15 @@ def test_asia_kolkata_timezone_boundary_cooldown(session: Session):
     posting1 = JobPosting(id="j-in-1", subscription_id="sub-in", posting_id="p1", current_raw_hash="1"*64, last_seen_run_id="r1")
     posting2 = JobPosting(id="j-in-2", subscription_id="sub-in", posting_id="p2", current_raw_hash="2"*64, last_seen_run_id="r1")
     session.add_all([posting1, posting2])
+    seed_matching_posting_descriptions(session, posting1, posting2)
 
-    # Exactly 29.5 days ago
+    # Exactly 13.5 days ago
     prior_app = TrackedApplication(
         id="app-in-1",
         job_posting_id="j-in-1",
         status=ApplicationStatus.APPLIED.value,
-        applied_at=now_utc - timedelta(days=29, hours=12),
-        created_at=now_utc - timedelta(days=29, hours=12),
+        applied_at=now_utc - timedelta(days=13, hours=12),
+        created_at=now_utc - timedelta(days=13, hours=12),
     )
     session.add(prior_app)
     session.commit()

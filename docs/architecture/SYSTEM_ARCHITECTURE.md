@@ -9,7 +9,7 @@
 
 ## 1. System Context & Overview
 
-Hire-Steward is an autonomous, private, user-controlled job discovery and application preparation workbench. It is engineered with strict local-first privacy guarantees: zero automatic external data transmission, deterministic policy gates, and local verification before any submission action.
+Hire-Steward is a local-first workbench for job discovery and application preparation. Autopilot runs local preparation against current evidence and queues public reads only for separately authorized boards. The controlled Lever and Gmail channels require their own credential, exact packet review, approval and explicit dispatch confirmation. PostgreSQL retains the durable delivery record. The live integration boundary is documented in the [acceptance matrix](../codex-execution/AUTOMATION_ACCEPTANCE.md).
 
 ```mermaid
 graph TD

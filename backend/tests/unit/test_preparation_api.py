@@ -12,35 +12,50 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 import shutil
 import tempfile
 from uuid import uuid4
+from zipfile import ZipFile
 import pytest
 import httpx
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.app.db.models import (
+    AiSpendApproval,
+    AnswerBankItem,
+    CandidateDocument,
+    CandidateDocumentBlob,
+    CandidateDocumentVersion,
     CandidateFact,
+    CandidateFactEvidence,
     CandidateProfile,
     CompensationPreference,
+    DiscoveryRun,
     EmployerSubscription,
     JobPosting,
     JobPostingSnapshot,
+    JobSource,
     SubmissionPlanModel,
     TrackedApplication,
     UserSettingsModel,
 )
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.evaluation.ollama_adapter import OllamaProviderAdapter
+from backend.app.evaluation.groq_adapter import GroqAdapterConfig, GroqProviderAdapter
 from backend.app.main import create_app
 from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
 from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet, seed_trusted_compensation
 from backend.app.services import application_preparation
+from backend.app.api.routes import ai_router
 from backend.app.services.ai_service import AIGatewayService
+from backend.app.services.document_parser import parse_docx
 
 
 def local_headers() -> dict[str, str]:
@@ -287,6 +302,195 @@ def test_ollama_preparation_selects_only_verified_facts(
         assert response.json()["detail"] == "AI_EVIDENCE_CHANGED"
 
 
+HOSTED_APPROVAL_BODY = {
+    "job_posting_id": "post_test_01",
+    "consent_version": "groq-public-requirements-v1",
+}
+HOSTED_APPROVAL_URL = "/api/v1/ai/approve-hosted-draft"
+
+
+def test_hosted_draft_is_fenced_by_default(prep_client, monkeypatch):
+    monkeypatch.delenv("HIRE_STEWARD_ENABLE_HOSTED_DRAFTS", raising=False)
+    approval = prep_client.post(HOSTED_APPROVAL_URL, json=HOSTED_APPROVAL_BODY, headers=local_headers())
+    assert approval.status_code == 403
+    assert approval.json()["detail"] == "AI_HOSTED_DRAFTS_DISABLED"
+
+
+@pytest.fixture
+def witnessed_public_posting(prep_client, monkeypatch):
+    from backend.app.domain.public_job_observation import public_job_digest
+
+    with prep_client.app.state.session_factory() as session:
+        posting = session.get(JobPosting, "post_test_01")
+        sub = session.get(EmployerSubscription, posting.subscription_id)
+        source = session.get(JobSource, sub.source_name)
+        source.capability_status = "VERIFIED_READ_ONLY"
+        source.is_enabled = True
+        source.terms_review_reference = "Synthetic terms review"
+        source.terms_reviewed_at = datetime.now(timezone.utc)
+        snapshot = session.scalar(select(JobPostingSnapshot).where(
+            JobPostingSnapshot.posting_id == posting.id,
+            JobPostingSnapshot.source_raw_hash == posting.current_raw_hash,
+        ))
+        run_id = str(uuid4())
+        session.add(DiscoveryRun(
+            id=run_id, subscription_id=sub.id, status="SUCCEEDED",
+            finished_at=datetime.now(timezone.utc),
+        ))
+        snapshot.description_plain = "Fixture-only instructions and address private-posting@example.test"
+        posting.last_seen_run_id = run_id
+        posting.public_snapshot_observation = {
+            "run_id": run_id,
+            "digest": public_job_digest(
+                source=sub.source_name, board=sub.employer_handle, posting_id=posting.posting_id,
+                raw_hash=snapshot.source_raw_hash, title=snapshot.title, description=snapshot.description_plain,
+                lists=snapshot.lists_json, canonical_url=snapshot.canonical_url, additional_plain=snapshot.additional_plain,
+            ),
+        }
+        blob_hash = hashlib.sha256(b"Python").hexdigest()
+        session.add_all([
+            CandidateDocument(id="fixture-document", display_name="Synthetic evidence"),
+            CandidateDocumentBlob(content_hash=blob_hash, storage_key=blob_hash, media_type="text/plain", byte_size=6),
+        ])
+        session.flush()
+        session.add(CandidateDocumentVersion(
+            id="fixture-doc", document_id="fixture-document", version_number=1,
+            blob_hash=blob_hash, original_filename="synthetic.txt",
+        ))
+        session.flush()
+        session.add(CandidateFactEvidence(
+            id="fixture-skill-source", fact_id="fact_py_01", document_version_id="fixture-doc",
+            byte_start=0, byte_end=6, evidence_hash="a" * 64, method="SERVER_DERIVED_V1",
+        ))
+        session.commit()
+    monkeypatch.setenv("HIRE_STEWARD_ENABLE_HOSTED_DRAFTS", "true")
+    monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "ashby/acme-corp")
+
+
+@pytest.mark.parametrize(("url", "output", "expected_status", "usage"), [
+    ("/api/v1/preparation/tailor", {"ranked_indices": [2, 1, 0]}, 200, True),
+    ("/api/v1/ai/generate-draft", {"ranked_indices": [2, 1, 0]}, 200, True),
+    ("/api/v1/preparation/tailor", {"ranked_indices": [2, 1, 0], "claim": "Fabrication"}, 502, True),
+    ("/api/v1/preparation/tailor", {"ranked_indices": [2, 2, 0]}, 502, True),
+    ("/api/v1/preparation/tailor", {"ranked_indices": [2, True, 0]}, 502, True),
+    ("/api/v1/preparation/tailor", {"ranked_indices": [2, 1]}, 502, True),
+    ("/api/v1/preparation/tailor", {"ranked_indices": [2, 1, 0]}, 503, False),
+])
+def test_hosted_draft_uses_durable_approval_and_sends_only_public_vocabulary(
+    prep_client, monkeypatch, witnessed_public_posting, url, output, expected_status, usage,
+):
+
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url == "https://api.groq.com/openai/v1/chat/completions"
+        with prep_client.app.state.session_factory() as session:
+            reservation = session.scalar(select(AiSpendApproval))
+            assert reservation.reserved_micros > 0
+            assert reservation.settled_micros is None
+        call = json.loads(request.content)
+        calls.append(call)
+        assert call["model"] == "openai/gpt-oss-20b"
+        assert call["max_completion_tokens"] == 512
+        assert call["response_format"]["json_schema"]["strict"] is True
+        assert "tools" not in call
+        prompt = json.loads(call["messages"][1]["content"])
+        assert prompt == {
+            "role_keywords": ["senior", "python", "backend", "engineer"],
+            "requirements": [
+                {"index": 0, "category": "required", "keywords": ["python"]},
+                {"index": 1, "category": "required", "keywords": ["postgresql"]},
+                {"index": 2, "category": "required", "keywords": ["fastapi"]},
+            ],
+        }
+        assert all(value not in str(call) for value in (
+            "alex@example.com", "private-posting@example.test", "fact_py_01", "CloudTech", "acme-corp",
+        ))
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps(output)}, "finish_reason": "stop"}],
+            **({"usage": {"prompt_tokens": 50, "completion_tokens": 12}} if usage else {}),
+        })
+
+    gateway = AIGatewayService()
+    gateway.set_adapter("groq", GroqProviderAdapter(
+        config=GroqAdapterConfig(resolved_checkpoint_id="openai/gpt-oss-20b", max_tokens=512),
+        api_key="synthetic", transport=httpx.MockTransport(respond),
+    ))
+    monkeypatch.setattr(ai_router, "ai_service", gateway)
+    monkeypatch.setattr(application_preparation, "ai_service", gateway)
+    missing_consent = prep_client.post(
+        HOSTED_APPROVAL_URL, json={"job_posting_id": "post_test_01"}, headers=local_headers(),
+    )
+    assert missing_consent.status_code == 422
+    approved = prep_client.post(HOSTED_APPROVAL_URL, json=HOSTED_APPROVAL_BODY, headers=local_headers())
+    assert approved.status_code == 200, approved.text
+    assert approved.headers["Cache-Control"] == "no-store"
+    approval = approved.json()
+    assert approval["provider"] == "groq"
+    assert 0 < approval["estimated_cost_usd"] <= .001
+
+    payload = {"job_posting_id": "post_test_01", "hosted_approval_token": approval["reservation_token"]}
+    drafted = prep_client.post(url, json=payload, headers=local_headers())
+    assert drafted.status_code == expected_status, drafted.text
+    if drafted.is_success:
+        data = drafted.json()
+        assert data["generation_mode"] == "GROQ_PUBLIC_RANKING"
+        markdown = data.get("tailored_resume") or data["resume_markdown"]
+        assert "Python" in markdown and "CloudTech" not in markdown
+        assert data["cost_usd"] > 0
+        assert [gap["requirement_text"] for gap in data["evidence_gaps"]][:2] == ["FastAPI", "PostgreSQL"]
+    else:
+        assert drafted.json()["detail"] == (
+            "AI_HOSTED_INVALID_RANKING" if usage else "AI_HOSTED_PROVIDER_UNAVAILABLE"
+        )
+    again = prep_client.post(url, json=payload, headers=local_headers())
+    assert again.status_code == 403, again.text
+    assert again.json()["detail"] == "AI_HOSTED_APPROVAL_REQUIRED"
+    assert len(calls) == 1
+    with prep_client.app.state.session_factory() as session:
+        record = session.scalar(select(AiSpendApproval))
+        assert (record.settled_micros is not None) is usage
+        assert approval["reservation_token"] not in record.token_digest
+
+
+def test_hosted_draft_requires_server_observation_even_with_opt_in(prep_client, monkeypatch):
+    monkeypatch.setenv("HIRE_STEWARD_ENABLE_HOSTED_DRAFTS", "true")
+    monkeypatch.setenv("HIRE_STEWARD_GROQ_API_KEY", "synthetic")
+    response = prep_client.post(HOSTED_APPROVAL_URL, json=HOSTED_APPROVAL_BODY, headers=local_headers())
+    assert (response.status_code, response.json()["detail"]) == (409, "AI_HOSTED_POSTING_NOT_VERIFIED")
+
+
+def test_hosted_draft_rechecks_board_permission_after_spend_claim(prep_client, monkeypatch, witnessed_public_posting):
+    from backend.app.services import ai_spend
+
+    def reject_dispatch(_request):
+        pytest.fail("Revoked board must never reach the provider transport")
+
+    gateway = AIGatewayService()
+    gateway.set_adapter("groq", GroqProviderAdapter(
+        config=GroqAdapterConfig(resolved_checkpoint_id="openai/gpt-oss-20b", max_tokens=512),
+        api_key="synthetic", transport=httpx.MockTransport(reject_dispatch),
+    ))
+    monkeypatch.setattr(application_preparation, "ai_service", gateway)
+    real_claim = ai_spend.reserve
+
+    def claim_and_revoke(*args, **kwargs):
+        claimed = real_claim(*args, **kwargs)
+        monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", "ashby/OtherBoard")
+        return claimed
+
+    monkeypatch.setattr(ai_spend, "reserve", claim_and_revoke)
+    approval = prep_client.post(HOSTED_APPROVAL_URL, json=HOSTED_APPROVAL_BODY, headers=local_headers())
+    assert approval.status_code == 200, approval.text
+    response = prep_client.post("/api/v1/preparation/tailor", headers=local_headers(), json={
+        "job_posting_id": "post_test_01", "hosted_approval_token": approval.json()["reservation_token"],
+    })
+    assert (response.status_code, response.json()["detail"]) == (409, "AI_EVIDENCE_CHANGED")
+    with prep_client.app.state.session_factory() as session:
+        reserved = session.scalar(select(AiSpendApproval))
+        assert reserved.reserved_micros > 0 and reserved.settled_micros == 0
+
+
 def test_ollama_requires_persisted_facts_before_dispatch(prep_client, monkeypatch):
     with prep_client.app.state.session_factory() as session:
         for fact in session.query(CandidateFact).all():
@@ -322,6 +526,150 @@ def test_preparation_plan_flow(prep_client: TestClient) -> None:
     assert "plan_id" in data
     assert "plan_hash" in data
     assert len(data["plan_hash"]) == 64  # SHA-256
+
+
+def _freeze_export_material(prep_client: TestClient, resume: str, cover_letter: str) -> dict:
+    response = prep_client.post(
+        "/api/v1/preparation/plan",
+        json={"job_posting_id": "post_test_01", "resume_text": resume, "cover_letter_text": cover_letter},
+        headers=local_headers(),
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_docx_export_requires_local_origin_and_exact_current_review(prep_client: TestClient) -> None:
+    plan = _freeze_export_material(prep_client, "Résumé", "Cover letter")
+    endpoint = f"/api/v1/preparation/plan/{plan['plan_id']}/export.docx"
+    referer = {"referer": "http://localhost/#preparation"}
+
+    for headers in ({}, {"referer": "https://example.invalid/"}, {"origin": "http://localhost:43210"}):
+        denied = prep_client.get(endpoint, headers=headers)
+        assert denied.status_code == 403
+        assert denied.json()["detail"] == "LOCAL_SAME_ORIGIN_REQUIRED"
+
+    unreviewed = prep_client.get(endpoint, headers=referer)
+    assert unreviewed.status_code == 409
+    assert unreviewed.json()["detail"] == "USER_REVIEW_REQUIRED"
+
+    review = review_frozen_test_packet(prep_client, plan, headers=local_headers())
+    assert review.status_code == 200, review.text
+    assert prep_client.get(endpoint, headers=referer).status_code == 200
+
+    with prep_client.app.state.session_factory.begin() as session:
+        session.get(SubmissionPlanModel, plan["plan_id"]).resume_markdown = "Tampered material"
+    tampered = prep_client.get(endpoint, headers=referer)
+    assert tampered.status_code == 422
+    assert tampered.json()["detail"] == "RESUME_HASH_MISMATCH"
+
+
+def test_docx_export_round_trips_separate_reviewed_materials_without_answer_bank(prep_client: TestClient) -> None:
+    with prep_client.app.state.session_factory.begin() as session:
+        session.add(AnswerBankItem(
+            id=str(uuid4()), question="Synthetic question", answer="Private answer", reuse_consent=True,
+        ))
+    resume = "# Résumé\n\nPython & SQL <5 years>"
+    cover_letter = "Dear team,\n\nI’d welcome the opportunity."
+    plan = _freeze_export_material(prep_client, resume, cover_letter)
+    assert plan["answers"][0]["answer"] == "Private answer"
+    review = review_frozen_test_packet(prep_client, plan, headers=local_headers())
+    assert review.status_code == 200, review.text
+    endpoint = f"/api/v1/preparation/plan/{plan['plan_id']}/export.docx"
+
+    for query, filename, material in (("", "resume.docx", resume), ("?kind=cover_letter", "cover-letter.docx", cover_letter)):
+        response = prep_client.get(endpoint + query, headers={"referer": "http://localhost/#preparation"})
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"] == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        assert response.headers["content-disposition"] == f'attachment; filename="{filename}"'
+        assert response.headers["cache-control"] == "no-store"
+        assert parse_docx(response.content, filename).raw_text == material
+        with ZipFile(BytesIO(response.content)) as archive:
+            assert archive.testzip() is None
+            assert all(b'TargetMode="External"' not in archive.read(name) for name in archive.namelist() if name.endswith(".rels"))
+            assert b"Private answer" not in archive.read("word/document.xml")
+
+    with prep_client.app.state.session_factory() as session:
+        frozen = session.get(SubmissionPlanModel, plan["plan_id"])
+        application = session.get(TrackedApplication, frozen.application_id)
+        assert frozen.review_state == "USER_REVIEWED"
+        assert application.review_approval_state == "REVIEW_REQUIRED"
+        assert application.approved_submission_plan_id is None
+
+
+@pytest.mark.parametrize(("resume", "error"), [
+    ("x" * 100_001, "DOCX_MATERIAL_TOO_LARGE"),
+    ("unrepresentable\x01text", "DOCX_MATERIAL_INVALID"),
+], ids=["oversize", "invalid-xml-character"])
+def test_docx_export_rejects_unrepresentable_material(prep_client: TestClient, resume: str, error: str) -> None:
+    plan = _freeze_export_material(prep_client, resume, "Cover letter")
+    review = review_frozen_test_packet(prep_client, plan, headers=local_headers())
+    assert review.status_code == 200, review.text
+    response = prep_client.get(f"/api/v1/preparation/plan/{plan['plan_id']}/export.docx", headers=local_headers())
+    assert response.status_code == 422
+    assert response.json()["detail"] == error
+
+
+def test_pdf_export_checks_origin_review_and_integrity(prep_client: TestClient) -> None:
+    plan = _freeze_export_material(prep_client, "Résumé", "Cover letter")
+    endpoint = f"/api/v1/preparation/plan/{plan['plan_id']}/export.pdf"
+    referer = {"referer": "http://localhost/"}
+
+    denied = prep_client.get(endpoint, headers={"referer": "https://example.invalid/"})
+    assert denied.status_code == 403
+    assert denied.json()["detail"] == "LOCAL_SAME_ORIGIN_REQUIRED"
+    unreviewed = prep_client.get(endpoint, headers=referer)
+    assert unreviewed.status_code == 409
+    assert unreviewed.json()["detail"] == "USER_REVIEW_REQUIRED"
+
+    review = review_frozen_test_packet(prep_client, plan, headers=local_headers())
+    assert review.status_code == 200, review.text
+    assert prep_client.get(endpoint, headers=referer).status_code == 200
+
+    with prep_client.app.state.session_factory.begin() as session:
+        session.get(SubmissionPlanModel, plan["plan_id"]).cover_letter_markdown = "Tampered material"
+    tampered = prep_client.get(endpoint, headers=referer)
+    assert tampered.status_code == 422
+    assert tampered.json()["detail"] == "COVER_LETTER_HASH_MISMATCH"
+
+
+def test_pdf_export_paginates_and_embeds_searchable_text(prep_client: TestClient) -> None:
+    resume = "\n".join(f"Résumé — rôle {i}" for i in range(60))
+    cover_letter = "Dear team, I’d welcome the opportunity. <br/>"
+    plan = _freeze_export_material(prep_client, resume, cover_letter)
+    review = review_frozen_test_packet(prep_client, plan, headers=local_headers())
+    assert review.status_code == 200, review.text
+    endpoint = f"/api/v1/preparation/plan/{plan['plan_id']}/export.pdf"
+
+    for query, filename, pages in (("", "resume.pdf", 2), ("?kind=cover_letter", "cover-letter.pdf", 1)):
+        response = prep_client.get(endpoint + query, headers=local_headers())
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"] == "application/pdf"
+        assert response.headers["content-disposition"] == f'attachment; filename="{filename}"'
+        assert response.headers["cache-control"] == "no-store"
+        assert response.content.startswith(b"%PDF-")
+        assert response.content.rstrip().endswith(b"%%EOF")
+        assert len(re.findall(rb"/Type\s*/Page\b", response.content)) == pages
+        assert b"/FontFile2" in response.content
+        assert b"/ToUnicode" in response.content
+        assert b"/Annots" not in response.content
+
+
+@pytest.mark.parametrize(("material", "error"), [
+    ("Candidate name: \u0d2e\u0d32\u0d2f\u0d3e\u0d33\u0d02", "PDF_MATERIAL_UNSUPPORTED_GLYPH"),
+    ("unrepresentable\x01text", "PDF_MATERIAL_INVALID"),
+    ("é" * 50_001, "PDF_MATERIAL_TOO_LARGE"),
+], ids=["missing-glyph", "invalid-character", "oversize-utf8"])
+def test_pdf_export_fails_closed_without_substituting_author_text(
+    prep_client: TestClient, material: str, error: str,
+) -> None:
+    plan = _freeze_export_material(prep_client, "Résumé", material)
+    review = review_frozen_test_packet(prep_client, plan, headers=local_headers())
+    assert review.status_code == 200, review.text
+    response = prep_client.get(
+        f"/api/v1/preparation/plan/{plan['plan_id']}/export.pdf?kind=cover_letter", headers=local_headers(),
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == error
 
 
 def test_preparation_simulate_flow(prep_client: TestClient) -> None:

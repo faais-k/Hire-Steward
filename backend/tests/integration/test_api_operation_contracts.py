@@ -1,5 +1,6 @@
 """Execute shared API contracts and an isolated local workflow against the mounted app."""
 
+import base64
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -10,11 +11,14 @@ import re
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
+from backend.app.adapters.github_evidence import GitHubEvidenceClient
 from backend.app.api.dependencies import require_local_same_origin
+from backend.app.api.routes.candidate_profile import get_github_evidence_client
 from backend.app.domain.user_settings import UserSettingsError
 from backend.app.evidence_config import EvidenceSettings
 from backend.app import main
@@ -74,6 +78,15 @@ def mounted_contract_app(root, factory):
             settings.setattr(ai_routes, "vector_store", vector_index)
             settings.setattr(ai_routes, "vector_sync_service", VectorSyncService(vector_index))
             settings.setenv("LIVE_DISCOVERY_ENABLED", "false")
+            settings.setenv("HIRE_STEWARD_ENABLE_HOSTED_DRAFTS", "false")
+            settings.setenv("HIRE_STEWARD_ENABLE_GMAIL_SEND", "false")
+            settings.setenv("HIRE_STEWARD_ENABLE_LEVER_SUBMISSION", "false")
+            settings.delenv("EVIDENCE_GITHUB_REPOSITORIES", raising=False)
+            settings.delenv("HIRE_STEWARD_PROVIDER_CONFIG_FILE", raising=False)
+            for provider in ("GROQ", "GEMINI", "OPENAI", "ANTHROPIC"):
+                settings.delenv(f"HIRE_STEWARD_{provider}_API_KEY", raising=False)
+            for name in ("CLIENT_ID", "CLIENT_SECRET", "TOKEN_KEY", "TOKEN_DIR"):
+                settings.delenv(f"HIRE_STEWARD_GMAIL_{name}", raising=False)
             yield main.create_app(
                 session_factory=factory,
                 evidence_settings=EvidenceSettings(storage_root=root / "evidence"),
@@ -107,7 +120,7 @@ def assert_operation_access_guards(contract_app):
     }
     assert routes.keys() == contract.keys()
     assert Counter(method for method, _ in contract) == {
-        "GET": 38, "POST": 44, "PATCH": 7, "PUT": 2, "DELETE": 1,
+        "GET": 47, "POST": 59, "PATCH": 8, "PUT": 2, "DELETE": 1,
     }
     assert len({operation["operationId"] for operation in contract.values()}) == len(contract)
 
@@ -123,7 +136,14 @@ def assert_operation_access_guards(contract_app):
             assert (denied.status_code, denied.json()) == (403, {"detail": "LOCAL_LOOPBACK_REQUIRED"}), (method, path)
             assert denied.headers["cross-origin-resource-policy"] == "same-origin", (method, path)
             assert denied.headers["x-content-type-options"] == "nosniff", (method, path)
-            if method != "GET" or path == "/api/v1/data/export":
+            if method != "GET" or path in {
+                "/api/v1/data/export", "/api/v1/campaign/candidates/{candidate_id}/draft",
+                "/api/v1/preparation/plan/{plan_id}/export.docx",
+                "/api/v1/preparation/plan/{plan_id}/export.pdf",
+                "/api/v1/integrations/gmail/status",
+                "/api/v1/integrations/gmail/plans/{plan_id}/delivery",
+                "/api/v1/integrations/browser/plans/{plan_id}/delivery",
+            }:
                 assert has_origin_guard(route.dependant), (method, path)
                 for headers in ({}, {"Origin": "http://localhost:4100"}):
                     missing_origin = local.request(method, url, headers=headers)
@@ -162,7 +182,7 @@ def assert_operation_input_validation(contract_app):
                     method, path, parameter["name"],
                 )
                 exercised["query"] += 1
-    assert exercised == {"body": 38, "query": 11}
+    assert exercised == {"body": 48, "query": 13}
 
 
 def test_validation_error_openapi_matches_the_redacted_wire_response(contract_app):
@@ -247,6 +267,10 @@ def test_candidate_qa_reports_canonical_failure_without_storage_details(contract
     ("PUT", "/api/v1/profile", {"profile", "completeness", "full_name", "skills_flat"}, {422, 503}),
     ("POST", "/api/v1/profile/completeness", {"score", "percentage", "missing_elements"}, {422}),
     ("POST", "/api/v1/profile/parse-document", {"sections", "original_sha256"}, {400, 413, 422, 503}),
+    ("GET", "/api/v1/profile/evidence/github/repositories", {"repositories"}, set()),
+    ("POST", "/api/v1/profile/evidence/github/preview", {"document_version_id", "raw_text", "original_sha256"}, {403, 404, 422, 502}),
+    ("POST", "/api/v1/profile/evidence/github/import", {"document_version_id", "metadata"}, {403, 404, 409, 422, 502, 503}),
+    ("POST", "/api/v1/profile/evidence/review", {"facts"}, {404, 409, 422, 503}),
     ("POST", "/api/v1/profile/map-fact", {"fact_id", "provenance_id", "document_version_id"}, {404, 409, 422, 503}),
 ])
 def test_core_openapi_describes_success_fields_and_business_errors(contract_app, method, path, fields, errors):
@@ -431,6 +455,8 @@ def exercise_settings_and_sources(probe):
     assert updated["is_enabled"] is False
     assert updated in call("GET", "/sources/{source_name}/subscriptions", path_params=source)
     call("POST", "/sources/{source_name}/sync", 409, path_params=source, detail="LIVE_DISCOVERY_DISABLED")
+    call("POST", "/sources/greenhouse/postings/{posting_id}/application-questions", 409,
+         path_params={"posting_id": ABSENT_ID}, detail="LIVE_DISCOVERY_DISABLED")
 
 
 def exercise_candidate_evidence(probe):
@@ -497,6 +523,52 @@ def exercise_candidate_evidence(probe):
     })
     assert mapped["provenance_id"]
     assert call("GET", "/facts/{fact_id}", path_params={"fact_id": mapped["fact_id"]})["value"] == {"name": "Python"}
+    exercise_github_evidence_and_bulk_review(probe)
+
+
+def exercise_github_evidence_and_bulk_review(probe):
+    call = probe.call
+    github = "/profile/evidence/github"
+    repo = "FixtureOwner/ContractPortfolio"
+    repo_payload = {"repository": repo}
+    assert call("GET", f"{github}/repositories") == {"repositories": []}
+    call("POST", f"{github}/preview", 403, json=repo_payload, detail="GITHUB_REPOSITORY_NOT_ALLOWED")
+    sha = "f" * 40
+    readme = b"# Project\nBuilt a synthetic test service.\n"
+    responses = {
+        f"/repos/{repo}": {"private": False, "visibility": "public", "full_name": repo},
+        f"/repos/{repo}/commits": [{"sha": sha}],
+        f"/repos/{repo}/readme": {"path": "README.md", "type": "file", "size": len(readme),
+                                 "content": base64.b64encode(readme).decode(), "encoding": "base64"},
+    }
+
+    def public_fixture(request):
+        assert request.url.host == "api.github.com"
+        return httpx.Response(200, json=responses[request.url.path])
+
+    with pytest.MonkeyPatch.context() as config:
+        config.setenv("EVIDENCE_GITHUB_REPOSITORIES", repo)
+        config.setitem(probe.client.app.dependency_overrides, get_github_evidence_client,
+                       lambda: GitHubEvidenceClient(transport=httpx.MockTransport(public_fixture)))
+        assert call("GET", f"{github}/repositories") == {"repositories": [repo]}
+        preview = call("POST", f"{github}/preview", json=repo_payload)
+        assert preview["document_version_id"] is None
+        origin = preview["metadata"]["github_source"]
+        assert origin["commit_sha"] == sha
+        approval = {**repo_payload, "commit_sha": sha, "original_sha256": preview["original_sha256"], "approved": True}
+        call("POST", f"{github}/import", 422, json={**approval, "approved": False}, detail="GITHUB_SOURCE_APPROVAL_REQUIRED")
+        saved = call("POST", f"{github}/import", json=approval)
+        assert saved["metadata"]["github_source"] == origin
+
+    suggestion = next(section for section in saved["sections"] if section["suggested_fact_type"] == "PROJECT")
+    selection = {key: saved[key] for key in ("document_id", "document_version_id", "original_sha256")}
+    selection.update(byte_start=suggestion["byte_start"], byte_end=suggestion["byte_end"])
+    review_path = "/profile/evidence/review"
+    call("POST", review_path, 409, json={"selections": [{**selection, "original_sha256": "0" * 64}]},
+         detail="EVIDENCE_PREVIEW_CHANGED")
+    result = call("POST", review_path, json={"selections": [selection]})
+    assert result["facts"][0]["verification_state"] == "UNREVIEWED"
+    assert call("POST", review_path, json={"selections": [selection]}) == result
 
 
 def exercise_jobs_and_applications(probe):
@@ -505,8 +577,8 @@ def exercise_jobs_and_applications(probe):
     jobs = call("GET", "/jobs")["items"]
     posting_id, other_id = (job["id"] for job in jobs[:2])
     with probe.client.app.state.session_factory.begin() as session:
-        seed_trusted_compensation(session, posting_id)
-        seed_trusted_compensation(session, other_id)
+        seed_trusted_compensation(session, posting_id, amount=480_000)
+        seed_trusted_compensation(session, other_id, amount=480_000)
     posting_path = {"posting_id": posting_id}
     manual = {"title": "Contract Backend Engineer", "description": "Maintain a synthetic Python API and database."}
     intake = call("POST", "/jobs/intake", 201, json=manual)
@@ -551,6 +623,16 @@ def exercise_jobs_and_applications(probe):
     plan_path = {**app, "plan_id": plan["plan_id"]}
     assert call("POST", "/preparation/plan/{plan_id}/review", path_params={"plan_id": plan["plan_id"]},
                 json={"packet_sha256": plan["packet_sha256"]})["approval_state"] == "REVIEW_REQUIRED"
+    reviewed_docx = call(
+        "GET", "/preparation/plan/{plan_id}/export.docx", path_params={"plan_id": plan["plan_id"]},
+        media="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+    assert reviewed_docx.startswith(b"PK\x03\x04")
+    reviewed_pdf = call(
+        "GET", "/preparation/plan/{plan_id}/export.pdf", path_params={"plan_id": plan["plan_id"]},
+        params={"kind": "cover_letter"}, media="application/pdf",
+    )
+    assert reviewed_pdf.startswith(b"%PDF-")
     call("POST", "/applications/{application_id}/plans/{plan_id}/approve", path_params=plan_path)
     simulation_path = "/applications/{application_id}/simulate-submission"
     simulated = call("POST", simulation_path, path_params=app, json={"mode": "SUCCESS"})
@@ -624,10 +706,17 @@ def exercise_ai_answers_and_interview(probe):
 
     assert "offline_mock" in call("GET", "/ai/status")["supported_providers"]
     assert any(provider["provider_id"] == "offline_mock" for provider in call("GET", "/ai/providers"))
+    assert call("POST", "/ai/providers/check", json={"provider": "groq", "confirm_connection_check": True}) == {
+        "provider": "groq", "connection_status": "NOT_CONFIGURED",
+    }
     approved = call("POST", "/ai/approve-spend", json={
         "task": "synthetic_contract", "provider": "offline_mock", "estimated_cost_usd": 0,
     })
     assert approved["approved"] is True and approved["reservation_token"].startswith("spend_tok_")
+    hosted = call("POST", "/ai/approve-hosted-draft", 403, json={
+        "job_posting_id": "synthetic-missing-posting", "consent_version": "groq-public-requirements-v1",
+    })
+    assert hosted["detail"] == "AI_HOSTED_DRAFTS_DISABLED"
     rebuilt = call("POST", "/ai/vector/rebuild")
     assert rebuilt["indexed_facts"] >= 1
     assert call("GET", "/ai/vector/status")["vector_count"] == rebuilt["indexed_facts"]
@@ -686,6 +775,43 @@ def test_every_operation_has_local_wire_evidence(contract_app):
     assert_all_operation_outcomes(contract_app)
 
 
+def exercise_campaign(probe):
+    call = probe.call
+    campaign = call("GET", "/campaign")
+    assert campaign["enabled"] is False
+    call("POST", "/campaign/runs", 409, detail="CAMPAIGN_DISABLED")
+    settings = call("PATCH", "/campaign", json={"expected_revision": campaign["revision"], "enabled": True})
+    assert settings["enabled"] is True
+    assert call("GET", "/campaign")["revision"] == settings["revision"]
+    first = call("POST", "/campaign/runs", 202)
+    second = call("POST", "/campaign/runs", 202)
+    assert first["created"] is True and second == {"task_id": first["task_id"], "created": False}
+    call("GET", "/campaign/candidates/{candidate_id}/draft", 404, path_params={"candidate_id": ABSENT_ID}, detail="CAMPAIGN_DRAFT_NOT_FOUND")
+    call("PATCH", "/campaign", json={"expected_revision": settings["revision"], "enabled": False})
+    assert call("GET", "/integrations/gmail/status") == {
+        "state": "not_configured", "error": None, "send_available": False,
+    }
+    for action in ("connect", "revoke"):
+        call("POST", f"/integrations/gmail/{action}", 503, detail="GMAIL_NOT_CONFIGURED")
+    plan = {"plan_id": ABSENT_ID}
+    base = "/integrations/gmail/plans/{plan_id}"
+    assert call("GET", base + "/delivery", path_params=plan) == {"delivery": None}
+    call("POST", base + "/review", 403, path_params=plan, detail="GMAIL_SEND_DISABLED",
+         json={"recipient": "hiring@example.test"})
+    call("POST", base + "/send", 403, path_params=plan, detail="GMAIL_SEND_DISABLED",
+         json={"recipient": "hiring@example.test", "confirm_send": True, "message_sha256": "0" * 64})
+    lever = "/integrations/lever/plans/{plan_id}"
+    assert call("GET", lever + "/delivery", path_params=plan) == {"configured": False, "delivery": None}
+    call("POST", lever + "/review", 403, path_params=plan, detail="LEVER_SUBMISSION_DISABLED")
+    call("POST", lever + "/send", 403, path_params=plan, detail="LEVER_SUBMISSION_DISABLED",
+         json={"confirm_send": True, "submission_sha256": "0" * 64})
+    browser = "/integrations/browser/plans/{plan_id}"
+    assert call("GET", browser + "/delivery", path_params=plan) == {"configured": False, "delivery": None}
+    call("POST", browser + "/review", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED")
+    call("POST", browser + "/send", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED",
+         json={"confirm_send": True, "review_token": "1." + "0" * 64 + "." + "0" * 64})
+
+
 def assert_all_operation_outcomes(contract_app):
     with TestClient(contract_app, base_url="http://localhost") as client:
         probe = WireProbe(client)
@@ -694,12 +820,24 @@ def assert_all_operation_outcomes(contract_app):
         exercise_jobs_and_applications(probe)
         exercise_settings_and_sources(probe)
         exercise_ai_answers_and_interview(probe)
+        exercise_campaign(probe)
         exercise_portability(probe)
     assert probe.statuses.keys() == operations(contract_app).keys()
     assert {key for key, outcomes in probe.statuses.items() if not any(code < 400 for code in outcomes)} == {
+        ("GET", "/api/v1/campaign/candidates/{candidate_id}/draft"),
+        ("POST", "/api/v1/integrations/gmail/connect"),
+        ("POST", "/api/v1/integrations/gmail/revoke"),
+        ("POST", "/api/v1/integrations/gmail/plans/{plan_id}/review"),
+        ("POST", "/api/v1/integrations/gmail/plans/{plan_id}/send"),
+        ("POST", "/api/v1/integrations/lever/plans/{plan_id}/review"),
+        ("POST", "/api/v1/integrations/lever/plans/{plan_id}/send"),
+        ("POST", "/api/v1/integrations/browser/plans/{plan_id}/review"),
+        ("POST", "/api/v1/integrations/browser/plans/{plan_id}/send"),
+        ("POST", "/api/v1/ai/approve-hosted-draft"),
         ("POST", "/api/v1/system/worker/pause"),
         ("POST", "/api/v1/system/worker/resume"),
         ("POST", "/api/v1/sources/{source_name}/sync"),
+        ("POST", "/api/v1/sources/greenhouse/postings/{posting_id}/application-questions"),
     }
 
 

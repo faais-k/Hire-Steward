@@ -16,8 +16,24 @@ from backend.app.db.test_target import LOOPBACK_HOSTS, POSTGRES_E2E_DATABASE, PO
 from backend.app.domain.compensation_provenance import capture_ashby_compensation, hosted_posting_id
 
 
+def seed_matching_posting_descriptions(session: Session, *postings: JobPosting) -> None:
+    for posting in postings:
+        snapshot = session.scalar(select(JobPostingSnapshot).where(
+            JobPostingSnapshot.posting_id == posting.id,
+            JobPostingSnapshot.source_raw_hash == posting.current_raw_hash,
+        ))
+        if snapshot is None:
+            session.add(JobPostingSnapshot(
+                id=str(uuid4()), posting_id=posting.id, subscription_id=posting.subscription_id,
+                run_id=posting.last_seen_run_id, source_raw_hash=posting.current_raw_hash, title="AI Engineer",
+                workplace_type="remote", description_plain="Build and test reliable AI backend services.",
+            ))
+        else:
+            snapshot.description_plain = "Build and test reliable AI backend services."
+
+
 def seed_trusted_compensation(
-    session: Session, posting_id: str, *, amount: int = 250_000,
+    session: Session, posting_id: str, *, amount: int = 360_000,
 ) -> JobPostingSnapshot:
     """Attach synthetic evidence to an existing test posting, without changing its internal ID."""
     bind = session.get_bind()
@@ -52,14 +68,17 @@ def seed_trusted_compensation(
     subscription.source_name = "ashby"
     subscription.is_enabled = True
     board = subscription.employer_handle
-    if hosted_posting_id(board, snapshot.canonical_url) != posting.posting_id:
+    canonical_matches = hosted_posting_id(board, snapshot.canonical_url) == posting.posting_id
+    if not canonical_matches:
         posting.posting_id = str(uuid5(NAMESPACE_URL, f"trusted-compensation-test:{posting.id}"))
+    if not canonical_matches or not snapshot.workplace_type:
         url = f"https://jobs.ashbyhq.com/{board}/{posting.posting_id}"
-        content_hash = sha256(f"synthetic-ashby:{posting.current_raw_hash}:{url}".encode()).hexdigest()
+        workplace = snapshot.workplace_type or "remote"
+        content_hash = sha256(f"synthetic-ashby:{posting.current_raw_hash}:{url}:{workplace}".encode()).hexdigest()
         columns = {column.name: getattr(snapshot, column.name) for column in JobPostingSnapshot.__table__.columns}
         columns.update(
             id=str(uuid4()), source_raw_hash=content_hash, captured_at=now,
-            canonical_url=url, apply_url=f"{url}/application",
+            canonical_url=url, apply_url=f"{url}/application", workplace_type=workplace,
         )
         snapshot = JobPostingSnapshot(**columns)
         session.add(snapshot)

@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from backend.app.domain.hosted_drafting import MAX_COMPLETION_TOKENS, MODEL, ORIGIN, RESPONSE_FORMAT, TASK_PREFIX
 from backend.app.evaluation.adapters import BaseProviderAdapter, ModelInferenceResponse
 from backend.app.evaluation.anthropic_adapter import format_evaluation_prompt
 from backend.app.evaluation.blinded_serializer import BlindedCasePayload
@@ -333,6 +334,13 @@ class GroqProviderAdapter(BaseProviderAdapter):
             "max_tokens": self.config.max_tokens,
             "response_format": {"type": "json_object"},
         }
+        if task_name.startswith(TASK_PREFIX):
+            if (base, self.config.resolved_checkpoint_id, self.config.max_tokens) != (ORIGIN, MODEL, MAX_COMPLETION_TOKENS):
+                raise RuntimeError("Unsupported public ranking configuration.")
+            request_body.pop("max_tokens")
+            request_body["max_completion_tokens"] = MAX_COMPLETION_TOKENS
+            request_body["response_format"] = RESPONSE_FORMAT
+            request_body["reasoning_effort"] = "low"
 
         start_time = time.perf_counter()
         with httpx.Client(

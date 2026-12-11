@@ -83,6 +83,7 @@ from backend.app.services.user_settings import (
     update_user_settings,
 )
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
+from backend.tests.trusted_compensation_fixtures import seed_matching_posting_descriptions
 
 
 @pytest.fixture
@@ -513,7 +514,7 @@ def test_job_snapshot_unpaid_keyword_markers(db_session: Session, snapshot_title
         run_id="r1",
         title=snapshot_title,
         description_plain=snapshot_desc,
-        source_raw_hash="s"*64,
+        source_raw_hash=posting.current_raw_hash,
         captured_at=datetime.now(timezone.utc),
     )
     db_session.add_all([sub, posting, snapshot])
@@ -594,6 +595,7 @@ def test_model_fit_score_cannot_override_blocked_eligibility(db_session: Session
         explanation="Salary below threshold.",
     )
     db_session.add_all([sub, posting, assessment])
+    seed_matching_posting_descriptions(db_session, posting)
     db_session.commit()
 
     # Simulate perfect match score
@@ -678,6 +680,7 @@ def test_cooldown_exact_30_day_boundary_precision(db_session: Session):
     - At 30 days 00h 00m 01s (2,592,001s ago) -> ELIGIBLE
     - In future (+1h) -> BLOCKED
     """
+    update_user_settings(db_session, {"same_company_cooldown_days": 30})
     now = datetime(2026, 11, 15, 12, 0, 0, tzinfo=timezone.utc)
     sub = EmployerSubscription(
         id="sub-precise", source_name="lever", employer_handle="precisecorp", display_name="PreciseCorp", is_enabled=True
@@ -689,6 +692,7 @@ def test_cooldown_exact_30_day_boundary_precision(db_session: Session):
         id="j-prior", subscription_id="sub-precise", posting_id="p-prio", current_raw_hash="p"*64, last_seen_run_id="r1"
     )
     db_session.add_all([sub, p_current, p_prior])
+    seed_matching_posting_descriptions(db_session, p_current, p_prior)
     db_session.commit()
 
     # Prior application placeholder
@@ -757,6 +761,7 @@ def test_cooldown_same_employer_casing_variations(db_session: Session):
     p1 = JobPosting(id="j-acme-1", subscription_id="sub-acme-lever", posting_id="p1", current_raw_hash="1"*64, last_seen_run_id="r1")
     p2 = JobPosting(id="j-acme-2", subscription_id="sub-acme-gh", posting_id="p2", current_raw_hash="2"*64, last_seen_run_id="r1")
     db_session.add_all([p1, p2])
+    seed_matching_posting_descriptions(db_session, p1, p2)
 
     prior_app = TrackedApplication(
         id="app-acme-prior",
@@ -807,6 +812,7 @@ def test_in_flight_application_attempt_statuses(db_session: Session):
         status="SUBMITTING",
     )
     db_session.add_all([sub, p1, p2, app, plan, attempt])
+    seed_matching_posting_descriptions(db_session, p1, p2)
     db_session.commit()
 
     # 1. SUBMITTING -> BLOCKED with ACTIVE_IN_FLIGHT_SUBMISSION
@@ -859,6 +865,7 @@ def test_cooldown_active_vs_terminal_application_statuses(db_session: Session, s
         created_at=now - timedelta(days=5),
     )
     db_session.add_all([sub, p1, p2, app])
+    seed_matching_posting_descriptions(db_session, p1, p2)
     db_session.commit()
 
     res = evaluate_same_company_cooldown(db_session, p2, as_of=now)

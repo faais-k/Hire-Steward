@@ -6,11 +6,13 @@ from pathlib import PurePath
 from typing import Any, TypedDict
 from uuid import uuid4
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Row, func, select
+from sqlalchemy.orm import Session, aliased
 
+from backend.app.adapters.github_evidence import canonical_github_source
 from backend.app.adapters.storage import EvidenceStorage, StagedContent
 from backend.app.db.models import (
+    AuditEvent,
     CandidateDocument,
     CandidateDocumentBlob,
     CandidateDocumentVersion,
@@ -21,13 +23,21 @@ from backend.app.db.models import (
 )
 from backend.app.domain.candidate_evidence import (
     CandidateEvidenceError,
+    DeclaredEvidenceSource,
     DocumentState,
     FactVerificationState,
+    GITHUB_EVIDENCE_IMPORT_EVENT,
+    GitHubEvidenceSource,
     ReservationState,
     canonical_json_and_hash,
 )
 from backend.app.evidence_config import EvidenceSettings
+from backend.app.services.audit import record_audit_event
 from backend.app.services.document_parser import DocumentParserError, parse_document_file
+
+
+_SOURCE_DECLARATION_EVENT = "EVIDENCE_SOURCE_DECLARED"
+_SOURCE_DECLARATION_ENTITY = "DOCUMENT_VERSION"
 
 
 @dataclass(frozen=True)
@@ -82,6 +92,79 @@ def list_document_versions(session: Session, document_id: str) -> list[Candidate
     )
 
 
+def _source_declaration(session: Session, version_id: str) -> dict[str, Any]:
+    payload = session.scalar(
+        select(AuditEvent.payload_json)
+        .where(
+            AuditEvent.event_type == _SOURCE_DECLARATION_EVENT,
+            AuditEvent.entity_type == _SOURCE_DECLARATION_ENTITY,
+            AuditEvent.entity_id == version_id,
+        )
+        .order_by(AuditEvent.created_at, AuditEvent.id)
+        .limit(1)
+    )
+    return payload if isinstance(payload, dict) else {}
+
+
+def declared_evidence_source(session: Session, version_id: str) -> DeclaredEvidenceSource | None:
+    try:
+        return DeclaredEvidenceSource(_source_declaration(session, version_id).get("declared_source_classification"))
+    except ValueError:
+        return None
+
+
+def github_evidence_source(session: Session, version_id: str, *, commit_sha: str | None = None) -> GitHubEvidenceSource | None:
+    query = select(AuditEvent.payload_json).join(
+            CandidateDocumentVersion, CandidateDocumentVersion.id == AuditEvent.entity_id,
+    ).where(*_github_witness_conditions(), AuditEvent.entity_id == version_id)
+    if commit_sha is not None:
+        query = query.where(AuditEvent.payload_json["github_source"]["commit_sha"].as_string() == commit_sha)
+    payload = session.scalar(query.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc()).limit(1))
+    source = payload.get("github_source") if isinstance(payload, dict) else None
+    if isinstance(source, dict) and all(isinstance(source.get(key), str) for key in GitHubEvidenceSource.__required_keys__):
+        canonical = canonical_github_source(source["repository"], source["commit_sha"], source["path"])
+        if source == canonical:
+            return canonical
+    return None
+
+
+def _github_witness_conditions():
+    return (
+        AuditEvent.event_type == GITHUB_EVIDENCE_IMPORT_EVENT,
+        AuditEvent.entity_type == _SOURCE_DECLARATION_ENTITY,
+        AuditEvent.payload_json["original_sha256"].as_string() == CandidateDocumentVersion.blob_hash,
+        AuditEvent.payload_json["document_id"].as_string() == CandidateDocumentVersion.document_id,
+    )
+
+
+def _current_github_version(session: Session, source: GitHubEvidenceSource) -> Row[tuple[CandidateDocumentVersion, str]] | None:
+    witness_source = AuditEvent.payload_json["github_source"]
+    commit = witness_source["commit_sha"].as_string()
+    versions = (
+        select(CandidateDocumentVersion, commit)
+        .join(CandidateDocument)
+        .join(AuditEvent, AuditEvent.entity_id == CandidateDocumentVersion.id)
+        .where(
+            *_github_witness_conditions(),
+            CandidateDocument.state == DocumentState.ACTIVE.value,
+            func.lower(witness_source["repository"].as_string()) == source["repository"].lower(),
+            witness_source["path"].as_string() == source["path"],
+        )
+        .order_by((commit == source["commit_sha"]).desc(), CandidateDocumentVersion.version_number.desc())
+        .limit(1)
+        .with_for_update(of=CandidateDocument)
+    )
+    return session.execute(versions).first()
+
+
+def _record_github_witness(session: Session, version: CandidateDocumentVersion, source: GitHubEvidenceSource) -> None:
+    if record_audit_event(
+        session, GITHUB_EVIDENCE_IMPORT_EVENT, _SOURCE_DECLARATION_ENTITY, version.id,
+        {"github_source": source, "original_sha256": version.blob_hash, "document_id": version.document_id},
+    ) is None:
+        raise CandidateEvidenceError("EVIDENCE_STORAGE_UNAVAILABLE", 503)
+
+
 def retire_document(session: Session, document_id: str) -> CandidateDocument:
     with _transaction_context(session):
         document = session.scalar(
@@ -102,7 +185,7 @@ def reserve_upload(
 
 
 def reserve_document_artifacts(
-    session: Session, document_id: str, storage: EvidenceStorage, settings: EvidenceSettings,
+    session: Session, document_id: str | None, storage: EvidenceStorage, settings: EvidenceSettings,
     sizes: list[int],
 ) -> list[CandidateEvidenceStorageReservation]:
     """One upload slot covers all artifacts; each file has a durable reservation."""
@@ -120,13 +203,12 @@ def reserve_document_artifacts(
         ]
         with _transaction_context(session):
             usage = _locked_usage(session)
-            document = session.scalar(
-                select(CandidateDocument).where(CandidateDocument.id == document_id).with_for_update()
-            )
-            if document is None:
-                raise CandidateEvidenceError("DOCUMENT_NOT_FOUND", 404)
-            if document.state != DocumentState.ACTIVE.value:
-                raise CandidateEvidenceError("DOCUMENT_RETIRED", 409)
+            if document_id is not None:
+                document = session.get(CandidateDocument, document_id, with_for_update=True)
+                if document is None:
+                    raise CandidateEvidenceError("DOCUMENT_NOT_FOUND", 404)
+                if document.state != DocumentState.ACTIVE.value:
+                    raise CandidateEvidenceError("DOCUMENT_RETIRED", 409)
             if usage.committed_bytes + usage.reserved_bytes + sum(sizes) > settings.max_total_bytes:
                 raise CandidateEvidenceError("EVIDENCE_STORAGE_UNAVAILABLE", 503)
             usage.reserved_bytes += sum(sizes)
@@ -178,7 +260,7 @@ def mark_reservation_ready(
 
 def finalize_document_version(
     session: Session,
-    document_id: str,
+    document_id: str | None,
     reservation_id: str,
     staged: StagedContent,
     storage: EvidenceStorage,
@@ -187,6 +269,10 @@ def finalize_document_version(
     text_staged: StagedContent | None = None,
     extraction_status: str = "NOT_REQUESTED",
     extractor_version: str | None = None,
+    declared_source: DeclaredEvidenceSource | None = None,
+    *,
+    new_document_name: str | None = None,
+    github_source: GitHubEvidenceSource | None = None,
 ) -> FinalizedVersion:
     try:
         with _transaction_context(session):
@@ -196,13 +282,16 @@ def finalize_document_version(
                 .where(CandidateEvidenceStorageReservation.id == reservation_id)
                 .with_for_update()
             )
-            document = session.scalar(
-                select(CandidateDocument).where(CandidateDocument.id == document_id).with_for_update()
-            )
-            if reservation is None or document is None:
+            if reservation is None:
                 raise CandidateEvidenceError("EVIDENCE_STORAGE_INTEGRITY_ERROR", 503)
-            if document.state != DocumentState.ACTIVE.value:
-                raise CandidateEvidenceError("DOCUMENT_RETIRED", 409)
+            if document_id is not None:
+                document = session.get(CandidateDocument, document_id, with_for_update=True)
+                if document is None:
+                    raise CandidateEvidenceError("EVIDENCE_STORAGE_INTEGRITY_ERROR", 503)
+                if document.state != DocumentState.ACTIVE.value:
+                    raise CandidateEvidenceError("DOCUMENT_RETIRED", 409)
+            elif not new_document_name:
+                raise CandidateEvidenceError("EVIDENCE_STORAGE_INTEGRITY_ERROR", 503)
             if (
                 reservation.state != ReservationState.READY_TO_PLACE.value
                 or reservation.temp_key != staged.temp_key
@@ -226,12 +315,37 @@ def finalize_document_version(
                     raise CandidateEvidenceError("EVIDENCE_STORAGE_INTEGRITY_ERROR", 503)
                 usage.reserved_bytes -= text_reservation.reserved_bytes
                 session.delete(text_reservation)
-            existing = session.scalar(
-                select(CandidateDocumentVersion).where(
-                    CandidateDocumentVersion.document_id == document_id,
-                    CandidateDocumentVersion.blob_hash == staged.content_hash,
+            matching_versions = select(CandidateDocumentVersion).where(CandidateDocumentVersion.blob_hash == staged.content_hash)
+            if declared_source is None:
+                existing = session.scalar(matching_versions.where(CandidateDocumentVersion.document_id == document_id))
+            else:
+                # The usage lock serializes finalization. An earlier preview or lost response
+                # must not create a second active source for the same original bytes.
+                existing = session.scalar(
+                    matching_versions.join(CandidateDocument)
+                    .where(CandidateDocument.state == DocumentState.ACTIVE.value)
+                    .order_by(CandidateDocumentVersion.ingested_at, CandidateDocumentVersion.id)
+                    .limit(1)
+                    .with_for_update(of=CandidateDocument)
                 )
-            )
+            github_existing = False
+            if github_source is not None:
+                current = _current_github_version(session, github_source)
+                if current is not None:
+                    version, commit = current
+                    document_id = version.document_id
+                    if commit == github_source["commit_sha"]:
+                        if version.blob_hash != staged.content_hash or github_evidence_source(
+                            session, version.id, commit_sha=commit,
+                        ) != github_source:
+                            raise CandidateEvidenceError("GITHUB_PREVIEW_CHANGED", 409)
+                        existing = version
+                    elif existing is not None and existing.document_id == document_id:
+                        if existing.id == version.id:
+                            github_existing = github_evidence_source(session, existing.id) is not None
+                        else:
+                            # Reverting content is still a new source revision. Deduplicate the blob, not the version.
+                            existing = None
             blob = session.get(CandidateDocumentBlob, staged.content_hash)
             if existing is not None:
                 if text_staged is not None and not storage.remove(text_staged.temp_key):
@@ -249,16 +363,12 @@ def finalize_document_version(
                 usage.reserved_bytes -= reservation.reserved_bytes
                 usage.version += 1
                 session.delete(reservation)
+                if github_existing and github_source is not None:
+                    _record_github_witness(session, existing, github_source)
                 return FinalizedVersion(existing, created=False)
             if blob is None:
-                other_reservation = session.scalar(
-                    select(CandidateEvidenceStorageReservation).where(
-                        CandidateEvidenceStorageReservation.id != reservation.id,
-                        CandidateEvidenceStorageReservation.final_key == staged.final_key,
-                    )
-                )
-                if other_reservation is not None:
-                    raise CandidateEvidenceError("EVIDENCE_STORAGE_PENDING_RECONCILIATION", 503)
+                # The usage lock selects one publisher. Only a file left without a
+                # committed blob row needs reconciliation before another attempt.
                 created_file = storage.place(staged)
                 if not created_file:
                     raise CandidateEvidenceError("EVIDENCE_STORAGE_PENDING_RECONCILIATION", 503)
@@ -300,6 +410,9 @@ def finalize_document_version(
                         raise CandidateEvidenceError("EVIDENCE_STORAGE_PENDING_RECONCILIATION", 503)
                 text_blob_hash = text_staged.content_hash
 
+            if document_id is None:
+                assert new_document_name is not None
+                document_id = create_document(session, display_name=new_document_name).id
             version_number = (
                 session.scalar(
                     select(func.max(CandidateDocumentVersion.version_number)).where(
@@ -322,14 +435,21 @@ def finalize_document_version(
             usage.version += 1
             session.add(version)
             session.delete(reservation)
+            if declared_source is not None:
+                declaration: dict[str, object] = {"declared_source_classification": declared_source.value}
+                if record_audit_event(session, _SOURCE_DECLARATION_EVENT, _SOURCE_DECLARATION_ENTITY, version.id, declaration) is None:
+                    raise CandidateEvidenceError("EVIDENCE_STORAGE_UNAVAILABLE", 503)
+            if github_source is not None:
+                _record_github_witness(session, version, github_source)
             return FinalizedVersion(version, created=True)
     finally:
         storage.release_upload_slot()
-def create_fact(session: Session, fact_type: str, value: dict[str, object]) -> CandidateFact:
-    canonical_value, value_hash = canonical_json_and_hash(value)
-    del canonical_value
+
+
+def create_fact(session: Session, fact_type: str, value: dict[str, object], *, fact_id: str | None = None) -> CandidateFact:
+    _, value_hash = canonical_json_and_hash(value)
     fact = CandidateFact(
-        id=str(uuid4()),
+        id=fact_id or str(uuid4()),
         fact_type=fact_type,
         value_json=value,
         value_hash=value_hash,
@@ -354,15 +474,24 @@ def list_facts(session: Session) -> list[CandidateFact]:
 def _active_fact_sources(session: Session, fact_ids: list[str], *, lock: bool) -> list[CandidateFactEvidence]:
     if not fact_ids:
         return []
+    if lock:
+        linked_documents = select(CandidateDocumentVersion.document_id).join(CandidateFactEvidence).where(
+            CandidateFactEvidence.fact_id.in_(fact_ids),
+        )
+        session.execute(select(CandidateDocument.id).where(CandidateDocument.id.in_(linked_documents))
+                        .order_by(CandidateDocument.id).with_for_update(read=True)).all()
+    newer = aliased(CandidateDocumentVersion)
+    newer_version = select(newer.id).where(
+        newer.document_id == CandidateDocumentVersion.document_id,
+        newer.version_number > CandidateDocumentVersion.version_number,
+    ).exists()
     query = (
         select(CandidateFactEvidence)
         .join(CandidateDocumentVersion, CandidateDocumentVersion.id == CandidateFactEvidence.document_version_id)
         .join(CandidateDocument, CandidateDocument.id == CandidateDocumentVersion.document_id)
-        .where(CandidateFactEvidence.fact_id.in_(fact_ids), CandidateDocument.state == DocumentState.ACTIVE.value)
+        .where(CandidateFactEvidence.fact_id.in_(fact_ids), CandidateDocument.state == DocumentState.ACTIVE.value, ~newer_version)
         .order_by(CandidateDocument.id)
     )
-    if lock:
-        query = query.with_for_update(read=True, of=CandidateDocument)
     return list(session.scalars(query))
 
 

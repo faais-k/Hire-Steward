@@ -16,10 +16,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.adapters.source_registry import (
+    BOARD_NOT_ALLOWED,
     SourceDisabledError,
     is_live_discovery_enabled,
+    is_public_board_authorized,
     list_registered_sources,
     open_public_source,
+    require_public_board_authorization,
 )
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
@@ -48,6 +51,7 @@ STATIC_SOURCE_CATALOG = {
         "rate_limit": 10,
         "poll_interval": 43200,
         "notes": "Public read-only posting endpoint for Lever-hosted employers.",
+        "supported_actions": ["PUBLIC_READ", "AUTHORIZED_API_SUBMIT"],
     },
     "greenhouse": {
         "display_name": "Greenhouse Job Board API",
@@ -55,6 +59,7 @@ STATIC_SOURCE_CATALOG = {
         "rate_limit": 10,
         "poll_interval": 43200,
         "notes": "Public read-only board API for Greenhouse-hosted employers.",
+        "supported_actions": ["PUBLIC_READ", "PUBLIC_FORM_PREVIEW", "MANUAL_ONLY"],
     },
     "ashby": {
         "display_name": "Ashby Job Board API",
@@ -62,6 +67,7 @@ STATIC_SOURCE_CATALOG = {
         "rate_limit": 10,
         "poll_interval": 43200,
         "notes": "Public read-only board API for Ashby-hosted employers.",
+        "supported_actions": ["PUBLIC_READ", "MANUAL_ONLY"],
     },
     "manual": {
         "display_name": "Direct Candidate Intake",
@@ -69,6 +75,7 @@ STATIC_SOURCE_CATALOG = {
         "rate_limit": 60,
         "poll_interval": 60,
         "notes": "Manual posting ingestion via web UI or API payload.",
+        "supported_actions": ["MANUAL_ONLY"],
     },
     "fixtures": {
         "display_name": "Offline Benchmark Fixtures",
@@ -76,6 +83,7 @@ STATIC_SOURCE_CATALOG = {
         "rate_limit": 120,
         "poll_interval": 60,
         "notes": "Synthetic and offline calibration test job postings.",
+        "supported_actions": ["UNSUPPORTED"],
     },
 }
 
@@ -103,6 +111,7 @@ class SubscriptionResponse(BaseModel):
     employer_handle: str
     display_name: str | None
     is_enabled: bool
+    live_board_allowed: bool
     last_successful_run_at: datetime | None
     circuit_breaker_reason: str | None
 
@@ -119,6 +128,7 @@ class SourceResponse(TypedDict):
     terms_review_reference: str | None
     live_fetching_enabled: bool
     notes: str
+    supported_actions: list[Literal["PUBLIC_READ", "PUBLIC_FORM_PREVIEW", "AUTHORIZED_API_SUBMIT", "MANUAL_ONLY", "UNSUPPORTED"]]
 
 
 class SourceSyncResponse(TypedDict):
@@ -168,6 +178,7 @@ def _serialize_source(source_name: str, source: JobSource | None) -> SourceRespo
             and _fresh_review(source) and is_live_discovery_enabled()
         ),
         "notes": meta["notes"],
+        "supported_actions": meta["supported_actions"],
     }
 
 
@@ -215,6 +226,7 @@ def _serialize_subscription(
         employer_handle=subscription.employer_handle,
         display_name=subscription.display_name,
         is_enabled=subscription.is_enabled,
+        live_board_allowed=is_public_board_authorized(subscription.source_name, subscription.employer_handle),
         last_successful_run_at=checkpoint.last_successful_run_at if checkpoint else None,
         circuit_breaker_reason=checkpoint.circuit_breaker_reason if checkpoint else None,
     )
@@ -375,7 +387,9 @@ def sync_source(
             raise HTTPException(status_code=404, detail="SUBSCRIPTION_NOT_FOUND")
 
     try:
-        source, _ = verify_source_authorization_gate(session, source_name, subscription_id)
+        source, subscription = verify_source_authorization_gate(session, source_name, subscription_id)
+        assert subscription is not None
+        require_public_board_authorization(source_name, subscription.employer_handle)
     except SourceTermsReviewStaleError as exc:
         source = session.get(JobSource, source_name)
         if source is not None:
@@ -383,7 +397,7 @@ def sync_source(
             source.is_enabled = False
             session.commit()
         raise HTTPException(status_code=409, detail=exc.code) from None
-    except JobDiscoveryError as exc:
+    except (JobDiscoveryError, SourceDisabledError) as exc:
         raise HTTPException(status_code=409, detail=exc.code) from None
 
     display_name = source.display_name
@@ -412,6 +426,7 @@ def sync_source(
         http_status = {
             "RATE_LIMIT_EXCEEDED": 429,
             "LEASE_ACTIVE": 409,
+            BOARD_NOT_ALLOWED: 409,
             "SOURCE_RATE_STATE_UNAVAILABLE": 503,
         }.get(result.error_code, 502)
         headers = (

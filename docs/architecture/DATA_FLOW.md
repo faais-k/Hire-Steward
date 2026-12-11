@@ -7,6 +7,30 @@
 
 ## 1. End-to-End Discovery to Application Flow
 
+Autopilot reuses the persisted worker queue and the existing preparation and approval services.
+
+```mermaid
+flowchart LR
+    Start["Manual or scheduled run"] -->|Live discovery enabled| Poll["Poll separately authorized boards"]
+    Start -->|Local-only mode| Scan["Scan stored postings"]
+    Poll --> Scan
+    Scan --> Mat["Match and check policy"]
+    Mat --> Draft["Prepare an evidence-grounded draft"]
+    Draft --> Review["Freeze exact packet and review"]
+    Review --> Approval["Separate FR-37 approval"]
+    Approval --> Validate["Recheck current packet, evidence and policy"]
+    Validate --> Handoff["Manual handoff"]
+    Validate --> Permit["Explicit Lever or Gmail confirmation"]
+    Validate --> BrowserReview["Review exact employer form and PDFs"]
+    BrowserReview --> BrowserTask["Queue an approved browser dispatch"]
+    BrowserTask --> Claim
+    Permit --> Claim["Persist durable claim"]
+    Claim --> Delivery["One permitted external request"]
+    Delivery --> Outcome["Record receipt or confirmation unknown"]
+```
+
+If a prerequisite fails, Autopilot displays the reason action is needed. Approval of an application packet enables the separate channel review. The browser route queues delivery only after a second, exact form confirmation and uses an isolated employer fixture. Existing tracking states stay stable. [Browser execution](../decisions/ADR-0043-reviewed-browser-form-execution.md).
+
 ```mermaid
 sequenceDiagram
     autonumber

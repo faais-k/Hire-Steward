@@ -60,6 +60,7 @@ vi.mock('../api/client', () => {
         },
       ]),
       getEvidenceDocuments: vi.fn().mockResolvedValue([]),
+      getGitHubEvidenceRepositories: vi.fn().mockResolvedValue({ repositories: [] }),
       getAnswers: vi.fn().mockResolvedValue([
         {
           id: 'ans-1',
@@ -145,6 +146,7 @@ describe('Hire-Steward React Application', () => {
       expect(document.getElementById('nav-opportunities-btn')).toBeInTheDocument();
     });
     expect(api.getEvidenceDocuments).not.toHaveBeenCalled();
+    expect(api.getGitHubEvidenceRepositories).not.toHaveBeenCalled();
 
     // Click Opportunities
     const oppBtn = document.getElementById('nav-opportunities-btn')!;
@@ -176,6 +178,7 @@ describe('Hire-Steward React Application', () => {
       expect(evidenceView?.parentElement?.style.display).toBe('block');
     });
     expect(api.getEvidenceDocuments).toHaveBeenCalledTimes(1);
+    expect(api.getGitHubEvidenceRepositories).toHaveBeenCalledTimes(1);
 
     // Click System Health
     const systemBtn = document.getElementById('nav-system-btn')!;

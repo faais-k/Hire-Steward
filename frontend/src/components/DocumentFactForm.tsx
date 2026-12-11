@@ -71,7 +71,11 @@ export function DocumentFactForm({ document, onSaved }: {
         setSaved('');
         setError('');
       }}>
-        {sections.map((item, i) => <option key={i} value={i}>{item.heading || `Passage ${i + 1}`}</option>)}
+        {sections.map((item, i) => {
+          const region = document.metadata?.pdf_text_blocks?.[i];
+          const title = item.heading || `Passage ${i + 1}`;
+          return <option key={i} value={i}>{region ? `Page ${region.page} · ${title}` : title}</option>;
+        })}
       </select>
     </label>
     {tabular && <label className="form-group">Source cell

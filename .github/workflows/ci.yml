@@ -68,15 +68,23 @@ jobs:
           done
           echo "$tools_dir" >> "$GITHUB_PATH"
 
+      - name: Install the frontend and browser executor dependencies
+        run: npm ci --prefix frontend
+
       - name: Run unit, SQLite, and PostgreSQL tests
         run: uv run --locked pytest -q
 
       - name: Install and verify the frontend
         working-directory: frontend
         run: |
-          npm ci
           npm test
           npm run build
+
+      - name: Exercise the offline browser submission rehearsal
+        run: node --test frontend/tests/browser-rehearsal/run.node.mjs
+
+      - name: Exercise real loopback employer delivery
+        run: node --test frontend/tests/browser-executor.node.mjs
 
       - name: Exercise browser journeys on a separate CI database
         env:

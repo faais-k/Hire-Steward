@@ -73,7 +73,7 @@ from backend.app.services.submission_eligibility import (
 )
 from backend.tests.evidence_fixtures import attach_text_source
 from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
-from backend.tests.trusted_compensation_fixtures import seed_trusted_compensation
+from backend.tests.trusted_compensation_fixtures import seed_matching_posting_descriptions, seed_trusted_compensation
 
 
 @pytest.fixture
@@ -168,6 +168,7 @@ def _seed_basic_pipeline(session: Session, *, employer: str = "Empirical Labs") 
         run_id="r1",
         source_raw_hash="a" * 64,
         title="Senior AI Verification Engineer",
+        workplace_type="remote",
         description_plain="Build adversarial testing harnesses and proof frameworks.",
         canonical_url="https://empirical.example.com/jobs/ai-verification",
         captured_at=datetime.now(timezone.utc),
@@ -331,11 +332,6 @@ def test_fr37_approval_prerequisites_fail_on_ineligible_compensation(db_session)
 def test_fr37_approval_prerequisites_fail_on_active_cooldown(db_session):
     """FR-37: Simulation fails closed if company cooldown is active."""
     posting, app, plan = _seed_basic_pipeline(db_session, employer="Acme Corp")
-    seed_trusted_compensation(db_session, posting.id)
-    plan.review_evidence = {"posting_hash": posting.current_raw_hash}
-    db_session.commit()
-    review_frozen_plan(db_session, plan.id, plan.packet_sha256)
-    approve_submission_plan_and_application(db_session, plan.id, application_id=app.id)
 
     # Create a second posting under the same employer subscription
     posting2 = JobPosting(
@@ -347,7 +343,12 @@ def test_fr37_approval_prerequisites_fail_on_active_cooldown(db_session):
         last_seen_run_id="r1",
     )
     db_session.add(posting2)
-    db_session.flush()
+    seed_matching_posting_descriptions(db_session, posting, posting2)
+    seed_trusted_compensation(db_session, posting.id)
+    plan.review_evidence = {"posting_hash": posting.current_raw_hash}
+    db_session.commit()
+    review_frozen_plan(db_session, plan.id, plan.packet_sha256)
+    approve_submission_plan_and_application(db_session, plan.id, application_id=app.id)
 
     # Prior application to this same employer in APPLIED state within 30 days
     prior_app = TrackedApplication(
@@ -865,6 +866,7 @@ def test_fr41_full_lifecycle_state_machine_and_cooldown_sync(db_session, test_cl
         last_seen_run_id="r1",
     )
     db_session.add(posting2)
+    seed_matching_posting_descriptions(db_session, posting, posting2)
     db_session.commit()
 
     # Verify transitions through valid pipeline

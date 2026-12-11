@@ -317,7 +317,7 @@ def test_binary_document_preservation_pdf_and_docx() -> None:
             assert v_pdf.blob_hash == pdf_sha256
             assert v_pdf.text_artifact_hash is not None
             assert v_pdf.extraction_status == "EXTRACTED"
-            assert v_pdf.extractor_version == "hire-steward-doc-parser-v1"
+            assert v_pdf.extractor_version == "hire-steward-doc-parser-v3"
 
             # Verify physical storage existence for both blobs
             blob_orig = session.get(CandidateDocumentBlob, v_pdf.blob_hash)

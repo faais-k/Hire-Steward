@@ -1,6 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { SourceConnectorConfig, SourceSubscription } from '../types';
+import type { SourceAction, SourceConnectorConfig, SourceSubscription } from '../types';
+
+const actionLabels: Record<SourceAction, string> = {
+  PUBLIC_READ: 'Public posting discovery',
+  PUBLIC_FORM_PREVIEW: 'Application question preview',
+  AUTHORIZED_API_SUBMIT: 'Assisted submission with an employer credential and packet approval',
+  MANUAL_ONLY: 'Manual application handoff',
+  UNSUPPORTED: 'No external actions',
+};
 
 const PUBLIC_SOURCES = new Set(['greenhouse', 'lever', 'ashby']);
 const SOURCE_ERRORS: Record<string, string> = {
@@ -9,6 +17,7 @@ const SOURCE_ERRORS: Record<string, string> = {
   MANUAL_ACTION_REQUIRED: 'The provider blocked automated access. The source has been paused.',
   RATE_LIMIT_EXCEEDED: 'Discovery is rate-limited. Try again later.',
   SOURCE_POLL_INTERVAL_ACTIVE: 'This board was recently synced. Wait for the configured polling interval.',
+  SOURCE_BOARD_NOT_ALLOWED: 'This employer board is outside the operator’s live discovery allowlist.',
   SOURCE_SYNC_IN_PROGRESS: 'Another sync for this source is already running.',
   SOURCE_TERMS_REVIEW_STALE: 'Review the source terms before syncing again.',
   SUBSCRIPTION_ALREADY_EXISTS: 'This employer board is already configured.',
@@ -144,6 +153,11 @@ export const SourcesView: React.FC<{ onDiscoveryChanged?: () => Promise<void> }>
           <div className="section-card" key={source.source_name}>
             <h2>{source.display_name}</h2>
             <p>{source.notes}</p>
+            {!!source.supported_actions?.length && (
+              <ul aria-label="Supported actions">
+                {source.supported_actions.map(action => <li key={action}>{actionLabels[action]}</li>)}
+              </ul>
+            )}
             {PUBLIC_SOURCES.has(source.source_name) && (
               <>
                 <p>{source.capability_status.replaceAll('_', ' ')} · {source.live_fetching_enabled ? 'Live sync available' : 'Live sync unavailable'}</p>
@@ -217,13 +231,14 @@ export const SourcesView: React.FC<{ onDiscoveryChanged?: () => Promise<void> }>
                     {board.circuit_breaker_reason ? 'Paused after discovery failure' : board.is_enabled ? 'Enabled' : 'Disabled'}
                     {board.last_successful_run_at && ` · Last synced ${new Date(board.last_successful_run_at).toLocaleString()}`}
                   </p>
+                  {connector.live_fetching_enabled && !board.live_board_allowed && <p>Live sync requires operator permission for this board.</p>}
                   <button type="button" className="btn-secondary" disabled={busy} onClick={() => toggleBoard(board)}>
                     {board.is_enabled ? 'Disable board' : 'Enable board'}
                   </button>
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={busy || !board.is_enabled || !connector.live_fetching_enabled || Boolean(board.circuit_breaker_reason)}
+                    disabled={busy || !board.is_enabled || !connector.live_fetching_enabled || !board.live_board_allowed || Boolean(board.circuit_breaker_reason)}
                     onClick={() => syncBoard(board)}
                   >
                     Sync board

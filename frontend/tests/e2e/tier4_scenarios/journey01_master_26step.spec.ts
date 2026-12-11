@@ -395,6 +395,13 @@ test.describe('Tier 4: Journey 01 - Canonical 26-Step Master End-User Journey (C
     expect(createdPlanId).toBeDefined();
 
     await reviewFrozenPlan(request, createdPlanId, createdPlanHash);
+    const materials = await request.get(`/api/v1/preparation/plan/${createdPlanId}/export.pdf?kind=cover_letter`, {
+      headers: LOOPBACK_AUTH_HEADERS,
+    });
+    await expect(materials).toBeOK();
+    expect(materials.headers()['content-type']).toBe('application/pdf');
+    expect(materials.headers()['content-disposition']).toContain('cover-letter.pdf');
+    expect((await materials.body()).subarray(0, 5).toString()).toBe('%PDF-');
     const approveRes = await request.post(`/api/v1/preparation/plan/${createdPlanId}/approve`, {
       headers: LOOPBACK_AUTH_HEADERS,
       data: {},

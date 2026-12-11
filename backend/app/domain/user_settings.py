@@ -127,8 +127,8 @@ class UserSettings:
     ])
     workplace_arrangements: list[str] = field(default_factory=lambda: ["remote", "hybrid"])
     sponsorship_requirement: str = "not_required"
-    same_company_cooldown_days: int = 30
-    daily_application_cap: int = 5
+    same_company_cooldown_days: int = 14
+    daily_application_cap: int | None = None
     auto_tailor_resume: bool = True
     dry_run_simulation_mode: bool = True
     ai_provider_mode: str = "OFFLINE_MOCK"
@@ -138,8 +138,8 @@ class UserSettings:
     def validate(self) -> None:
         if self.same_company_cooldown_days < 0 or self.same_company_cooldown_days > 730:
             raise ValueError("same_company_cooldown_days must be between 0 and 730")
-        if self.daily_application_cap < 1 or self.daily_application_cap > 100:
-            raise ValueError("daily_application_cap must be between 1 and 100")
+        if self.daily_application_cap is not None and not 1 <= self.daily_application_cap <= 100:
+            raise ValueError("daily_application_cap must be between 1 and 100, or null for unlimited")
         if self.sponsorship_requirement not in VALID_SPONSORSHIP_REQUIREMENTS:
             raise ValueError(f"Invalid sponsorship_requirement. Must be one of: {sorted(VALID_SPONSORSHIP_REQUIREMENTS)}")
         if self.ai_provider_mode not in VALID_AI_MODES:

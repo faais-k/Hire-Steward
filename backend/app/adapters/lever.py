@@ -1,5 +1,6 @@
-"""Lever Postings API (v0) response parser and offline paginator."""
+"""Lever Postings API (v0) listing and response parser."""
 
+from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -18,6 +19,7 @@ from backend.app.adapters.base import (
     parse_retry_after,
     resolve_base_url,
 )
+from backend.app.domain.compensation_provenance import LEVER_ORIGIN, capture_lever_compensation
 from backend.app.domain.job_posting import (
     EMPLOYER_HANDLE_PATTERN,
     AntiBotChallengeError,
@@ -31,9 +33,10 @@ from backend.app.domain.job_posting import (
     SourceRateLimitError,
     SourceTimeoutError,
 )
+from backend.app.domain.local_campaign import has_unpaid_indicator
 
 LEVER_SOURCE_NAME = "lever"
-LEVER_DEFAULT_BASE_URL = "https://api.lever.co"
+LEVER_DEFAULT_BASE_URL = LEVER_ORIGIN
 LEVER_ENV_VAR = "LEVER_API_BASE_URL"
 DEFAULT_PAGE_LIMIT = 100
 MAX_PAGE_LIMIT = 100
@@ -112,6 +115,11 @@ def validate_pagination_bounds(
     return skip, limit
 
 
+def _payload_hash(payload: dict[str, Any]) -> str:
+    canonical_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
 class LeverPostingsAdapter:
     """Source adapter for Lever Postings API v0 public feeds."""
 
@@ -120,6 +128,8 @@ class LeverPostingsAdapter:
         source_name: str | httpx.Client = LEVER_SOURCE_NAME,
         client: httpx.Client | None = None,
         base_url: str | None = None,
+        *,
+        capture_compensation: bool = False,
     ) -> None:
         if isinstance(source_name, httpx.Client):
             self._client = source_name
@@ -128,6 +138,13 @@ class LeverPostingsAdapter:
             self._source_name = source_name
             self._client = client
         self._base_url = resolve_base_url(base_url, LEVER_ENV_VAR, LEVER_DEFAULT_BASE_URL)
+        self._capture_compensation = (
+            capture_compensation and self._source_name == LEVER_SOURCE_NAME and self._base_url == LEVER_ORIGIN
+        )
+        self._observed_board: str | None = None
+        self._compensation_observed_at: datetime | None = None
+        self._compensation_page: dict[str, tuple[dict[str, Any], str]] = {}
+        self._seen_compensation_ids: set[str] = set()
 
     @property
     def source_name(self) -> str:
@@ -150,6 +167,13 @@ class LeverPostingsAdapter:
             raise InvalidPaginationBoundsError(
                 "skip must be >= 0 and limit must be > 0", "INVALID_PAGINATION_BOUNDS"
             )
+
+        if self._capture_compensation:
+            self._compensation_page.clear()
+            self._compensation_observed_at = None
+            if skip == 0 or employer_handle != self._observed_board:
+                self._seen_compensation_ids.clear()
+            self._observed_board = employer_handle
 
         url = f"{self._base_url}/v0/postings/{employer_handle}?mode=json&skip={skip}&limit={limit}"
         headers = {
@@ -200,6 +224,20 @@ class LeverPostingsAdapter:
             raise InvalidPostingPayloadError(
                 "Lever response is not a list", "INVALID_RESPONSE_SHAPE"
             )
+
+        if self._capture_compensation and resp.status_code == 200 and len(data) <= limit:
+            records = [item for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
+            counts = Counter(item["id"].strip() for item in records)
+            for item in records:
+                identifier = item["id"]
+                if (
+                    identifier not in self._seen_compensation_ids
+                    and counts[identifier] == 1
+                    and isinstance(item.get("salaryRange"), dict)
+                ):
+                    self._compensation_page[identifier] = (item, _payload_hash(item))
+            self._seen_compensation_ids.update(counts)
+            self._compensation_observed_at = datetime.now(timezone.utc)
 
         return data
 
@@ -449,10 +487,30 @@ class LeverPostingsAdapter:
             )
 
         # 10. Canonical payload hash for source provenance
-        canonical_json = json.dumps(
-            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        )
-        source_raw_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        source_raw_hash = _payload_hash(payload)
+        provenance = None
+        observed_at = self._compensation_observed_at
+        observed = self._compensation_page.get(posting_id)
+        if (
+            observed_at is not None
+            and self._observed_board == employer_handle
+            and observed is not None
+            and observed[0] is payload
+            and observed[1] == source_raw_hash
+        ):
+            supplemental_text = [additional_plain or ""]
+            for source_field in ("salaryDescription", "opening", "openingPlain", "descriptionBody", "descriptionBodyPlain"):
+                text = payload.get(source_field)
+                if isinstance(text, str):
+                    supplemental_text.append(html_to_plain_text(text))
+            for section in parsed_lists:
+                supplemental_text.extend([section.title, *section.items])
+            if not has_unpaid_indicator(title, "\n".join(supplemental_text)):
+                provenance = capture_lever_compensation(
+                    board=employer_handle, posting_id=posting_id, job_url=canonical_url,
+                    raw_hash=source_raw_hash, title=title, description=description_plain,
+                    compensation=payload.get("salaryRange"), observed_at=observed_at,
+                )
 
         return NormalizedPosting(
             source=self.source_name,
@@ -475,6 +533,7 @@ class LeverPostingsAdapter:
             canonical_url=canonical_url,
             apply_url=apply_url,
             source_raw_hash=source_raw_hash,
+            compensation_provenance=provenance,
         )
 
     def parse_listing_page(

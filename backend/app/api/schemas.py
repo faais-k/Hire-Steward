@@ -1,11 +1,11 @@
 import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from typing import Literal
+from typing import Annotated, Literal
 import unicodedata
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 from backend.app.domain.compensation import (
     EvidenceVerificationState,
@@ -61,6 +61,15 @@ def parse_money_string(value: object) -> Decimal:
 
 class StrictRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+def _require_explicit_confirmation(value: object) -> Literal[True]:
+    if value is not True:
+        raise ValueError("Explicit confirmation must be the boolean true")
+    return True
+
+
+ExplicitConfirmation = Annotated[Literal[True], BeforeValidator(_require_explicit_confirmation)]
 
 
 class MinimumCompensationInput(StrictRequest):

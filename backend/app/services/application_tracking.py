@@ -273,6 +273,7 @@ def confirm_application_submission(
     session: Session,
     application_id: str,
     request: SubmissionConfirmRequest,
+    *, provider_confirmed: bool = False,
 ) -> TrackedApplication:
     """Confirm external job application submission.
 
@@ -344,7 +345,8 @@ def confirm_application_submission(
         application_id=app.id,
         from_status=current_status,
         to_status=ApplicationStatus.APPLIED.value,
-        transition_reason=f"Candidate confirmed application submission{reason_detail}",
+        transition_reason=("Provider confirmed application submission" if provider_confirmed
+                           else "Candidate confirmed application submission") + reason_detail,
         created_at=now,
     )
     session.add(history)

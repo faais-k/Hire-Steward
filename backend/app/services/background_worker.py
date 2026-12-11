@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import nullcontext
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from functools import partial
 import logging
@@ -39,6 +39,7 @@ from backend.app.adapters.source_registry import (
     is_live_discovery_enabled,
     list_registered_sources,
     open_public_source,
+    require_public_board_authorization,
 )
 from backend.app.db.models import (
     AuditEvent,
@@ -464,12 +465,15 @@ def fail_task(
         task.updated_at = now
     else:
         # Permanent failure
+        from backend.app.services.browser_dispatch import stop_unstarted_browser_task
+
         task.status = TaskStatus.FAILED.value
         task.finished_at = now
         task.last_error = error_msg
         task.lease_token = None
         task.lease_expires_at = None
         task.updated_at = now
+        stop_unstarted_browser_task(session, task, now)
 
         audit = AuditEvent(
             id=str(uuid4()),
@@ -530,12 +534,15 @@ def reap_zombies(session: Session, stale_threshold_seconds: int = 60) -> int:
             task.last_error = "REAPED_ZOMBIE_LEASE_EXPIRED"
             task.updated_at = now
         else:
+            from backend.app.services.browser_dispatch import stop_unstarted_browser_task
+
             task.status = TaskStatus.FAILED.value
             task.finished_at = now
             task.lease_token = None
             task.lease_expires_at = None
             task.last_error = "REAPED_ZOMBIE_MAX_ATTEMPTS_EXCEEDED"
             task.updated_at = now
+            stop_unstarted_browser_task(session, task, now)
 
             audit = AuditEvent(
                 id=str(uuid4()),
@@ -614,11 +621,34 @@ class BackgroundWorker:
             return self._status
 
     def _register_default_handlers(self) -> None:
+        from backend.app.services import browser_dispatch
+        from backend.app.services.local_campaign import TASK_TYPE, run_campaign_task
+
+        self._handlers[browser_dispatch.TASK_TYPE] = browser_dispatch.run_browser_task
+        self._handlers[TASK_TYPE] = run_campaign_task
         self._handlers["DISCOVERY_POLL"] = self._poll_scheduled_discovery
         self._handlers["MAINTENANCE_CHECKPOINT"] = self._inspect_checkpoints
         self._handlers["MAINTENANCE_RUNS"] = self._inspect_run_history
 
     def _poll_scheduled_discovery(self, payload: dict[str, Any], session: Session) -> dict[str, Any]:
+        from backend.app.services.local_campaign import (
+            campaign_poll_is_current, enqueue_discovered_campaign_scan, validate_campaign_discovery_request,
+        )
+
+        revision: int | None = None
+        campaign_day = None
+        campaign_request = None
+        if "campaign_revision" in payload:
+            value = payload.get("campaign_revision")
+            try:
+                day = payload.get("campaign_day")
+                campaign_day = date.fromisoformat(day) if isinstance(day, str) else None
+            except ValueError:
+                campaign_day = None
+            if campaign_day is None or type(value) is not int or not campaign_poll_is_current(session, value):
+                return {"status": "SKIPPED", "reason": "CAMPAIGN_SETTINGS_CHANGED"}
+            revision = value
+            campaign_request = partial(validate_campaign_discovery_request, revision=revision)
         saved_results = payload.get("discovery_results")
         saved_results = {
             board_id: counts
@@ -627,7 +657,7 @@ class BackgroundWorker:
             and all(type(count) is int and count >= 0 for count in counts)
         } if isinstance(saved_results, dict) else {}
         live_enabled = is_live_discovery_enabled()
-        if not live_enabled and not saved_results:
+        if not live_enabled and not saved_results and campaign_day is None:
             return {"status": "SKIPPED", "reason": "LIVE_DISCOVERY_DISABLED"}
         if payload.get("dry_run"):
             return {"status": "SKIPPED", "reason": "DISCOVERY_DRY_RUN"}
@@ -669,6 +699,11 @@ class BackgroundWorker:
         for subscription_id, source_name in boards:
             if subscription_id in saved_results:
                 continue
+            if campaign_day is not None:
+                current = campaign_poll_is_current(session, revision)
+                session.rollback()
+                if not current:
+                    return {"status": "SKIPPED", "reason": "CAMPAIGN_SETTINGS_CHANGED"}
             resume_run_id = expected_run_id or task_runs.get(subscription_id)
             if not isinstance(resume_run_id, str):
                 resume_run_id = None
@@ -679,6 +714,7 @@ class BackgroundWorker:
                 with self.session_factory() as discovery:
                     result = self._poll_discovery_board(
                         discovery, source_name, subscription_id, resume_run_id, on_run_progress,
+                        validate_request=campaign_request,
                     )
             except (JobDiscoveryError, SourceDisabledError):
                 skipped += 1
@@ -702,8 +738,10 @@ class BackgroundWorker:
 
         # Queue successor rows only after all board reads. The caller commits them with
         # parent settlement, or rolls them back if the parent task lost its lease.
+        campaign_context = {"campaign_revision": revision, "campaign_day": campaign_day.isoformat()} if campaign_day else None
         for subscription_id, source_name, result, resume_run_id in continuations:
-            if self._defer_discovery_board(session, source_name, subscription_id, result, resume_run_id):
+            if self._defer_discovery_board(session, source_name, subscription_id, result, resume_run_id,
+                                           campaign_context=campaign_context):
                 deferred += 1
             elif result.status == DiscoveryRunStatus.SKIPPED_CONCURRENT_LEASE:
                 skipped += 1
@@ -716,7 +754,7 @@ class BackgroundWorker:
             status = "DEFERRED"
         else:
             status = "FAILED" if failed else "SKIPPED"
-        return {
+        report = {
             "status": status,
             "boards_completed": completed,
             "boards_failed": failed,
@@ -725,6 +763,11 @@ class BackgroundWorker:
             "jobs_ingested": ingested,
             "jobs_updated": updated,
         }
+        if campaign_day is not None and revision is not None:
+            task = enqueue_discovered_campaign_scan(session, revision, campaign_day)
+            if task is not None:
+                report["campaign_scan_task_id"] = task.id
+        return report
 
     @staticmethod
     def _remember_discovery_run(
@@ -755,6 +798,8 @@ class BackgroundWorker:
         subscription_id: str,
         result: DiscoveryRunResult,
         expected_run_id: str | None,
+        *,
+        campaign_context: dict[str, Any] | None = None,
     ) -> bool:
         now = _get_db_wall_clock(session)
         observation = session.get(DiscoveryRun, result.run_id)
@@ -778,12 +823,16 @@ class BackgroundWorker:
         started_at = run.started_at.replace(tzinfo=run.started_at.tzinfo or timezone.utc)
         if retry_at >= started_at + THROTTLED_RUN_MAX_AGE:
             return False
+        task_key = f"discovery:continue:{observation.id}:{observation.finished_at.isoformat()}"
+        if campaign_context:
+            task_key += f":campaign:{campaign_context['campaign_revision']}"
         queued, _ = enqueue_task(
             session,
             "DISCOVERY_POLL",
-            {"source": source_name, "subscription_id": subscription_id, "continuation_run_id": run.id},
+            {"source": source_name, "subscription_id": subscription_id, "continuation_run_id": run.id,
+             **(campaign_context or {})},
             scheduled_at=retry_at,
-            idempotency_key=f"discovery:continue:{observation.id}:{observation.finished_at.isoformat()}",
+            idempotency_key=task_key,
             revive_existing=False,
         )
         return queued.status in (TaskStatus.PENDING.value, TaskStatus.RUNNING.value)
@@ -795,12 +844,16 @@ class BackgroundWorker:
         subscription_id: str,
         expected_run_id: str | None = None,
         on_run_progress: Callable[[Session, str, DiscoveryRunResult | None], None] | None = None,
+        *,
+        validate_request: Callable[[Session], None] | None = None,
     ) -> DiscoveryRunResult | None:
-        source, _ = verify_source_authorization_gate(session, source_name, subscription_id)
+        source, subscription = verify_source_authorization_gate(session, source_name, subscription_id)
+        assert subscription is not None
+        require_public_board_authorization(source_name, subscription.employer_handle)
         interval = timedelta(seconds=source.min_poll_interval_seconds)
         session.rollback()
         with open_public_source(
-            source_name, SourceRequestBudget(session.get_bind(), source_name, subscription_id)
+            source_name, SourceRequestBudget(session.get_bind(), source_name, subscription_id, validate_request=validate_request)
         ) as adapter:
             checkpoint = get_subscription_checkpoint(session, subscription_id)
             if checkpoint is not None and checkpoint.last_successful_run_at is not None:

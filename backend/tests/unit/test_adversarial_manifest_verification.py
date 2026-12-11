@@ -209,9 +209,14 @@ class TestAdversarialTamperDetection:
 class TestManifestSelfDigestTamperResistance:
     """Probe 3: Verify manifest self-digest detects any metadata or structure change."""
 
-    def test_mutating_dataset_partitions_is_detected(self, tmp_path: Path):
-        root = _build_synthetic_dataset(tmp_path, "LF", "LF")
-        manifest_path = root / "manifest.json"
+    @pytest.fixture
+    def manifest_path(self, tmp_path: Path) -> Path:
+        # These checks must reject the manifest before the verifier opens any fixture files.
+        path = tmp_path / "manifest.json"
+        shutil.copyfile(FIXTURES_ROOT / path.name, path)
+        return path
+
+    def test_mutating_dataset_partitions_is_detected(self, manifest_path: Path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         data["dataset_partitions"]["frozen_benchmark_cases"] = 59  # Tampered count
@@ -220,11 +225,9 @@ class TestManifestSelfDigestTamperResistance:
             json.dump(data, f, indent=2)
 
         with pytest.raises(DatasetIntegrityError, match="Manifest self-digest verification failed"):
-            verify_dataset_manifest(root)
+            verify_dataset_manifest(manifest_path.parent)
 
-    def test_mutating_commit_sha_is_detected(self, tmp_path: Path):
-        root = _build_synthetic_dataset(tmp_path, "LF", "LF")
-        manifest_path = root / "manifest.json"
+    def test_mutating_commit_sha_is_detected(self, manifest_path: Path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         data["baseline_source_commit_sha"] = "0000000000000000000000000000000000000000"
@@ -233,11 +236,9 @@ class TestManifestSelfDigestTamperResistance:
             json.dump(data, f, indent=2)
 
         with pytest.raises(DatasetIntegrityError, match="Manifest self-digest verification failed"):
-            verify_dataset_manifest(root)
+            verify_dataset_manifest(manifest_path.parent)
 
-    def test_mutating_fixture_hash_without_self_digest_update_is_detected(self, tmp_path: Path):
-        root = _build_synthetic_dataset(tmp_path, "LF", "LF")
-        manifest_path = root / "manifest.json"
+    def test_mutating_fixture_hash_without_self_digest_update_is_detected(self, manifest_path: Path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         first_key = next(iter(data["fixture_checksums"]))
@@ -247,7 +248,7 @@ class TestManifestSelfDigestTamperResistance:
             json.dump(data, f, indent=2)
 
         with pytest.raises(DatasetIntegrityError, match="Manifest self-digest verification failed"):
-            verify_dataset_manifest(root)
+            verify_dataset_manifest(manifest_path.parent)
 
     def test_mutating_fixture_hash_WITH_self_digest_recomputed_trips_file_verification(self, tmp_path: Path):
         """If an attacker alters a hash AND recomputes manifest_sha256, fixture check catches it."""
@@ -266,9 +267,7 @@ class TestManifestSelfDigestTamperResistance:
             verify_dataset_manifest(root)
         assert f"Hash mismatch on {first_key}" in str(exc_info.value)
 
-    def test_injecting_rogue_key_into_manifest_is_detected(self, tmp_path: Path):
-        root = _build_synthetic_dataset(tmp_path, "LF", "LF")
-        manifest_path = root / "manifest.json"
+    def test_injecting_rogue_key_into_manifest_is_detected(self, manifest_path: Path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         data["rogue_key"] = "adversarial_payload"
@@ -277,11 +276,9 @@ class TestManifestSelfDigestTamperResistance:
             json.dump(data, f, indent=2)
 
         with pytest.raises(DatasetIntegrityError, match="Manifest self-digest verification failed"):
-            verify_dataset_manifest(root)
+            verify_dataset_manifest(manifest_path.parent)
 
-    def test_missing_manifest_sha256_is_detected(self, tmp_path: Path):
-        root = _build_synthetic_dataset(tmp_path, "LF", "LF")
-        manifest_path = root / "manifest.json"
+    def test_missing_manifest_sha256_is_detected(self, manifest_path: Path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         del data["manifest_sha256"]
@@ -290,11 +287,9 @@ class TestManifestSelfDigestTamperResistance:
             json.dump(data, f, indent=2)
 
         with pytest.raises(DatasetIntegrityError, match="Manifest is missing manifest_sha256 field"):
-            verify_dataset_manifest(root)
+            verify_dataset_manifest(manifest_path.parent)
 
-    def test_empty_manifest_sha256_is_detected(self, tmp_path: Path):
-        root = _build_synthetic_dataset(tmp_path, "LF", "LF")
-        manifest_path = root / "manifest.json"
+    def test_empty_manifest_sha256_is_detected(self, manifest_path: Path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         data["manifest_sha256"] = ""
@@ -303,11 +298,9 @@ class TestManifestSelfDigestTamperResistance:
             json.dump(data, f, indent=2)
 
         with pytest.raises(DatasetIntegrityError, match="Manifest is missing manifest_sha256 field"):
-            verify_dataset_manifest(root)
+            verify_dataset_manifest(manifest_path.parent)
 
-    def test_empty_fixture_checksums_dict_is_detected(self, tmp_path: Path):
-        root = _build_synthetic_dataset(tmp_path, "LF", "LF")
-        manifest_path = root / "manifest.json"
+    def test_empty_fixture_checksums_dict_is_detected(self, manifest_path: Path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         data["fixture_checksums"] = {}
@@ -317,7 +310,7 @@ class TestManifestSelfDigestTamperResistance:
             json.dump(data, f, indent=2)
 
         with pytest.raises(DatasetIntegrityError, match="Manifest contains no fixture checksums"):
-            verify_dataset_manifest(root)
+            verify_dataset_manifest(manifest_path.parent)
 
 
 class TestMixedLineEndingsAndEdgeCases:

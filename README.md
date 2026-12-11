@@ -1,7 +1,7 @@
 # Hire-steward — Product and Engineering Documentation
 
 **Status:** Local-first, single-user workbench. See the [current release checkpoint](docs/codex-execution/STATUS.md).
-**Deployment target:** FastAPI with 14 compiled React and TypeScript views, PostgreSQL, and Redis task delivery.
+**Deployment target:** FastAPI, compiled React and TypeScript, PostgreSQL, Redis task delivery, and persistent local Chroma. The installed Fieldwork release has 14 views. The unpublished automation checkout adds Autopilot as a fifteenth view.
 **Primary objective:** A reliable, explainable, privacy-conscious job discovery, candidate profile, tailoring, and application tracking workbench with dry-run simulation, safe data portability, and deterministic safety gates.
 See [execution evidence](docs/codex-execution/EVIDENCE.md) for the latest test counts and coverage.
 
@@ -14,7 +14,7 @@ In accordance with Section 7 of the Master Engineering Specification, system cap
 | **Candidate Profile & Preferences** | `IMPLEMENTED_AND_VERIFIED` | Local profile data and settings are persisted. Verification uses isolated candidate fixtures. |
 | **Document Parsing & Evidence Provenance** | `IMPLEMENTED_AND_VERIFIED` | Binary SHA-256 storage, decompression safety, byte-span provenance, user review state machine. |
 | **Deterministic Compensation Gating** | `IMPLEMENTED_AND_VERIFIED` | Fail-closed: unverified evidence requires review; confirmed unpaid or below-floor jobs blocked. |
-| **Same-Company 30-Day Cooldown** | `IMPLEMENTED_AND_VERIFIED` | Authoritative eligibility service; 5d/29d/30d boundary, withdrawn/rejected handling, Asia/Kolkata timezone support. |
+| **Similar-posting cooldown** | `IMPLEMENTED_AND_VERIFIED` | Fresh settings use 14 days for substantially identical postings from the same employer. Existing explicit values are preserved. |
 | **Submission Planning & Hash Freezing** | `IMPLEMENTED_AND_VERIFIED` | SHA-256 packet hashing, verified reviewed resume and cover letter requirements. |
 | **Dry-Run ATS Simulation** | `IMPLEMENTED_AND_VERIFIED` | Idempotent simulated dispatch, persistent receipts in ApplicationAttempt table, zero external egress. |
 | **Application Tracking & Lifecycle** | `IMPLEMENTED_AND_VERIFIED` | Saved → Ready for Review → Applied → Interviewing → Offer/Rejected with audit trail. |
@@ -22,8 +22,9 @@ In accordance with Section 7 of the Master Engineering Specification, system cap
 | **Data Portability & Import/Export** | `IMPLEMENTED_AND_VERIFIED` | Versioned JSON archive export and transactional import with rollback protection. |
 | **Manual User Job Intake** | `IMPLEMENTED_AND_VERIFIED` | Immediate parsing, scoring, and matching for user-provided job descriptions and URLs. |
 | **Job Discovery (Greenhouse, Ashby, Lever)** | `DISABLED_PENDING_APPROVAL` | Read-only adapters implemented and verified via mock HTTP contracts; live sync disabled pending user-configured employer handles. |
-| **External AI Providers (Groq, Gemini, Anthropic, OpenAI)** | `IMPLEMENTED_NOT_FULLY_VERIFIED` | Adapter routing, budget fencing, SecretStr masking, and mock transports verified; live API keys not yet provided. |
-| **Autonomous External ATS Submission** | `NOT_APPLICABLE_BY_DESIGN` | Human-controlled handoff only. Automated submission without human review is disabled by design. |
+| **External AI Providers (Groq, Gemini, Anthropic, OpenAI)** | `IMPLEMENTED_NOT_FULLY_VERIFIED` | Groq accepted a live model-list request. Hosted inference requires separate approval. Other hosted adapters have local transport coverage. |
+| **Local Autopilot** | `IMPLEMENTED_AND_VERIFIED` | Approved-board discovery, matching, policy and grounded draft preparation lead to exact-packet review. |
+| **Controlled Lever and Gmail dispatch** | `IMPLEMENTED_NOT_FULLY_VERIFIED` | Explicit packet and channel confirmation, durable intent, and uncertainty handling have synthetic coverage. A controlled employer posting or approved email recipient is required for live acceptance. |
 
 ## Start here
 
@@ -55,7 +56,7 @@ In accordance with Section 7 of the Master Engineering Specification, system cap
 - **Needs verification** means the team must validate the fact against the selected provider, terms, live behavior, or measured benchmark before relying on it.
 - **Release gate** means a condition that must pass before moving to the next stage.
 
-The documentation pack describes the architectural baseline. The workbench has 14 views. Public job-board polling requires explicitly enabled, reviewed sources. The AI adapters have local contract evidence, and hosted draft dispatch remains disabled. The application supports human-controlled handoff and records external submission when the candidate confirms it. See the [release checkpoint](docs/codex-execution/STATUS.md).
+The workbench supports manual handoff and local recording of an employer confirmation. Its controlled Lever channel requires an employer-issued credential, a permitted exact posting, and candidate review and approval of the frozen packet. Gmail requires individual confirmation. Public polling, hosted ranking and external dispatch are separately enabled. [Release checkpoint](docs/codex-execution/STATUS.md) · [Windows operations](docs/operations-deployment.md).
 
 ## Current implementation status and defect remediation
 

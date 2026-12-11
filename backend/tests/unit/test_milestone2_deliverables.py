@@ -69,6 +69,7 @@ from backend.app.services.submission_eligibility import (
     evaluate_submission_eligibility,
 )
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
+from backend.tests.trusted_compensation_fixtures import seed_matching_posting_descriptions
 
 
 def local_headers() -> dict[str, str]:
@@ -555,12 +556,13 @@ def test_in_flight_application_attempt_blocks_cooldown(test_db):
         status="SUBMITTING",  # In-flight!
     )
     session.add_all([sub, posting1, posting2, app, plan, attempt])
+    seed_matching_posting_descriptions(session, posting1, posting2)
     session.commit()
 
     res = evaluate_same_company_cooldown(session, posting2)
     assert res.outcome == EligibilityDecision.BLOCKED
     assert res.reason_code == "ACTIVE_IN_FLIGHT_SUBMISSION"
-    assert "in-flight submission attempt" in res.explanation
+    assert "in-flight submission" in res.explanation
 
 
 def test_submission_eligibility_records_audit_event(test_db):

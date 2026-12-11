@@ -483,6 +483,7 @@ def build_application_draft(
     workplace_type: str | None,
     location: str | None,
     candidate_evidence: list[CandidateEvidenceItem],
+    ranked_requirement_ids: list[str] | None = None,
 ) -> ApplicationDraft:
     """Deterministically assemble an application draft tailored to a specific job."""
     # 1. Extract requirements
@@ -493,6 +494,9 @@ def build_application_draft(
         location=location,
     )
     all_reqs = req_reqs + pref_reqs + struct_reqs
+    if ranked_requirement_ids:
+        ranking = {requirement_id: rank for rank, requirement_id in enumerate(ranked_requirement_ids)}
+        all_reqs.sort(key=lambda requirement: ranking.get(requirement.id, len(ranking)))
 
     # 2. Partition candidate evidence
     usable_evidence, unreviewed_evidence, conflicted_evidence = filter_usable_evidence(candidate_evidence)

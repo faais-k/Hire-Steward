@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from decimal import Decimal
 from typing import Any
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app.db.models import UserSettingsModel
+from backend.app.db.models import CompensationPreference, UserSettingsModel
 from backend.app.domain.user_settings import UserSettings, UserSettingsError
 from backend.app.services.preferences import (
     get_minimum_compensation,
     set_minimum_compensation,
+    set_workplace_compensation_floors,
 )
 
 
@@ -66,6 +68,7 @@ def get_user_settings(session: Session | None = None) -> dict[str, Any]:
         "period": "YEAR",
         "version": 1,
     }
+    remote_floor = onsite_hybrid_floor = None
     if session is not None:
         try:
             pref = get_minimum_compensation(session)
@@ -75,6 +78,8 @@ def get_user_settings(session: Session | None = None) -> dict[str, Any]:
                 "period": pref.period,
                 "version": pref.version,
             }
+            remote_floor = pref.remote_compensation_floor_inr_monthly
+            onsite_hybrid_floor = pref.onsite_hybrid_compensation_floor_inr_monthly
         except Exception as exc:
             if "compensation preference is missing" in str(exc).lower():
                 pass
@@ -83,6 +88,10 @@ def get_user_settings(session: Session | None = None) -> dict[str, Any]:
 
     res = settings.to_dict()
     res["minimum_compensation"] = comp_dict
+    res["remote_compensation_floor_inr_monthly"] = None if remote_floor is None else f"{remote_floor:.2f}"
+    res["onsite_hybrid_compensation_floor_inr_monthly"] = (
+        None if onsite_hybrid_floor is None else f"{onsite_hybrid_floor:.2f}"
+    )
     return res
 
 
@@ -93,6 +102,8 @@ def update_user_settings(
 ) -> dict[str, Any]:
     """Atomically update search policies and compensation preference."""
     try:
+        if {"same_company_cooldown_days", "daily_application_cap"}.intersection(updates):
+            session.scalar(select(CompensationPreference.id).where(CompensationPreference.id == 1).with_for_update())
         record = get_or_create_settings_record(session)
     except Exception as exc:
         raise UserSettingsError(f"FAILED_TO_PERSIST_SETTINGS: {exc}") from exc
@@ -119,7 +130,17 @@ def update_user_settings(
     current.validate()
 
     try:
-        # Apply to DB model
+        remote = updates.get("remote_compensation_floor_inr_monthly")
+        onsite_hybrid = updates.get("onsite_hybrid_compensation_floor_inr_monthly")
+        if remote is not None or onsite_hybrid is not None:
+            set_workplace_compensation_floors(session, remote=remote, onsite_hybrid=onsite_hybrid)
+        elif "minimum_compensation" in updates and isinstance(updates["minimum_compensation"], dict):
+            comp_in = updates["minimum_compensation"]
+            if "amount" in comp_in:
+                set_minimum_compensation(session, Decimal(str(comp_in["amount"])))
+
+        # Update settings after the compensation row lock, which is also the
+        # lock taken first by approval and dispatch.
         record.target_roles = current.target_roles
         record.target_locations = current.target_locations
         record.workplace_arrangements = current.workplace_arrangements
@@ -131,13 +152,6 @@ def update_user_settings(
         record.ai_provider_mode = current.ai_provider_mode
         record.ai_budget_limit_usd = current.ai_budget_limit_usd
         record.allow_broadened_roles = current.allow_broadened_roles
-
-        # Update compensation if supplied
-        if "minimum_compensation" in updates and isinstance(updates["minimum_compensation"], dict):
-            comp_in = updates["minimum_compensation"]
-            if "amount" in comp_in:
-                amt = Decimal(str(comp_in["amount"]))
-                set_minimum_compensation(session, amt)
 
         from backend.app.services.audit import record_audit_event
 

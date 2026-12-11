@@ -1,6 +1,9 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
-import type { ManualHandoffPacket } from '../types';
+import type { ManualHandoffPacket, TrackedApplicationDetail } from '../types';
+import { GmailApplicationPanel } from './GmailApplicationPanel';
+import { LeverApplicationPanel } from './LeverApplicationPanel';
+import { BrowserApplicationPanel } from './BrowserApplicationPanel';
 
 interface ManualHandoffModalProps {
   applicationId: string;
@@ -8,6 +11,16 @@ interface ManualHandoffModalProps {
   onClose: () => void;
   openerRef?: React.RefObject<HTMLButtonElement>;
   onSubmissionConfirmed?: () => void;
+  expectedPlanId?: string;
+  reconciliationOnly?: boolean;
+  rejectedGmailPlanId?: string;
+  rejectedLeverPlanId?: string;
+  onDispatchSettled?: () => void;
+}
+
+function currentLocalMinute() {
+  const now = new Date();
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
 export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
@@ -16,8 +29,14 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
   onClose,
   openerRef,
   onSubmissionConfirmed,
+  expectedPlanId,
+  reconciliationOnly = false,
+  rejectedGmailPlanId,
+  rejectedLeverPlanId,
+  onDispatchSettled,
 }) => {
-  const [packet, setPacket] = useState<ManualHandoffPacket | null>(null);
+  const [loadedPacket, setPacket] = useState<ManualHandoffPacket | null>(null);
+  const [historyTarget, setHistoryTarget] = useState<TrackedApplicationDetail | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -27,14 +46,13 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
 
   // Manual submission confirmation state
   const [notes, setNotes] = useState('');
-  const [appliedAt, setAppliedAt] = useState(() => {
-    const now = new Date();
-    now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
-    return now.toISOString().slice(0, 16);
-  });
+  const [appliedAt, setAppliedAt] = useState(currentLocalMinute);
   const [isConfirming, setIsConfirming] = useState(false);
   const [confirmSuccess, setConfirmSuccess] = useState(false);
+  const [leverConfirmed, setLeverConfirmed] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [dispatchChannel, setDispatchChannel] = useState<'GMAIL' | 'LEVER' | 'BROWSER'>();
+  const [dispatchPending, setDispatchPending] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
@@ -59,15 +77,27 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
       let current = true;
       setIsLoading(true);
       setPacket(null);
+      setHistoryTarget(null);
       setLoadError(null);
       setCopiedKey(null);
       setCopyError(null);
       setConfirmSuccess(false);
+      setLeverConfirmed(false);
       setConfirmError(null);
-      api.getApplicationHandoff(applicationId)
-        .then((res) => {
-          if (current) setPacket(res);
+      setDispatchChannel(undefined);
+      setDispatchPending(false);
+      const read = reconciliationOnly
+        ? api.getApplication(applicationId).then((res) => {
+          if (!current) return;
+          if (res.id === applicationId) setHistoryTarget(res);
+          else setLoadError('The returned record belongs to a different application.');
         })
+        : api.getApplicationHandoff(applicationId).then((res) => {
+          if (!current) return;
+          if (res.application_id === applicationId) setPacket(res);
+          else setLoadError('The returned handoff belongs to a different application.');
+        });
+      void read
         .catch((err: unknown) => {
           if (current) setLoadError(err instanceof Error ? err.message : 'Failed to generate manual handoff packet.');
         })
@@ -76,9 +106,44 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
         });
       return () => { current = false; };
     }
-  }, [isOpen, applicationId]);
+  }, [isOpen, applicationId, reconciliationOnly]);
 
   if (!isOpen) return null;
+
+  const packet = loadedPacket?.application_id === applicationId ? loadedPacket : null;
+  const history = historyTarget?.id === applicationId ? historyTarget : null;
+  const packetChanged = Boolean(packet && expectedPlanId && (
+    packet.handoff_plan_id !== expectedPlanId || packet.material_status !== 'VERIFIED_APPROVED'
+    || packet.review_required || packet.unresolved_gates.length > 0
+  ));
+  const dispatchChanged = Boolean(packet && expectedPlanId && (
+    (packet.gmail_dispatch_plan_id && packet.gmail_dispatch_plan_id !== rejectedGmailPlanId)
+    || (packet.lever_dispatch_plan_id && packet.lever_dispatch_plan_id !== rejectedLeverPlanId)
+  ));
+  const handoffUnavailable = packetChanged || dispatchChanged;
+  const showMaterials = !reconciliationOnly && !dispatchChannel && !(expectedPlanId && confirmSuccess);
+  const confirmationPlanId = reconciliationOnly ? undefined : packet?.handoff_plan_id;
+  const canRecord = reconciliationOnly
+    ? Boolean(history && ['SAVED', 'PREPARING', 'READY_FOR_REVIEW'].includes(history.status)
+      && !history.applied_at && history.submitted_resume_snapshot === null && history.submitted_cover_letter_snapshot === null)
+    : Boolean(packet && !handoffUnavailable && !dispatchChannel && !leverConfirmed
+      && !packet.unresolved_gates.includes('APPLICATION_NOT_OPEN_FOR_SUBMISSION'));
+  const confirmationVersion = reconciliationOnly ? history?.version : packet?.application_version;
+
+  const startDispatch = (channel: 'GMAIL' | 'LEVER' | 'BROWSER') => {
+    setDispatchChannel(channel);
+    setDispatchPending(true);
+  };
+
+  const finishDispatch = () => {
+    setDispatchPending(false);
+    onDispatchSettled?.();
+  };
+
+  const observeDispatch = (channel: 'GMAIL' | 'LEVER') => {
+    setDispatchChannel(current => current ?? channel);
+    onDispatchSettled?.();
+  };
 
   const handleCopy = async (text: string, key: string) => {
     setCopyError(null);
@@ -93,16 +158,16 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
 
   const handleConfirmSubmission = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!packet || isConfirming) return;
+    if (confirmationVersion === undefined || !canRecord || isConfirming || confirmSuccess) return;
     setIsConfirming(true);
     setConfirmError(null);
     try {
       await api.confirmSubmission(applicationId, {
         applied_at: new Date(appliedAt).toISOString(),
         notes: notes.trim() || undefined,
-        expected_version: packet.application_version,
-        ...(packet.handoff_plan_id ? {
-          handoff_plan_id: packet.handoff_plan_id,
+        expected_version: confirmationVersion,
+        ...(confirmationPlanId && packet ? {
+          handoff_plan_id: confirmationPlanId,
           resume_markdown: packet.resume_markdown,
           cover_letter_markdown: packet.cover_letter_markdown,
         } : { record_without_materials: true }),
@@ -134,6 +199,13 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const gmailPlanId = expectedPlanId
+    ? (rejectedGmailPlanId ? null : packet?.handoff_plan_id)
+    : (packet?.gmail_dispatch_plan_id ?? packet?.handoff_plan_id);
+  const leverPlanId = expectedPlanId
+    ? (rejectedLeverPlanId ? null : packet?.handoff_plan_id)
+    : (packet?.lever_dispatch_plan_id ?? packet?.handoff_plan_id);
+
   return (
     <dialog
       id="manual-handoff-modal"
@@ -142,7 +214,7 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
       aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
-        if (!isConfirming) onClose();
+        if (!isConfirming && !dispatchPending) onClose();
       }}
       style={{
         backgroundColor: 'var(--color-bg-card, #ffffff)',
@@ -162,10 +234,12 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
         <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--color-border, #e2e8f0)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
             <h2 id={titleId} style={{ margin: 0, fontSize: '17px', fontWeight: 600 }}>
-              📦 Manual Application Handoff Packet
+              {reconciliationOnly ? 'Reconcile application submission' : '📦 Manual Application Handoff Packet'}
             </h2>
             <span style={{ fontSize: '12px', color: 'var(--color-text-secondary, #64748b)' }}>
-              {packet ? `${packet.job_title} at ${packet.employer_handle}` : isLoading ? 'Loading handoff materials…' : null}
+              {packet ? `${packet.job_title} at ${packet.employer_handle}` : isLoading
+                ? reconciliationOnly ? 'Loading tracking record…' : 'Loading handoff materials…'
+                : null}
             </span>
           </div>
           <button
@@ -174,7 +248,7 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
             ref={closeRef}
             aria-label="Close handoff"
             onClick={onClose}
-            disabled={isConfirming}
+            disabled={isConfirming || dispatchPending}
             style={{ background: 'none', border: 'none', fontSize: '18px', cursor: 'pointer', color: '#64748b' }}
           >
             ✕
@@ -185,7 +259,7 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
         <div style={{ padding: '20px', overflowY: 'auto', flex: 1 }}>
           {isLoading && (
             <div role="status" style={{ textAlign: 'center', padding: '40px', color: '#64748b' }}>
-              Preparing application materials and checking eligibility…
+              {reconciliationOnly ? 'Checking the current application version…' : 'Preparing application materials and checking eligibility…'}
             </div>
           )}
 
@@ -195,8 +269,15 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
             </div>
           )}
 
-          {packet && (
+          {handoffUnavailable && (
+            <p role="alert">{dispatchChanged
+              ? 'A delivery record appeared. Close Handoff and refresh the application outcome.'
+              : 'The approved packet has changed or no longer passes current checks. Close Handoff and validate it again.'}</p>
+          )}
+
+          {packet && !handoffUnavailable && (
             <div>
+              {showMaterials && <div>
               {/* Destination URL & Status Banner */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '16px', backgroundColor: '#f8fafc', padding: '12px', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
                 <div>
@@ -413,18 +494,53 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
                 </div>
               )}
 
-              {/* Confirm Submission Section */}
+              </div>}
+
+              {dispatchChannel && <p role="status">Close Handoff and refresh the delivery outcome before using another application channel.</p>}
+              {!reconciliationOnly && (!expectedPlanId || !confirmSuccess) && gmailPlanId && (!dispatchChannel || dispatchChannel === 'GMAIL') && (
+                <GmailApplicationPanel key={`gmail:${gmailPlanId}`} planId={gmailPlanId}
+                  disabled={Boolean(expectedPlanId && isConfirming)}
+                  onDispatchStarted={expectedPlanId ? () => startDispatch('GMAIL') : undefined}
+                  onDispatchSettled={expectedPlanId ? finishDispatch : undefined}
+                  onExistingDelivery={expectedPlanId ? () => observeDispatch('GMAIL') : undefined} />
+              )}
+              {!reconciliationOnly && !confirmSuccess && leverPlanId && (!dispatchChannel || dispatchChannel === 'LEVER') && (
+                <LeverApplicationPanel
+                  key={`lever:${leverPlanId}`}
+                  planId={leverPlanId}
+                  disabled={isConfirming}
+                  onDispatchStarted={expectedPlanId ? () => startDispatch('LEVER') : undefined}
+                  onDispatchSettled={expectedPlanId ? finishDispatch : undefined}
+                  onExistingDelivery={expectedPlanId ? () => observeDispatch('LEVER') : undefined}
+                  onConfirmed={() => {
+                    setLeverConfirmed(true);
+                    if (!expectedPlanId) onSubmissionConfirmed?.();
+                  }}
+                />
+              )}
+              {!reconciliationOnly && !confirmSuccess && packet.browser_dispatch_plan_id && (!dispatchChannel || dispatchChannel === 'BROWSER') && (
+                <BrowserApplicationPanel key={packet.browser_dispatch_plan_id} planId={packet.browser_dispatch_plan_id}
+                  disabled={isConfirming} onStarted={() => startDispatch('BROWSER')} onSettled={finishDispatch}
+                  onConfirmed={() => { if (!expectedPlanId) onSubmissionConfirmed?.(); }} />
+              )}
+            </div>
+          )}
+
+          {reconciliationOnly && history && !canRecord && <p role="status">This application is closed to new confirmations.</p>}
+          {(reconciliationOnly ? history !== null : packet !== null && !handoffUnavailable) && (
               <div
-                hidden={packet.unresolved_gates.includes('APPLICATION_NOT_OPEN_FOR_SUBMISSION')}
+                hidden={!canRecord}
                 style={{ marginTop: '20px', borderTop: '1px solid #e2e8f0', paddingTop: '16px' }}
               >
                 <h3 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '6px' }}>
-                  {packet.handoff_plan_id ? 'Confirm Manual Application Submission' : 'Record a Past Submission'}
+                  {confirmationPlanId ? 'Confirm Manual Application Submission' : 'Record a Past Submission'}
                 </h3>
                 <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 12px 0' }}>
-                  {packet.handoff_plan_id
+                  {confirmationPlanId
                     ? 'Confirm that you already submitted these materials on the employer’s portal.'
-                    : 'Record the date and any notes for a submission you already made.'}
+                    : reconciliationOnly
+                      ? 'Record a submission you verified independently. This records your confirmation without attaching submitted materials.'
+                      : 'Record the date and any notes for a submission you already made.'}
                 </p>
 
                 {confirmSuccess ? (
@@ -447,6 +563,7 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
                           id={submittedAtId}
                           type="datetime-local"
                           required
+                          max={currentLocalMinute()}
                           value={appliedAt}
                           onChange={(e) => setAppliedAt(e.target.value)}
                           className="form-control"
@@ -486,13 +603,12 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
                         disabled={isConfirming}
                         style={{ padding: '8px 16px', fontSize: '12px', fontWeight: 600 }}
                       >
-                        {isConfirming ? 'Recording…' : packet.handoff_plan_id ? 'Confirm Manual Submission' : 'Record Past Submission'}
+                        {isConfirming ? 'Recording…' : confirmationPlanId ? 'Confirm Manual Submission' : 'Record Past Submission'}
                       </button>
                     </div>
                   </form>
                 )}
               </div>
-            </div>
           )}
         </div>
     </dialog>

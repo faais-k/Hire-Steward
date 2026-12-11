@@ -31,6 +31,11 @@ from backend.app.api.routes.ai_router import router as ai_router
 from backend.app.api.routes.preparation import router as preparation_router
 from backend.app.api.routes.data_portability import router as data_portability_router
 from backend.app.api.routes.interview import router as interview_router
+from backend.app.api.routes.local_campaign import router as local_campaign_router
+from backend.app.api.routes.gmail_connection import router as gmail_connection_router
+from backend.app.api.routes.lever_dispatch import router as lever_dispatch_router
+from backend.app.api.routes.browser_dispatch import router as browser_dispatch_router
+from backend.app.api.routes.greenhouse_questions import router as greenhouse_questions_router
 from backend.app.api.schemas import error_response
 from backend.app.db.session import make_session_factory
 from backend.app.evidence_config import EvidenceSettings, evidence_settings_from_environment
@@ -335,10 +340,15 @@ def create_app(
     app.include_router(application_tracking_router)
     app.include_router(settings_router)
     app.include_router(source_registry_router)
+    app.include_router(greenhouse_questions_router)
     app.include_router(ai_router)
     app.include_router(preparation_router)
     app.include_router(data_portability_router)
     app.include_router(interview_router)
+    app.include_router(local_campaign_router)
+    app.include_router(gmail_connection_router)
+    app.include_router(lever_dispatch_router)
+    app.include_router(browser_dispatch_router)
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon():

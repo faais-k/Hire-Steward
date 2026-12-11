@@ -18,23 +18,29 @@ Guarantees:
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+import re
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from backend.app.adapters.source_registry import is_public_board_authorized
 from backend.app.db.models import (
     ApplicationAttempt,
     CompensationAssessment,
     CompensationPreference,
     EmployerSubscription,
+    GmailDispatch,
     JobPosting,
     JobPostingSnapshot,
+    LeverDispatch,
+    BrowserDispatch,
+    SubmissionPlanModel,
     TrackedApplication,
     UserSettingsModel,
 )
@@ -46,11 +52,17 @@ from backend.app.domain.compensation import (
     ReportedCompensationStatus,
     assess_compensation,
 )
-from backend.app.domain.compensation_provenance import verify_ashby_compensation
+from backend.app.domain.compensation_provenance import verify_ashby_compensation, verify_lever_compensation
 from backend.app.domain.job_posting import JobDiscoveryError
+from backend.app.domain.local_campaign import has_unpaid_indicator
 from backend.app.services.job_discovery import verify_source_authorization_gate
 from backend.app.services.preferences import get_minimum_compensation
-from backend.app.services.user_settings import get_user_settings
+
+DAILY_APPLICATION_CAP_REACHED = "DAILY_APPLICATION_CAP_REACHED"
+DAILY_APPLICATION_CAP_EXPLANATION = "The configured daily application cap has been reached."
+_WORKSPACE_TIMEZONE = ZoneInfo("Asia/Kolkata")
+_COMPENSATION_VERIFIERS = {"ashby": verify_ashby_compensation, "lever": verify_lever_compensation}
+_ADDITIONAL_UNPAID_TERMS = re.compile(r"\b(?:looking for a volunteer|no salary provided)\b", re.IGNORECASE)
 
 
 class EligibilityDecision(StrEnum):
@@ -81,7 +93,7 @@ class CooldownEligibilityResult:
     explanation: str
     is_clear: bool
     requires_review: bool
-    cooldown_days: int = 30
+    cooldown_days: int = 14
     prior_application_id: str | None = None
     days_since_prior: float | None = None
     prior_status: str | None = None
@@ -97,10 +109,65 @@ class SubmissionEligibilityReport:
     cooldown: CooldownEligibilityResult
     blocking_reasons: list[str] = field(default_factory=list)
     review_reasons: list[str] = field(default_factory=list)
+    is_daily_cap_clear: bool = True
 
     @property
     def is_fully_eligible(self) -> bool:
         return self.overall_decision == EligibilityDecision.ELIGIBLE
+
+
+def _current_snapshot(session: Session, posting: JobPosting) -> JobPostingSnapshot | None:
+    return session.scalar(select(JobPostingSnapshot).where(
+        JobPostingSnapshot.posting_id == posting.id,
+        JobPostingSnapshot.source_raw_hash == posting.current_raw_hash,
+    ))
+
+
+def _description(snapshot: JobPostingSnapshot | None) -> Counter[str]:
+    if snapshot is None or not snapshot.description_plain:
+        return Counter()
+    return Counter(re.findall(r"\w+", snapshot.description_plain.casefold()))
+
+
+def _posting_similarity(
+    session: Session, posting: JobPosting, prior: JobPosting, posting_hash: str | None = None,
+) -> bool | None:
+    if posting.id == prior.id:
+        return True
+    current = _description(_current_snapshot(session, posting))
+    if posting_hash:
+        prior_snapshot = session.scalar(select(JobPostingSnapshot).where(
+            JobPostingSnapshot.posting_id == prior.id, JobPostingSnapshot.source_raw_hash == posting_hash,
+        ))
+    else:
+        prior_snapshot = _current_snapshot(session, prior)
+    previous = _description(prior_snapshot)
+    if not current or not previous:
+        return None
+    # An 80% symmetric token overlap tolerates small edits and formatting changes
+    # without turning unrelated jobs at the same employer into duplicates.
+    return 10 * (current & previous).total() >= 4 * (current.total() + previous.total())
+
+
+def _annual_compensation_floor(
+    preference: CompensationPreference, snapshot: JobPostingSnapshot | None,
+) -> Decimal | None:
+    remote = preference.remote_compensation_floor_inr_monthly
+    onsite_hybrid = preference.onsite_hybrid_compensation_floor_inr_monthly
+    if remote is None and onsite_hybrid is None:
+        return preference.amount
+    workplace = re.sub(r"[\s_-]+", "", (snapshot.workplace_type or "").casefold()) if snapshot else ""
+    monthly = {"remote": remote, "onsite": onsite_hybrid, "hybrid": onsite_hybrid}.get(workplace)
+    return monthly * 12 if monthly is not None else None
+
+
+def _unknown_workplace() -> CompensationEligibilityResult:
+    return CompensationEligibilityResult(
+        outcome=EligibilityDecision.REVIEW_REQUIRED,
+        reason_code="WORKPLACE_UNKNOWN",
+        explanation="Verify the job's workplace arrangement to select the applicable compensation floor.",
+        is_eligible=False, requires_review=True,
+    )
 
 
 def evaluate_compensation_eligibility(
@@ -119,26 +186,43 @@ def evaluate_compensation_eligibility(
     5. An LLM or score CANNOT override the decision.
     """
     pref = get_minimum_compensation(session)
-    threshold = pref.amount
+    snapshot = _current_snapshot(session, posting)
+    threshold = _annual_compensation_floor(pref, snapshot)
     currency = pref.currency
     period = pref.period
+
+    if snapshot and (
+        has_unpaid_indicator(snapshot.title, snapshot.description_plain)
+        or _ADDITIONAL_UNPAID_TERMS.search(snapshot.description_plain or "")
+    ):
+        return CompensationEligibilityResult(
+            outcome=EligibilityDecision.BLOCKED, reason_code="UNPAID_ROLE",
+            explanation="Posting text indicates an unpaid position, which is strictly prohibited by policy.",
+            is_eligible=False, requires_review=False, threshold_amount=threshold,
+            threshold_currency=currency, threshold_period=period,
+            reported_status=ReportedCompensationStatus.UNPAID.value,
+        )
 
     if require_trusted_provenance:
         subscription = session.get(EmployerSubscription, posting.subscription_id, populate_existing=True)
         evidence = None
         reason = "COMPENSATION_PROVENANCE_REQUIRED"
-        if posting.compensation_provenance and subscription and subscription.source_name == "ashby":
+        verifier = _COMPENSATION_VERIFIERS.get(subscription.source_name) if subscription else None
+        if posting.compensation_provenance and subscription and verifier:
             try:
-                verify_source_authorization_gate(session, "ashby", subscription.id)
+                verify_source_authorization_gate(session, subscription.source_name, subscription.id)
             except JobDiscoveryError:
                 reason = "COMPENSATION_PROVENANCE_SOURCE_UNAVAILABLE"
             else:
-                snapshot = session.scalar(select(JobPostingSnapshot).where(
-                    JobPostingSnapshot.posting_id == posting.id,
-                    JobPostingSnapshot.source_raw_hash == posting.current_raw_hash,
-                ))
+                if subscription.source_name == "lever" and not is_public_board_authorized("lever", subscription.employer_handle):
+                    return CompensationEligibilityResult(
+                        outcome=EligibilityDecision.REVIEW_REQUIRED, reason_code="COMPENSATION_PROVENANCE_SOURCE_UNAVAILABLE",
+                        explanation="The compensation source is no longer authorized.",
+                        is_eligible=False, requires_review=True, threshold_amount=threshold,
+                        threshold_currency=currency, threshold_period=period,
+                    )
                 if snapshot is not None:
-                    evidence, reason = verify_ashby_compensation(
+                    evidence, reason = verifier(
                         posting.compensation_provenance, board=subscription.employer_handle, posting_id=posting.posting_id,
                         job_url=snapshot.canonical_url, raw_hash=posting.current_raw_hash,
                         title=snapshot.title, description=snapshot.description_plain or "", now=datetime.now(timezone.utc),
@@ -150,7 +234,9 @@ def evaluate_compensation_eligibility(
                 is_eligible=False, requires_review=True, threshold_amount=threshold,
                 threshold_currency=currency, threshold_period=period,
             )
-        decision = assess_compensation(evidence, minimum_annual=threshold)
+        decision = assess_compensation(evidence, minimum_annual=threshold if threshold is not None else pref.amount)
+        if threshold is None and decision.outcome in {"MEETS_THRESHOLD", "BLOCKED"} and decision.reason_code != "UNPAID_ROLE":
+            return _unknown_workplace()
         outcome = EligibilityDecision.ELIGIBLE if decision.outcome == "MEETS_THRESHOLD" else EligibilityDecision(decision.outcome)
         return CompensationEligibilityResult(
             outcome=outcome,
@@ -173,31 +259,6 @@ def evaluate_compensation_eligibility(
     )
 
     if assessment is None:
-        # Check if job snapshot has explicit unpaid indicators
-        snapshot = session.scalar(
-            select(JobPostingSnapshot)
-            .where(JobPostingSnapshot.posting_id == posting.id)
-            .order_by(JobPostingSnapshot.captured_at.desc())
-            .limit(1)
-        )
-        text_content = ""
-        if snapshot:
-            text_content = f"{snapshot.title} {snapshot.description_plain or ''}".lower()
-
-        if any(marker in text_content for marker in ["unpaid", "volunteer", "no salary", "for college credit only", "0 stipend"]):
-            return CompensationEligibilityResult(
-                outcome=EligibilityDecision.BLOCKED,
-                reason_code="UNPAID_ROLE",
-                explanation="Posting text indicates an unpaid position, which is strictly prohibited by policy.",
-                is_eligible=False,
-                requires_review=False,
-                threshold_amount=threshold,
-                threshold_currency=currency,
-                threshold_period=period,
-                reported_status=ReportedCompensationStatus.UNPAID.value,
-                evidence_verification_state=EvidenceVerificationState.UNVERIFIED.value,
-            )
-
         return CompensationEligibilityResult(
             outcome=EligibilityDecision.REVIEW_REQUIRED,
             reason_code="NO_VERIFIED_COMPENSATION_ASSESSMENT",
@@ -291,7 +352,9 @@ def evaluate_compensation_eligibility(
         recurring=assessment.source_recurring,
     )
 
-    comp_decision = assess_compensation(comp_evidence, minimum_annual=threshold)
+    comp_decision = assess_compensation(comp_evidence, minimum_annual=threshold if threshold is not None else pref.amount)
+    if threshold is None and comp_decision.outcome in {"MEETS_THRESHOLD", "BLOCKED"}:
+        return _unknown_workplace()
 
     if comp_decision.outcome in ("MEETS_THRESHOLD", "ELIGIBLE"):
         return CompensationEligibilityResult(
@@ -345,20 +408,14 @@ def evaluate_same_company_cooldown(
     posting: JobPosting,
     current_application_id: str | None = None,
     as_of: datetime | None = None,
+    *,
+    exclude_gmail_dispatch_id: str | None = None,
+    exclude_lever_dispatch_id: str | None = None,
+    exclude_browser_dispatch_id: str | None = None,
 ) -> CooldownEligibilityResult:
-    """Evaluate same-company duplicate cooldown against persisted application history.
-
-    Rules:
-    1. Checks candidate settings for `same_company_cooldown_days` (default 30 days).
-    2. Identifies employer identity via `subscription_id` or `employer_handle`.
-    3. Searches for previous applications to the same employer in active pursuit
-       (`APPLIED`, `INTERVIEWING`, `OFFER_RECEIVED`).
-    4. Previous applications marked `REJECTED` or `WITHDRAWN` do NOT trigger active cooldown.
-    5. Applications missing both `applied_at` and `created_at` require review (fail closed).
-    6. Timing: elapsed seconds < (cooldown_days * 86400) -> BLOCKED; >= -> ELIGIBLE.
-    """
-    settings_dict = get_user_settings(session)
-    cooldown_days = int(settings_dict.get("same_company_cooldown_days", 30))
+    """Evaluate recent substantially identical applications at the same employer."""
+    settings = session.get(UserSettingsModel, "default", populate_existing=True)
+    cooldown_days = settings.same_company_cooldown_days if settings is not None else 14
 
     if cooldown_days <= 0:
         return CooldownEligibilityResult(
@@ -403,7 +460,7 @@ def evaluate_same_company_cooldown(
         normalized = employer_handle.strip().lower()
         matching_subs = session.scalars(
             select(EmployerSubscription.id).where(
-                func.lower(EmployerSubscription.employer_handle) == normalized
+                func.lower(func.trim(EmployerSubscription.employer_handle)) == normalized
             )
         ).all()
         sub_ids = list(set(sub_ids) | set(matching_subs))
@@ -423,10 +480,11 @@ def evaluate_same_company_cooldown(
             cooldown_days=cooldown_days,
         )
 
-    # Find all posting IDs associated with these employer subscriptions
-    matching_posting_ids = session.scalars(
-        select(JobPosting.id).where(JobPosting.subscription_id.in_(sub_ids))
-    ).all()
+    prior_postings = {
+        row.id: row
+        for row in session.scalars(select(JobPosting).where(JobPosting.subscription_id.in_(sub_ids)))
+    }
+    matching_posting_ids = prior_postings.keys()
 
     if not matching_posting_ids:
         return CooldownEligibilityResult(
@@ -438,35 +496,65 @@ def evaluate_same_company_cooldown(
             cooldown_days=cooldown_days,
         )
 
-    # Check in-flight application attempts to prevent concurrent duplicate submissions
-    try:
-        in_flight_attempt = session.scalar(
-            select(ApplicationAttempt)
-            .join(TrackedApplication, ApplicationAttempt.application_id == TrackedApplication.id)
-            .where(
-                TrackedApplication.job_posting_id.in_(matching_posting_ids),
-                ApplicationAttempt.status.in_(["SUBMITTING", "CONFIRMATION_UNKNOWN"]),
-            )
-            .limit(1)
+    in_flight = session.execute(
+        select(ApplicationAttempt, TrackedApplication.job_posting_id)
+        .join(TrackedApplication, ApplicationAttempt.application_id == TrackedApplication.id)
+        .where(
+            TrackedApplication.job_posting_id.in_(matching_posting_ids),
+            ApplicationAttempt.status.in_(["SUBMITTING", "CONFIRMATION_UNKNOWN"]),
         )
-        if in_flight_attempt is not None:
+        .order_by(ApplicationAttempt.started_at.desc(), ApplicationAttempt.id)
+    )
+    description_review: CooldownEligibilityResult | None = None
+    for attempt, prior_id in in_flight:
+        plan = session.get(SubmissionPlanModel, attempt.submission_plan_id)
+        posting_hash = (plan.review_evidence or {}).get("posting_hash") if plan else None
+        similar = _posting_similarity(session, posting, prior_postings[prior_id], posting_hash)
+        if similar:
             return CooldownEligibilityResult(
                 outcome=EligibilityDecision.BLOCKED,
                 reason_code="ACTIVE_IN_FLIGHT_SUBMISSION",
                 explanation=(
-                    f"An in-flight submission attempt ('{in_flight_attempt.id}') with status "
-                    f"'{in_flight_attempt.status}' is currently active for this employer. "
-                    "Concurrent duplicate submissions are prohibited."
+                    f"An in-flight submission to this employer already exists for this job or a substantially "
+                    f"identical description (status '{attempt.status}')."
                 ),
                 is_clear=False,
                 requires_review=False,
                 cooldown_days=cooldown_days,
-                prior_application_id=in_flight_attempt.application_id,
-                prior_status=in_flight_attempt.status,
+                prior_application_id=attempt.application_id,
+                prior_status=attempt.status,
             )
-    except Exception:
-        # Table might not exist in SQLite unit tests
-        pass
+        if similar is None:
+            description_review = _description_review(cooldown_days, attempt.application_id, attempt.status)
+
+    for dispatch_model, exclusion, sent_status in (
+        (GmailDispatch, exclude_gmail_dispatch_id, "ACCEPTED"),
+        (LeverDispatch, exclude_lever_dispatch_id, "CONFIRMED"),
+        (BrowserDispatch, exclude_browser_dispatch_id, "CONFIRMED"),
+    ):
+        query = select(dispatch_model).where(
+            dispatch_model.posting_id.in_(matching_posting_ids),
+            (
+                (dispatch_model.status.in_(["QUEUED", "CLAIMED", "CONFIRMATION_UNKNOWN"]))
+                | ((dispatch_model.status == sent_status) & (dispatch_model.created_at > ref_time - timedelta(days=cooldown_days)))
+            ),
+        ).order_by(dispatch_model.created_at.desc(), dispatch_model.id)
+        if exclusion is not None:
+            query = query.where(dispatch_model.id != exclusion)
+        for dispatch in session.scalars(query):
+            plan = session.get(SubmissionPlanModel, dispatch.plan_id)
+            posting_hash = (plan.review_evidence or {}).get("posting_hash") if plan else None
+            similar = _posting_similarity(session, posting, prior_postings[dispatch.posting_id], posting_hash)
+            if similar:
+                return CooldownEligibilityResult(
+                    outcome=EligibilityDecision.BLOCKED,
+                    reason_code="ACTIVE_COOLDOWN" if dispatch.status == sent_status else "ACTIVE_IN_FLIGHT_SUBMISSION",
+                    explanation="An application to this employer already exists for this job or a substantially identical description.",
+                    is_clear=False, requires_review=False, cooldown_days=cooldown_days,
+                    prior_application_id=plan.application_id if plan else None, prior_status=dispatch.status,
+                )
+            if similar is None:
+                description_review = _description_review(cooldown_days, plan.application_id if plan else None, dispatch.status)
 
     # Query prior applications for this employer
     query = (
@@ -492,7 +580,22 @@ def evaluate_same_company_cooldown(
         if app.status not in active_statuses:
             continue
 
-        if app.applied_at is None:
+        effective_time = app.applied_at
+        if effective_time is not None and effective_time.tzinfo is None:
+            effective_time = effective_time.replace(tzinfo=timezone.utc)
+        if effective_time is not None and ref_time - effective_time >= timedelta(days=cooldown_days):
+            continue
+
+        plan = session.get(SubmissionPlanModel, app.approved_submission_plan_id) if app.approved_submission_plan_id else None
+        posting_hash = (plan.review_evidence or {}).get("posting_hash") if plan else None
+        similar = _posting_similarity(session, posting, prior_postings[app.job_posting_id], posting_hash)
+        if similar is False:
+            continue
+        if similar is None:
+            description_review = _description_review(cooldown_days, app.id, app.status)
+            continue
+
+        if effective_time is None:
             return CooldownEligibilityResult(
                 outcome=EligibilityDecision.REVIEW_REQUIRED,
                 reason_code="MISSING_TIMESTAMP",
@@ -504,32 +607,23 @@ def evaluate_same_company_cooldown(
                 prior_status=app.status,
             )
 
-        effective_time = app.applied_at
+        days_elapsed = (ref_time - effective_time).total_seconds() / 86400
+        return CooldownEligibilityResult(
+            outcome=EligibilityDecision.BLOCKED,
+            reason_code="ACTIVE_COOLDOWN",
+            explanation=(
+                f"Applied to a substantially identical job at this employer {days_elapsed:.1f} days ago "
+                f"(policy requires {cooldown_days} days between duplicate applications)."
+            ),
+            is_clear=False,
+            requires_review=False,
+            cooldown_days=cooldown_days,
+            prior_application_id=app.id,
+            days_since_prior=days_elapsed,
+            prior_status=app.status,
+        )
 
-        if effective_time.tzinfo is None:
-            effective_time = effective_time.replace(tzinfo=timezone.utc)
-
-        delta = ref_time - effective_time
-        days_elapsed = delta.total_seconds() / 86400.0
-
-        # Boundary check: strictly less than cooldown window is blocked
-        if delta.total_seconds() < (cooldown_days * 86400):
-            return CooldownEligibilityResult(
-                outcome=EligibilityDecision.BLOCKED,
-                reason_code="ACTIVE_COOLDOWN",
-                explanation=(
-                    f"Active cooldown in effect: Applied to this employer {days_elapsed:.1f} days ago "
-                    f"(policy requires {cooldown_days} days between applications)."
-                ),
-                is_clear=False,
-                requires_review=False,
-                cooldown_days=cooldown_days,
-                prior_application_id=app.id,
-                days_since_prior=days_elapsed,
-                prior_status=app.status,
-            )
-
-    return CooldownEligibilityResult(
+    return description_review or CooldownEligibilityResult(
         outcome=EligibilityDecision.ELIGIBLE,
         reason_code="COOLDOWN_CLEAR",
         explanation=f"No active conflicting applications within {cooldown_days}-day window.",
@@ -537,6 +631,62 @@ def evaluate_same_company_cooldown(
         requires_review=False,
         cooldown_days=cooldown_days,
     )
+
+
+def _description_review(days: int, application_id: str | None, status: str) -> CooldownEligibilityResult:
+    return CooldownEligibilityResult(
+        outcome=EligibilityDecision.REVIEW_REQUIRED,
+        reason_code="COOLDOWN_DESCRIPTION_UNKNOWN",
+        explanation="Compare the posting descriptions before applying again at this employer.",
+        is_clear=False, requires_review=True, cooldown_days=days,
+        prior_application_id=application_id, prior_status=status,
+    )
+
+
+def evaluate_daily_application_cap(
+    session: Session, *, as_of: datetime | None = None, exclude_gmail_dispatch_id: str | None = None,
+    exclude_lever_dispatch_id: str | None = None, exclude_browser_dispatch_id: str | None = None,
+) -> bool:
+    """Check the workspace's daily limit. Dispatchers must hold the policy row lock."""
+    settings = session.get(UserSettingsModel, "default", populate_existing=True)
+    if settings is None or settings.daily_application_cap is None:
+        return True
+
+    now = as_of or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    day = now.astimezone(_WORKSPACE_TIMEZONE).date()
+    start = datetime.combine(day, time.min, _WORKSPACE_TIMEZONE).astimezone(timezone.utc)
+    end = datetime.combine(day + timedelta(days=1), time.min, _WORKSPACE_TIMEZONE).astimezone(timezone.utc)
+    applied = select(TrackedApplication.job_posting_id).where(
+        TrackedApplication.applied_at >= start, TrackedApplication.applied_at < end,
+    )
+    in_flight = select(TrackedApplication.job_posting_id).join(
+        ApplicationAttempt, ApplicationAttempt.application_id == TrackedApplication.id,
+    ).where(
+        ApplicationAttempt.status.in_(["SUBMITTING", "CONFIRMATION_UNKNOWN"]),
+        ApplicationAttempt.started_at >= start, ApplicationAttempt.started_at < end,
+    )
+    gmail = select(GmailDispatch.posting_id).where(
+        GmailDispatch.status.in_(["CLAIMED", "ACCEPTED", "CONFIRMATION_UNKNOWN"]),
+        GmailDispatch.created_at >= start, GmailDispatch.created_at < end,
+    )
+    if exclude_gmail_dispatch_id is not None:
+        gmail = gmail.where(GmailDispatch.id != exclude_gmail_dispatch_id)
+    lever = select(LeverDispatch.posting_id).where(
+        LeverDispatch.status.in_(["CLAIMED", "CONFIRMED", "CONFIRMATION_UNKNOWN"]),
+        LeverDispatch.created_at >= start, LeverDispatch.created_at < end,
+    )
+    if exclude_lever_dispatch_id is not None:
+        lever = lever.where(LeverDispatch.id != exclude_lever_dispatch_id)
+    browser = select(BrowserDispatch.posting_id).where(
+        BrowserDispatch.status.in_(["QUEUED", "CLAIMED", "CONFIRMED", "CONFIRMATION_UNKNOWN"]),
+        BrowserDispatch.created_at >= start, BrowserDispatch.created_at < end,
+    )
+    if exclude_browser_dispatch_id is not None:
+        browser = browser.where(BrowserDispatch.id != exclude_browser_dispatch_id)
+    used = session.scalar(select(func.count()).select_from(applied.union(in_flight, gmail, lever, browser).subquery()))
+    return used is not None and used < settings.daily_application_cap
 
 
 def evaluate_submission_eligibility(
@@ -569,6 +719,7 @@ def evaluate_submission_eligibility(
         current_application_id=current_application_id,
         as_of=as_of,
     )
+    cap_clear = evaluate_daily_application_cap(session, as_of=as_of)
 
     blocking_reasons: list[str] = []
     review_reasons: list[str] = []
@@ -582,6 +733,8 @@ def evaluate_submission_eligibility(
         blocking_reasons.append(cooldown_res.explanation)
     elif cooldown_res.outcome == EligibilityDecision.REVIEW_REQUIRED:
         review_reasons.append(cooldown_res.explanation)
+    if not cap_clear:
+        blocking_reasons.append(DAILY_APPLICATION_CAP_EXPLANATION)
 
     if blocking_reasons:
         overall = EligibilityDecision.BLOCKED
@@ -602,7 +755,13 @@ def evaluate_submission_eligibility(
                 "overall_decision": overall.value,
                 "is_compensation_eligible": comp_res.is_eligible,
                 "is_cooldown_clear": cooldown_res.is_clear,
+                "is_daily_cap_clear": cap_clear,
                 "compensation_reason": comp_res.reason_code,
+                "compensation_threshold_amount": (
+                    str(comp_res.threshold_amount) if comp_res.threshold_amount is not None else None
+                ),
+                "compensation_threshold_currency": comp_res.threshold_currency,
+                "compensation_threshold_period": comp_res.threshold_period,
                 "cooldown_reason": cooldown_res.reason_code,
                 "blocking_reasons": blocking_reasons,
                 "review_reasons": review_reasons,
@@ -621,4 +780,5 @@ def evaluate_submission_eligibility(
         cooldown=cooldown_res,
         blocking_reasons=blocking_reasons,
         review_reasons=review_reasons,
+        is_daily_cap_clear=cap_clear,
     )

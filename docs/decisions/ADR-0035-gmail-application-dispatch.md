@@ -1,0 +1,9 @@
+# ADR-0035 Gmail application dispatch
+
+Gmail dispatch is a candidate-confirmed action. Launch must explicitly enable it and configure an exact recipient allowlist. The current public posting must identify the recipient as an application channel and must not require a web portal. Other messages stay in the existing draft-only workflow. The posting observation comes from the same exact-board transport trust boundary used by public requirement ranking.
+
+Reuse FR-37 and immutable review. Build the subject, body and attachment from the current approved packet. Show the full recipient and message, the attachment hash and a digest for the selected materials. Require the candidate to confirm that digest. Do not expose a general-purpose send endpoint or allow arbitrary message content.
+
+Before handing bytes to Gmail, atomically write a durable outbox record. Serialize the cap and duplicate check with the existing compensation-policy lock. The default cap is five claims per local day, including unresolved sends. After any token refresh and while holding the Gmail connection lock, recheck the source, destination, packet and approval. Keep those PostgreSQL locks through the single bounded request and outcome write. A repeated request returns the existing record. A failed or ambiguous delivery never schedules an automatic resend. A process interruption after a durable claim leaves the outcome unknown. Gmail acceptance records a message ID separately from application confirmation. The application stays in its current stage until the candidate records the employer outcome.
+
+Keep packet, message and recipient evidence in the local protected database. Audit events contain only action outcomes and identifiers. Use the send-only Google grant, fixed endpoint and separate flow for revocation. Backend contract verification uses only synthetic data and mocked Gmail transport. A real test requires an explicitly authorized Google account and recipient.
