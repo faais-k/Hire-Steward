@@ -26,6 +26,14 @@ from backend.app.services.redis_runtime import redis_runtime_from_environment
 from backend.tests.integration.conftest import PostgresDatabase, upgrade
 
 
+def restart_stopped_service(compose, service):
+    container_id = compose("ps", "-a", "-q", service, capture=True).strip()
+    assert container_id
+    # Compose 2.38.2 supports --wait on up, but not on start. Keep the exact container.
+    compose("up", "-d", "--no-deps", "--no-recreate", "--pull", "never", "--wait", "--wait-timeout", "60", service)
+    assert compose("ps", "-q", service, capture=True).strip() == container_id
+
+
 def verify_runtime(compose, pg_port, redis_password, redis_port):
     db_url = load_test_database_url()
     engine = create_engine(db_url, connect_args=postgres_connect_args(db_url), pool_pre_ping=True, hide_parameters=True)
@@ -99,7 +107,7 @@ def verify_runtime(compose, pg_port, redis_password, redis_port):
         first = enqueue()
         assert worker.run_once(), "Canonical database fallback did not settle work during Redis outage"
 
-        compose("start", "--wait", "--wait-timeout", "60", "redis")
+        restart_stopped_service(compose, "redis")
         assert client.get("compose:aof-probe") == "synthetic"
         assert queue.receive("after-redis-start") == pending
         queue.acknowledge(pending)
@@ -119,7 +127,7 @@ def verify_runtime(compose, pg_port, redis_password, redis_port):
         assert group["last-delivered-id"] != pending.message_id and group["pending"] == 0
 
         compose("stop", "db")
-        compose("start", "--wait", "--wait-timeout", "60", "db")
+        restart_stopped_service(compose, "db")
         with factory() as session:
             assert session.connection().exec_driver_sql("SELECT current_database()").scalar_one() == "jobpilot_test"
             for task_id in (first, second):
