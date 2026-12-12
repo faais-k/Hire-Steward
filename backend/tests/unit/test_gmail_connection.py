@@ -13,8 +13,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx
 import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
 
 from backend.app.api.routes import gmail_connection as gmail_routes
+from backend.app.db.models import IntegrationConnection
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 from backend.app.services import gmail_connection as gmail_service
 from backend.app.services.gmail_connection import (
     GMAIL_SEND_SCOPE,
@@ -148,6 +152,8 @@ def test_local_routes_report_revocation_pending_and_retry_without_relinking(tmp_
     manager = GmailConnection(settings=_settings(tmp_path), transport=httpx.MockTransport(provider))
     monkeypatch.setattr(gmail_routes, "gmail_connection", manager)
     app = FastAPI()
+    engine = create_migrated_sqlite_engine()
+    app.state.session_factory = sessionmaker(bind=engine)
     app.include_router(gmail_routes.router)
     headers = {"Origin": "http://localhost"}
     prefix = "/api/v1/integrations/gmail"
@@ -161,11 +167,15 @@ def test_local_routes_report_revocation_pending_and_retry_without_relinking(tmp_
         assert _callback(auth_url, state=state, code="synthetic").status_code == 200
         revoked = client.post(f"{prefix}/revoke", headers=headers)
         assert revoked.status_code == 503
+        with app.state.session_factory() as session:
+            row = session.scalars(select(IntegrationConnection)).one()
+            assert row.provider == "GMAIL" and row.revoked
         assert client.get(f"{prefix}/status", headers=headers).json()["state"] == "revocation_pending"
         assert client.post(f"{prefix}/connect", headers=headers).status_code == 409
         assert len(list(tmp_path.iterdir())) == 1
         assert client.post(f"{prefix}/revoke", headers=headers).json()["state"] == "disconnected"
     assert [str(request.url) for request in requests] == [GOOGLE_TOKEN_ENDPOINT, GOOGLE_REVOKE_ENDPOINT, GOOGLE_REVOKE_ENDPOINT]
+    engine.dispose()
 
 
 def _authorized_tokens(**updates):
@@ -217,6 +227,7 @@ def test_refresh_atomically_rotates_encrypted_tokens_and_accepts_omitted_scope(t
     sealed, = tmp_path.iterdir()
     original_bytes = sealed.read_bytes()
     original = json.loads(Fernet(settings.encryption_key).decrypt(original_bytes))
+    scope = manager.authority_scope()
 
     assert manager.refresh() == {"state": "connected", "error": None}
     refreshed_bytes = sealed.read_bytes()
@@ -226,11 +237,33 @@ def test_refresh_atomically_rotates_encrypted_tokens_and_accepts_omitted_scope(t
     assert refreshed["access_token"] == "synthetic-new-access"
     assert refreshed["refresh_token"] == "synthetic-new-refresh"
     assert refreshed["expires_at"] > original["expires_at"]
+    assert manager.authority_scope() == scope
     assert list(tmp_path.iterdir()) == [sealed]
 
     GmailConnection(settings=settings, transport=transport).revoke()
     assert len(requests) == 3
     assert not sealed.exists()
+
+
+def test_relinked_gmail_token_cannot_send_under_a_previous_scope(tmp_path):
+    requests = []
+
+    def provider(request):
+        requests.append(str(request.url))
+        if str(request.url) == GOOGLE_TOKEN_ENDPOINT:
+            return httpx.Response(200, json=_authorized_tokens())
+        assert str(request.url) == GOOGLE_REVOKE_ENDPOINT
+        return httpx.Response(200)
+
+    manager = GmailConnection(settings=_settings(tmp_path), transport=httpx.MockTransport(provider))
+    _connect(manager)
+    old_scope = manager.authority_scope()
+    manager.revoke()
+    _connect(manager)
+    assert manager.authority_scope() != old_scope
+    with pytest.raises(GmailConnectionError, match="INTEGRATION_CONNECTION_CONFIGURATION_CHANGED"):
+        manager.send_prepared_message(b"synthetic MIME", expected_scope=old_scope)
+    assert requests == [GOOGLE_TOKEN_ENDPOINT, GOOGLE_REVOKE_ENDPOINT, GOOGLE_TOKEN_ENDPOINT]
 
 
 @pytest.mark.parametrize("failure", ["broader_scope", "null_rotation", "invalid_access", "provider_reject", "timeout"])

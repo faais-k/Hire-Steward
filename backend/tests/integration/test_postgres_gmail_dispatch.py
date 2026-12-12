@@ -114,7 +114,10 @@ def test_subscription_withdrawal_after_claim_prevents_gmail_egress(
     client, email_path, subscription_id, preview = reviewed_email
     mock_egress = []
 
-    def send(message, *, authorize_dispatch):
+    monkeypatch.setattr(gmail_connection, "authority_scope", lambda: "f" * 64)
+
+    def send(message, *, authorize_dispatch, expected_scope):
+        assert expected_scope == "f" * 64
         with postgres_database.session_factory() as session:
             claim = session.scalars(select(GmailDispatch)).one()
             assert claim.status == "CLAIMED"
@@ -153,7 +156,10 @@ def test_concurrent_confirmations_share_one_postgres_claim_and_egress(
         before_claim.wait()
         return {"state": "connected", "error": None}
 
-    def send(message, *, authorize_dispatch):
+    monkeypatch.setattr(gmail_connection, "authority_scope", lambda: "f" * 64)
+
+    def send(message, *, authorize_dispatch, expected_scope):
+        assert expected_scope == "f" * 64
         authorize_dispatch()
         with postgres_database.session_factory() as session:
             claim = session.scalars(select(GmailDispatch)).one()

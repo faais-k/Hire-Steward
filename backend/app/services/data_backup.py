@@ -32,7 +32,7 @@ from alembic.script import ScriptDirectory
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from psycopg import sql
-from sqlalchemy import Row, create_engine, inspect
+from sqlalchemy import MetaData, Row, Table, create_engine, inspect, select
 from sqlalchemy.engine import Connection, URL
 
 from backend.app.db.test_target import (
@@ -997,6 +997,23 @@ def _publish_recovered_evidence(staged: Path, destination: Path) -> None:
         raise
 
 
+def _require_connection_reauthorization(connection: Connection, schema: str) -> bool:
+    if not inspect(connection).has_table("integration_connections", schema=schema):
+        return False
+    metadata = MetaData()
+    connections = Table("integration_connections", metadata, schema=schema, autoload_with=connection)
+    workspaces = Table("workspace_identity", metadata, schema=schema, autoload_with=connection)
+    workspace_id = connection.execute(select(workspaces.c.id).where(workspaces.c.singleton == 1)).scalar_one()
+    connection.execute(connections.update().where(connections.c.workspace_id == workspace_id)
+                       .values(revoked=True, epoch=connections.c.epoch + 1))
+    providers = set(connection.execute(select(connections.c.provider).where(connections.c.workspace_id == workspace_id)).scalars())
+    for provider in {"GMAIL", "LEVER"} - providers:
+        connection.execute(connections.insert().values(
+            id=str(uuid4()), workspace_id=workspace_id, provider=provider, scope_sha256=None, revoked=True, epoch=1,
+        ))
+    return True
+
+
 def restore_to_target_database(
     backup_dir: Path,
     target_database: str,
@@ -1059,6 +1076,8 @@ def restore_to_target_database(
                 verified = _restore_application_data(
                     connection, payload_path, dump_info=dump_info, schema="public", recovered_evidence=restored_evidence,
                 )
+                # Verify archived bytes first, then close local delivery authority before exposing the restored workspace.
+                requires_reauthorization = _require_connection_reauthorization(connection, "public")
                 # Preserve published evidence if the subsequent commit has an uncertain outcome.
                 _publish_recovered_evidence(restored_evidence, destination)
         finally:
@@ -1067,6 +1086,7 @@ def restore_to_target_database(
     return {
         **verified,
         "target_database": target_database,
+        "connection_reauthorization_required": requires_reauthorization,
         "evidence_directory": str(destination),
         "evidence_restored_and_verified": True,
         "manifest_authenticated": True,

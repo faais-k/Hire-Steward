@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-from hmac import compare_digest
+from hmac import compare_digest, digest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -84,6 +84,7 @@ class _StoredTokens(BaseModel):
     access_token: str = Field(max_length=8_192, pattern=r"^[A-Za-z0-9._~+/-]+=*$", repr=False)
     refresh_token: str = Field(max_length=8_192, pattern=r"^[\x21-\x7E]+$", repr=False)
     expires_at: datetime
+    binding_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{32,64}$", repr=False)
     revocation_pending: bool = False
 
 
@@ -331,7 +332,7 @@ class GmailConnection:
         return self._request_tokens(pending.settings, {
             "code": code, "code_verifier": pending.verifier, "redirect_uri": pending.redirect_uri,
             "grant_type": "authorization_code",
-        })
+        }).model_copy(update={"binding_id": token_urlsafe(32)})
 
     def _request_tokens(
         self, settings: GmailOAuthSettings, form: dict[str, str], *, previous_refresh: str | None = None,
@@ -378,10 +379,26 @@ class GmailConnection:
             raise GmailConnectionError("GMAIL_TOKEN_STORAGE_UNAVAILABLE")
         return settings, store, tokens
 
+    @staticmethod
+    def _binding(settings: GmailOAuthSettings, tokens: _StoredTokens) -> str:
+        if tokens.binding_id is not None:
+            return tokens.binding_id
+        # Legacy sealed credentials get a stable local identity without exposing the token.
+        return digest(settings.encryption_key, b"hire-steward:gmail:" + tokens.refresh_token.encode(), "sha256").hex()
+
+    @classmethod
+    def _scope(cls, settings: GmailOAuthSettings, tokens: _StoredTokens) -> str:
+        return sha256(f"{settings.client_id}:{cls._binding(settings, tokens)}".encode()).hexdigest()
+
+    def authority_scope(self) -> str:
+        with self._lock:
+            settings, _, tokens = self._active_connection()
+            return self._scope(settings, tokens)
+
     def _refresh(self, settings: GmailOAuthSettings, store: _TokenStore, tokens: _StoredTokens) -> _StoredTokens:
         refreshed = self._request_tokens(settings, {
             "grant_type": "refresh_token", "refresh_token": tokens.refresh_token,
-        }, previous_refresh=tokens.refresh_token)
+        }, previous_refresh=tokens.refresh_token).model_copy(update={"binding_id": self._binding(settings, tokens)})
         store.write(refreshed)
         return refreshed
 
@@ -390,13 +407,17 @@ class GmailConnection:
             self._refresh(*self._active_connection())
         return {"state": "connected", "error": None}
 
-    def send_prepared_message(self, message: bytes, *, authorize_dispatch: Callable[[], None] | None = None) -> GmailSendResult:
+    def send_prepared_message(
+        self, message: bytes, *, authorize_dispatch: Callable[[], None] | None = None, expected_scope: str | None = None,
+    ) -> GmailSendResult:
         """Attempt delivery once. The caller owns approval, recipient checks and outbox state."""
         if not isinstance(message, bytes) or not 0 < len(message) <= GMAIL_MAX_MESSAGE_BYTES:
             raise GmailConnectionError("GMAIL_MESSAGE_INVALID", 422)
         raw = urlsafe_b64encode(message).decode("ascii")
         with self._lock:
             settings, store, tokens = self._active_connection()
+            if expected_scope is not None and not compare_digest(expected_scope, self._scope(settings, tokens)):
+                raise GmailConnectionError("INTEGRATION_CONNECTION_CONFIGURATION_CHANGED", 409)
             if tokens.expires_at - datetime.now(timezone.utc) <= _REFRESH_BEFORE_EXPIRY:
                 tokens = self._refresh(settings, store, tokens)
             if authorize_dispatch is not None:

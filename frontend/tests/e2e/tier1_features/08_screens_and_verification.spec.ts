@@ -10,6 +10,33 @@ import { reviewFrozenPlan } from '../helpers/approval';
    Feature 42: 14 React 18 / Vite Screens
    ========================================================================= */
 test.describe('Tier 1: Feature 42 - 14 React 18 / Vite Screens', () => {
+  test('Settings reads persisted delivery access and requires a valid connection to enable it', async ({ page, request }) => {
+    const endpoint = '/api/v1/integrations/connections';
+    const initial = await request.get(endpoint, { headers: LOOPBACK_AUTH_HEADERS });
+    await expect(initial).toBeOK();
+    const lever = (await initial.json()).items.find((entry: { provider: string }) => entry.provider === 'LEVER');
+    expect(lever.state).toBe('NOT_CONFIGURED');
+    const paused = await request.put(`${endpoint}/LEVER`, { headers: LOOPBACK_AUTH_HEADERS, data: {
+      enabled: false, confirm: true, expected_revision: lever.revision,
+    } });
+    await expect(paused).toBeOK();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Toggle navigation' }).click();
+    await page.locator('#nav-settings-btn').click();
+    const panel = page.getByRole('region', { name: 'Delivery connections' });
+    await expect(panel.getByText('Delivery paused in this workspace.')).toBeVisible();
+    await panel.getByRole('button', { name: 'Enable Lever delivery' }).click();
+    await panel.getByRole('button', { name: 'Confirm enable' }).click();
+    await expect(panel.getByRole('alert')).toContainText('Refresh the connection status');
+    await panel.getByRole('button', { name: 'Refresh delivery connections' }).click();
+    await expect(panel.getByRole('button', { name: 'Enable Lever delivery' })).toBeVisible();
+    await page.reload();
+    await page.getByRole('button', { name: 'Toggle navigation' }).click();
+    await page.locator('#nav-settings-btn').click();
+    await expect(panel.getByText('Delivery paused in this workspace.')).toBeVisible();
+  });
+
   test('Local Autopilot persists a queued scan and stops without submitting anything', async ({ page, request }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');

@@ -1,9 +1,12 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../api/client';
 import { SettingsView } from '../views/SettingsView';
 
 describe('Settings persistence feedback', () => {
+  beforeEach(() => { vi.spyOn(api, 'getDeliveryConnections').mockResolvedValue([]); });
+  afterEach(() => { vi.restoreAllMocks(); });
+
   it('keeps the daily cap unlimited and submits both monthly floors together', async () => {
     const saved = {
       application_cooldown_days: 14, daily_submission_cap: null, daily_application_cap: null,

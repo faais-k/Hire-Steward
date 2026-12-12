@@ -473,6 +473,14 @@ export interface CampaignDraft {
   frozen_packet?: { plan_id: string; packet_hash: string; review_state: 'UNREVIEWED' | 'USER_REVIEWED' } | null;
 }
 
+export interface DeliveryConnection {
+  provider: 'GMAIL' | 'LEVER';
+  ownership: 'CANDIDATE' | 'EMPLOYER';
+  operation: 'SEND_APPLICATION_EMAIL' | 'SUBMIT_APPLICATION';
+  state: 'NOT_CONFIGURED' | 'AVAILABLE' | 'REVOKED' | 'CONFIGURATION_CHANGED';
+  revision: string;
+}
+
 export interface GmailConnectionStatus {
   state: 'not_configured' | 'unavailable' | 'connecting' | 'disconnected' | 'connect_failed' | 'connected' | 'expired' | 'revocation_pending';
   error: string | null;

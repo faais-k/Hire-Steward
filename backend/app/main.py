@@ -33,6 +33,7 @@ from backend.app.api.routes.data_portability import router as data_portability_r
 from backend.app.api.routes.interview import router as interview_router
 from backend.app.api.routes.local_campaign import router as local_campaign_router
 from backend.app.api.routes.gmail_connection import router as gmail_connection_router
+from backend.app.api.routes.integration_connections import router as integration_connections_router
 from backend.app.api.routes.lever_dispatch import router as lever_dispatch_router
 from backend.app.api.routes.browser_dispatch import router as browser_dispatch_router
 from backend.app.api.routes.greenhouse_questions import router as greenhouse_questions_router
@@ -347,6 +348,7 @@ def create_app(
     app.include_router(interview_router)
     app.include_router(local_campaign_router)
     app.include_router(gmail_connection_router)
+    app.include_router(integration_connections_router)
     app.include_router(lever_dispatch_router)
     app.include_router(browser_dispatch_router)
 

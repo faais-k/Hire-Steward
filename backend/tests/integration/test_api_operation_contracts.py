@@ -122,7 +122,7 @@ def assert_operation_access_guards(contract_app):
     }
     assert routes.keys() == contract.keys()
     assert Counter(method for method, _ in contract) == {
-        "GET": 47, "POST": 60, "PATCH": 8, "PUT": 2, "DELETE": 1,
+        "GET": 48, "POST": 60, "PATCH": 8, "PUT": 3, "DELETE": 1,
     }
     assert len({operation["operationId"] for operation in contract.values()}) == len(contract)
 
@@ -143,6 +143,7 @@ def assert_operation_access_guards(contract_app):
                 "/api/v1/preparation/plan/{plan_id}/export.docx",
                 "/api/v1/preparation/plan/{plan_id}/export.pdf",
                 "/api/v1/integrations/gmail/status",
+                "/api/v1/integrations/connections",
                 "/api/v1/integrations/gmail/plans/{plan_id}/delivery",
                 "/api/v1/integrations/browser/plans/{plan_id}/delivery",
             }:
@@ -184,7 +185,7 @@ def assert_operation_input_validation(contract_app):
                     method, path, parameter["name"],
                 )
                 exercised["query"] += 1
-    assert exercised == {"body": 49, "query": 13}
+    assert exercised == {"body": 50, "query": 13}
 
 
 def test_validation_error_openapi_matches_the_redacted_wire_response(contract_app):
@@ -693,9 +694,10 @@ def exercise_jobs_and_applications(probe):
     reference = f"contract:{uuid4()}"
     with factory() as session:
         attempt = reserve_delivery(session, second_plan["plan_id"], channel="GMAIL", source_ref=reference,
-                                   reviewed_sha256="a" * 64, destination="candidate-sandbox@example.test", attachment_sha256="b" * 64)
+                                   reviewed_sha256="a" * 64, destination="candidate-sandbox@example.test",
+                                   attachment_sha256="b" * 64, connection_scope="c" * 64)
         session.commit()
-        issue_permit(session, reference, reviewed_sha256="a" * 64, seconds=10)
+        issue_permit(session, reference, reviewed_sha256="a" * 64, seconds=10, connection_scope="c" * 64)
         settle_delivery(session, reference, "CONFIRMATION_UNKNOWN")
         session.commit()
     version = call("GET", "/applications/{application_id}", path_params=second_app)["version"]
@@ -815,6 +817,20 @@ def exercise_campaign(probe):
     }
     for action in ("connect", "revoke"):
         call("POST", f"/integrations/gmail/{action}", 503, detail="GMAIL_NOT_CONFIGURED")
+    connections = "/integrations/connections"
+    gmail, lever_status = call("GET", connections)["items"]
+    assert (gmail["provider"], gmail["ownership"], gmail["operation"], gmail["state"]) == (
+        "GMAIL", "CANDIDATE", "SEND_APPLICATION_EMAIL", "REVOKED",
+    )
+    assert (lever_status["provider"], lever_status["ownership"], lever_status["operation"], lever_status["state"]) == (
+        "LEVER", "EMPLOYER", "SUBMIT_APPLICATION", "NOT_CONFIGURED",
+    )
+    target = {"provider": "LEVER"}
+    change = {"expected_revision": lever_status["revision"], "confirm": True}
+    call("PUT", connections + "/{provider}", 409, path_params=target,
+         json={**change, "enabled": True}, detail="INTEGRATION_CONNECTION_NOT_CONFIGURED")
+    assert call("PUT", connections + "/{provider}", path_params=target,
+                json={**change, "enabled": False})["state"] == "REVOKED"
     plan = {"plan_id": ABSENT_ID}
     base = "/integrations/gmail/plans/{plan_id}"
     assert call("GET", base + "/delivery", path_params=plan) == {"delivery": None}

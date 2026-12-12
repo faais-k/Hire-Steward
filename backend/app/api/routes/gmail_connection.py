@@ -2,15 +2,18 @@
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import ExplicitConfirmation, StrictRequest, error_response
-from backend.app.db.models import GmailDispatch
+from backend.app.db.models import GmailDispatch, WorkspaceIdentity
 from backend.app.services import gmail_dispatch
 from backend.app.services.gmail_connection import GmailConnection, GmailConnectionError
+from backend.app.services.integration_connections import configure_authority, connection_state, lookup
+from backend.app.services.submission_orchestrator import SubmissionLedgerError, lock_submission_workspace
 
 router = APIRouter(prefix="/api/v1/integrations/gmail", tags=["Gmail Connection"])
 gmail_connection = GmailConnection()
@@ -58,11 +61,18 @@ class EmailDeliveryStatus(BaseModel):
     delivery: EmailDelivery | None
 
 
-def _gmail_status() -> GmailStatus:
+def _gmail_status(session: Session | None = None) -> GmailStatus:
     current = gmail_connection.status()
-    return GmailStatus(**current, send_available=(
-        gmail_dispatch.dispatch_enabled() and current["state"] in {"connected", "expired"}
-    ))
+    send_available = False
+    if session is not None and gmail_dispatch.dispatch_enabled() and current["state"] in {"connected", "expired"}:
+        workspace = session.get(WorkspaceIdentity, 1)
+        if workspace is not None:
+            try:
+                scope = gmail_connection.authority_scope()
+                send_available = connection_state(lookup(session, workspace.id, "GMAIL"), scope) == "AVAILABLE"
+            except GmailConnectionError:
+                pass
+    return GmailStatus(**current, send_available=send_available)
 
 
 def _delivery(record: GmailDispatch) -> EmailDelivery:
@@ -75,9 +85,17 @@ def _delivery(record: GmailDispatch) -> EmailDelivery:
 
 
 @router.get("/status", response_model=GmailStatus)
-def get_gmail_status(response: Response, _guard: None = Depends(require_local_same_origin)) -> GmailStatus:
+def get_gmail_status(request: Request, response: Response,
+                    _guard: None = Depends(require_local_same_origin)) -> GmailStatus:
     response.headers["Cache-Control"] = "no-store"
-    return _gmail_status()
+    factory = request.app.state.session_factory
+    if factory is None:
+        return _gmail_status()
+    try:
+        with factory() as session:
+            return _gmail_status(session)
+    except (OperationalError, ProgrammingError):
+        return _gmail_status()
 
 
 @router.post("/connect", response_model=GmailAuthorization, responses={
@@ -96,11 +114,18 @@ def connect_gmail(response: Response, _guard: None = Depends(require_local_same_
     409: error_response("Gmail connection or revocation is in progress"),
     503: error_response("Gmail revocation or credential storage is unavailable"),
 })
-def revoke_gmail(response: Response, _guard: None = Depends(require_local_same_origin)) -> GmailStatus:
+def revoke_gmail(response: Response, session: Session = Depends(get_session),
+                 _guard: None = Depends(require_local_same_origin)) -> GmailStatus:
     response.headers["Cache-Control"] = "no-store"
     try:
+        workspace = lock_submission_workspace(session)
+        configure_authority(session, workspace.id, "GMAIL", None, enabled=False)
+        # Disable local writes before entering the provider token mutex.
+        session.commit()
         gmail_connection.revoke()
-        return _gmail_status()
+        return _gmail_status(session)
+    except SubmissionLedgerError as error:
+        raise HTTPException(status_code=503, detail=error.code) from None
     except GmailConnectionError as error:
         raise HTTPException(status_code=error.http_status, detail=error.code) from None
 

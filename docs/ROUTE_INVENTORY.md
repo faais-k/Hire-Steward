@@ -2,11 +2,11 @@
 
 ## Current mounted API inventory
 
-The application exposes 118 mounted OpenAPI operations, comprising 47 GET, 60 POST, eight PATCH, two PUT and one DELETE. All 71 modifying operations declare `require_local_same_origin`. Seven sensitive GET operations use the same guard.
+The application exposes 120 mounted OpenAPI operations, comprising 48 GET, 60 POST, eight PATCH, three PUT and one DELETE. All 72 modifying operations declare `require_local_same_origin`. Eight sensitive GET operations use the same guard.
 
 The checked-in workbench is compiled before serving. A missing build returns HTTP 503 at the workbench entry, leaving health probes available. Worker lifecycle controls return HTTP 503 when the current process has no running worker. The detailed 2026-11-16 listing below is historical.
 
-The current mounted contract tests exercise all 118 operations and the same-origin boundary. Separate tests verify that pause and resume update the live worker and its stored status. The lists below retain the historical inventory. [Stage 1 verification](codex-execution/STAGE_1_FINAL_ACCEPTANCE.md) · [Earlier API contract evidence](codex-execution/API-CONTRACTS.md).
+The current mounted contract tests exercise all 120 operations and the same-origin boundary. Separate tests verify that pause and resume update the live worker and its stored status. The lists below retain the historical inventory. [Stage 1 verification](codex-execution/STAGE_1_FINAL_ACCEPTANCE.md) · [Earlier API contract evidence](codex-execution/API-CONTRACTS.md).
 
 | Method | Route | Current contract |
 | --- | --- | --- |

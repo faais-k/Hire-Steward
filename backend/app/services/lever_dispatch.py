@@ -27,7 +27,7 @@ from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import SimulationError, SimulationNotFoundError, load_authorized_packet
 from backend.app.services.submission_orchestrator import (
-    SubmissionLedgerError, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery,
+    SubmissionLedgerError, check_permit_connection, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery,
 )
 
 
@@ -75,12 +75,20 @@ def _configuration() -> tuple[LeverSubmissionCredentials, dict[str, str]]:
     return credentials, postings
 
 
-def lever_configured() -> bool:
+def lever_scope(credentials: LeverSubmissionCredentials) -> str:
+    return sha256(f"lever-us:application-write:{credentials.site}".encode()).hexdigest()
+
+
+def configured_lever_scope() -> str | None:
     try:
-        _configuration()
+        credentials, _ = _configuration()
     except LeverDispatchError:
-        return False
-    return True
+        return None
+    return lever_scope(credentials)
+
+
+def lever_configured() -> bool:
+    return configured_lever_scope() is not None
 
 
 def review_lever_application(
@@ -180,7 +188,7 @@ def send_lever_application(session: Session, plan_id: str, digest: str) -> Lever
     try:
         reserve_delivery(session, plan_id, channel="LEVER", source_ref=reference, reviewed_sha256=digest,
                          destination=f"{prepared.credentials.site}:{prepared.application.posting_id}",
-                         attachment_sha256=prepared.attachment_sha256)
+                         attachment_sha256=prepared.attachment_sha256, connection_scope=lever_scope(prepared.credentials))
     except SubmissionLedgerError as exc:
         raise LeverDispatchError(exc.code) from None
     record = LeverDispatch(
@@ -203,9 +211,12 @@ def send_lever_application(session: Session, plan_id: str, digest: str) -> Lever
         current = review_lever_application(session, plan_id, dispatch_id=dispatch_id)
         if current.digest != digest:
             raise LeverDispatchError("LEVER_SUBMISSION_CHANGED")
-        deadline = issue_permit(session, reference, reviewed_sha256=digest, seconds=15)
+        deadline = issue_permit(session, reference, reviewed_sha256=digest, seconds=15,
+                                connection_scope=lever_scope(current.credentials))
         current = review_lever_application(session, plan_id, dispatch_id=dispatch_id)
-        if current.digest != digest or datetime.now(timezone.utc) + timedelta(seconds=10) > deadline:
+        check_permit_connection(session, reference, lever_scope(current.credentials))
+        if (current.credentials != prepared.credentials or current.digest != digest
+                or datetime.now(timezone.utc) + timedelta(seconds=10) > deadline):
             raise LeverDispatchError("LEVER_SUBMISSION_CHANGED")
         # Hold the authoritative application row until provider receipt and history are settled.
         session.get(TrackedApplication, current.application_id, with_for_update=True, populate_existing=True)

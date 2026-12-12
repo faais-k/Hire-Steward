@@ -85,7 +85,10 @@ def test_mail_claim_is_durable_and_duplicate_never_dispatches_again(
     route = import_module("backend.app.api.routes.gmail_connection")
     calls = []
 
-    def send(message, *, authorize_dispatch):
+    monkeypatch.setattr(route.gmail_connection, "authority_scope", lambda: "f" * 64)
+
+    def send(message, *, authorize_dispatch, expected_scope):
+        assert expected_scope == "f" * 64
         authorize_dispatch()
         calls.append(message)
         with prep_client.app.state.session_factory() as session:

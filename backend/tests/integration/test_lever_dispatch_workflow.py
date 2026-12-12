@@ -595,14 +595,14 @@ def test_already_issued_permit_cannot_be_reissued_from_a_stale_session(controlle
     with factory.begin() as setup:
         attempt_id = reserve_delivery(
             setup, path.rsplit("/", 1)[-1], channel="LEVER", source_ref=reference, reviewed_sha256=digest,
-            destination=preview["posting_id"], attachment_sha256=preview["resume_pdf_sha256"],
+            destination=preview["posting_id"], attachment_sha256=preview["resume_pdf_sha256"], connection_scope="a" * 64,
         )
     with factory() as stale, factory() as winner:
         cached = stale.get(DeliveryAttempt, attempt_id)
-        issue_permit(winner, reference, reviewed_sha256=digest, seconds=15)
+        issue_permit(winner, reference, reviewed_sha256=digest, seconds=15, connection_scope="a" * 64)
         assert cached.state == "RESERVED"
         with pytest.raises(SubmissionLedgerError, match="SUBMISSION_PERMIT_UNAVAILABLE"):
-            issue_permit(stale, reference, reviewed_sha256=digest, seconds=15)
+            issue_permit(stale, reference, reviewed_sha256=digest, seconds=15, connection_scope="a" * 64)
     with factory() as check:
         assert check.get(DeliveryAttempt, attempt_id).state == "WRITE_INTENT"
         event = select(AuditEvent.id).where(
@@ -683,3 +683,105 @@ def test_legacy_ledger_backfill_preserves_transport_proof_and_blocks_ambiguous_c
         report = execute_restore_drill(archive, passphrase=password)
         assert report["database_restored"] and report["row_content_hashes_verified"]
         assert report["referential_integrity_verified"] and report["drill_schema_cleaned"]
+
+@pytest.mark.postgres
+def test_recovery_requires_explicit_reauthorization_of_restored_connections(controlled_lever_plan):
+    from backend.app.db.models import IntegrationConnection, WorkspaceIdentity
+    from backend.app.services.data_backup import _require_connection_reauthorization
+
+    _, factory, _, _ = controlled_lever_plan
+    with factory.begin() as session:
+        connection = session.connection()
+        if connection.dialect.name != "postgresql":
+            pytest.skip("Recovery authorization uses a native PostgreSQL schema")
+        workspace_id = session.get(WorkspaceIdentity, 1).id
+        session.add(IntegrationConnection(id=str(uuid4()), workspace_id=workspace_id, provider="LEVER",
+                                          scope_sha256="a" * 64, epoch=2, revoked=False))
+        session.flush()
+        schema = session.scalar(text("SELECT current_schema()"))
+        assert _require_connection_reauthorization(connection, schema)
+    with factory() as session:
+        rows = {row.provider: row for row in session.scalars(select(IntegrationConnection))}
+        assert rows["LEVER"].epoch == 3 and rows["LEVER"].revoked
+        assert rows["GMAIL"].epoch == 1 and rows["GMAIL"].revoked
+
+
+def test_revocation_after_permit_commit_blocks_lever_transport(controlled_lever_plan, monkeypatch):
+    client, factory, path, preview = controlled_lever_plan
+    headers = local_headers()
+    connections = "/api/v1/integrations/connections"
+    original_permit = lever_dispatch.issue_permit
+
+    def revoke_after_permit(*args, **kwargs):
+        deadline = original_permit(*args, **kwargs)
+        lever = next(row for row in client.get(connections, headers=headers).json()["items"] if row["provider"] == "LEVER")
+        result = client.put(f"{connections}/LEVER", headers=headers,
+                            json={"enabled": False, "confirm": True, "expected_revision": lever["revision"]})
+        assert result.status_code == 200 and result.json()["state"] == "REVOKED"
+        return deadline
+
+    def unexpected_submit(*_):
+        pytest.fail("A revoked connection reached the transport")
+
+    monkeypatch.setattr(lever_dispatch, "issue_permit", revoke_after_permit)
+    monkeypatch.setattr(lever_dispatch.LeverApplicationSubmissionAdapter, "submit", unexpected_submit)
+    result = client.post(f"{path}/send", headers=headers, json={
+        "confirm_send": True, "submission_sha256": preview["submission_sha256"],
+    })
+    assert result.status_code == 200 and result.json()["status"] == "REJECTED"
+    assert result.json()["error_code"] == "INTEGRATION_CONNECTION_REVOKED"
+    with factory() as session:
+        assert session.scalars(select(DeliveryAttempt.state)).one() == "PROVEN_NOT_SENT"
+        assert session.scalars(select(DeliveryReceipt)).first() is None
+
+
+def test_reenabling_lever_connection_does_not_restore_previously_reserved_grants(controlled_lever_plan):
+    client, factory, path, preview = controlled_lever_plan
+    plan_id = path.rsplit("/", 1)[-1]
+    scope = lever_dispatch.configured_lever_scope()
+    reference = f"lever:{uuid4().hex}"
+    with factory.begin() as session:
+        reserve_delivery(session, plan_id, channel="LEVER", source_ref=reference,
+                         reviewed_sha256=preview["submission_sha256"], destination=preview["posting_id"],
+                         attachment_sha256=preview["resume_pdf_sha256"], connection_scope=scope)
+    headers = local_headers()
+    connections = "/api/v1/integrations/connections"
+    state = next(row for row in client.get(connections, headers=headers).json()["items"] if row["provider"] == "LEVER")
+    for enabled in (False, True):
+        result = client.put(f"{connections}/LEVER", headers=headers, json={
+            "enabled": enabled, "confirm": True, "expected_revision": state["revision"],
+        })
+        assert result.status_code == 200
+        state = result.json()
+    assert state["state"] == "AVAILABLE"
+    with factory() as session, pytest.raises(SubmissionLedgerError, match="INTEGRATION_CONNECTION_GRANT_CHANGED"):
+        issue_permit(session, reference, reviewed_sha256=preview["submission_sha256"], seconds=15, connection_scope=scope)
+
+
+def test_lever_connection_can_be_locally_revoked_without_disabling_public_discovery(
+    controlled_lever_plan, monkeypatch,
+):
+    client, _, path, preview = controlled_lever_plan
+    headers = local_headers()
+    base = "/api/v1/integrations/connections"
+    status = client.get(base, headers=headers)
+    assert status.status_code == 200
+    lever = next(row for row in status.json()["items"] if row["provider"] == "LEVER")
+    assert lever["ownership"] == "EMPLOYER" and lever["state"] == "AVAILABLE"
+    assert "fixture-key" not in status.text
+    payload = {"enabled": False, "confirm": True, "expected_revision": lever["revision"]}
+    denied = client.put(f"{base}/LEVER", headers={**headers, "origin": "https://other.test"}, json=payload)
+    assert denied.status_code == 403
+    revoked = client.put(f"{base}/LEVER", headers=headers, json=payload)
+    assert revoked.status_code == 200 and revoked.json()["state"] == "REVOKED"
+    stale = client.put(f"{base}/LEVER", headers=headers, json={**payload, "enabled": True})
+    assert stale.status_code == 409 and stale.json()["detail"] == "INTEGRATION_CONNECTION_CHANGED"
+    calls = []
+    monkeypatch.setattr(lever_dispatch.LeverApplicationSubmissionAdapter, "submit", lambda *args: calls.append(args))
+    blocked = client.post(f"{path}/send", headers=headers, json={
+        "confirm_send": True, "submission_sha256": preview["submission_sha256"],
+    })
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"] == "INTEGRATION_CONNECTION_REVOKED"
+    assert calls == []
+    assert client.get("/api/v1/sources", headers=headers).status_code == 200

@@ -25,7 +25,7 @@ from backend.app.services.packet_docx import DOCX_MEDIA_TYPE, render_packet_docx
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import SimulationError, SimulationNotFoundError, load_authorized_packet
 from backend.app.services.submission_orchestrator import (
-    SubmissionLedgerError, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery,
+    SubmissionLedgerError, check_permit_connection, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery,
 )
 
 _ATOM = r"[A-Za-z0-9_+%-]+"
@@ -210,6 +210,10 @@ def send_application_email(
     if connection.status()["state"] not in {"connected", "expired"}:
         raise GmailDispatchError("GMAIL_CONNECTION_REQUIRED", 503)
     try:
+        connection_scope = connection.authority_scope()
+    except GmailConnectionError as exc:
+        raise GmailDispatchError(exc.code, exc.http_status) from None
+    try:
         lock_submission_workspace(session)
     except SubmissionLedgerError as exc:
         raise GmailDispatchError(exc.code) from None
@@ -239,7 +243,8 @@ def send_application_email(
     reference = f"gmail:{record_id}"
     try:
         reserve_delivery(session, plan_id, channel="GMAIL", source_ref=reference, reviewed_sha256=digest,
-                         destination=recipient, attachment_sha256=prepared.attachment_sha256)
+                         destination=recipient, attachment_sha256=prepared.attachment_sha256,
+                         connection_scope=connection_scope)
     except SubmissionLedgerError as exc:
         raise GmailDispatchError(exc.code) from None
     record = GmailDispatch(
@@ -265,13 +270,16 @@ def send_application_email(
         _, current = review_application_email(session, plan_id, recipient, dispatch_id=record_id)
         if current.digest != digest:
             raise GmailDispatchError("GMAIL_MESSAGE_CHANGED")
-        deadline = issue_permit(session, reference, reviewed_sha256=digest, seconds=20)
+        deadline = issue_permit(session, reference, reviewed_sha256=digest, seconds=20,
+                                connection_scope=connection_scope)
         _, current = review_application_email(session, plan_id, recipient, dispatch_id=record_id)
+        check_permit_connection(session, reference, connection_scope)
         if current.digest != digest or datetime.now(timezone.utc) + timedelta(seconds=10) > deadline:
             raise GmailDispatchError("GMAIL_MESSAGE_CHANGED")
 
     try:
-        result = connection.send_prepared_message(prepared.mime, authorize_dispatch=authorize_dispatch)
+        result = connection.send_prepared_message(prepared.mime, authorize_dispatch=authorize_dispatch,
+                                                  expected_scope=connection_scope)
     except (GmailDispatchError, GmailConnectionError, SubmissionLedgerError) as exc:
         session.rollback()
         outcome, details, message_id = "REJECTED", exc.code, None

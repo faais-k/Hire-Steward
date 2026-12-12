@@ -1119,9 +1119,37 @@ class DeliveryAttempt(Base):
     permit_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class IntegrationConnection(Base):
+    __tablename__ = "integration_connections"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "provider", name="uq_connection_workspace_provider"),
+        CheckConstraint("provider IN ('GMAIL', 'LEVER') AND epoch > 0", name="ck_integration_connection"),
+        CheckConstraint("revoked OR scope_sha256 IS NOT NULL", name="ck_integration_connection_scope"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspace_identity.id", ondelete="RESTRICT"))
+    provider: Mapped[str] = mapped_column(String(12))
+    scope_sha256: Mapped[str | None] = mapped_column(String(64))
+    epoch: Mapped[int] = mapped_column(Integer)
+    revoked: Mapped[bool] = mapped_column(Boolean)
+
+
 class DeliveryActionGrant(Base):
     __tablename__ = "delivery_action_grants"
-    __table_args__ = (CheckConstraint("expires_at >= issued_at", name="ck_delivery_grant_window"),)
+    __table_args__ = (
+        CheckConstraint("expires_at >= issued_at", name="ck_delivery_grant_window"),
+        CheckConstraint(
+            "(connection_id IS NULL AND connection_epoch IS NULL) OR "
+            "(connection_id IS NOT NULL AND connection_epoch IS NOT NULL AND connection_epoch > 0)",
+            name="ck_delivery_grant_connection",
+        ),
+    )
+
+    connection_id: Mapped[str | None] = mapped_column(
+        ForeignKey("integration_connections.id", name="fk_delivery_grant_connection", ondelete="RESTRICT"),
+    )
+    connection_epoch: Mapped[int | None] = mapped_column(Integer)
 
     attempt_id: Mapped[str] = mapped_column(ForeignKey("delivery_attempts.id", ondelete="RESTRICT"), primary_key=True)
     packet_sha256: Mapped[str] = mapped_column(String(64))

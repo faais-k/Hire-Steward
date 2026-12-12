@@ -30,6 +30,7 @@ import type {
   CampaignSettings,
   CampaignStatus,
   GmailConnectionStatus,
+  DeliveryConnection,
   GmailDelivery,
   GmailReview,
   LeverDelivery,
@@ -584,6 +585,20 @@ export const api = {
 
   async getCampaignDraft(candidateId: string): Promise<CampaignDraft> {
     return request(`/api/v1/campaign/candidates/${encodeURIComponent(candidateId)}/draft`, { referrerPolicy: 'same-origin' });
+  },
+
+  async getDeliveryConnections(): Promise<DeliveryConnection[]> {
+    const result = await request<{ items: DeliveryConnection[] }>('/api/v1/integrations/connections', {
+      cache: 'no-store', referrerPolicy: 'same-origin',
+    });
+    return result.items;
+  },
+
+  async updateDeliveryConnection(connection: DeliveryConnection, enabled: boolean): Promise<DeliveryConnection> {
+    return request(`/api/v1/integrations/connections/${encodeURIComponent(connection.provider)}`, {
+      method: 'PUT', cache: 'no-store',
+      body: JSON.stringify({ enabled, confirm: true, expected_revision: connection.revision }),
+    });
   },
 
   async getGmailConnection(): Promise<GmailConnectionStatus> {

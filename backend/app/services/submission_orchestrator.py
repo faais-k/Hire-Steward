@@ -14,6 +14,7 @@ from backend.app.db.models import (
 )
 from backend.app.domain.application_tracking import DeliveryAttemptView, DeliveryHistoryView
 from backend.app.services.audit import record_audit_event
+from backend.app.services.integration_connections import ConnectionAuthorityError, bind_authority, require_authority
 from backend.app.services.job_identity import identity_from_reference
 
 
@@ -160,8 +161,9 @@ def _create_attempt(
 def reserve_delivery(
     session: Session, plan_id: str, *, channel: str, source_ref: str, reviewed_sha256: str,
     destination: str, attachment_sha256: str, expires_at: datetime | None = None,
+    connection_scope: str | None = None,
 ) -> str:
-    lock_submission_workspace(session)
+    workspace = lock_submission_workspace(session)
     plan = session.get(SubmissionPlanModel, plan_id)
     if plan is None:
         raise SubmissionLedgerError("SUBMISSION_PLAN_NOT_FOUND")
@@ -177,8 +179,16 @@ def reserve_delivery(
     expiry = expires_at or now + timedelta(minutes=5)
     if expiry <= now:
         raise SubmissionLedgerError("SUBMISSION_GRANT_EXPIRED")
+    connection = None
+    if channel in {"GMAIL", "LEVER"}:
+        try:
+            connection = bind_authority(session, workspace.id, channel, connection_scope)
+        except ConnectionAuthorityError as exc:
+            raise SubmissionLedgerError(exc.code) from None
     row = _create_attempt(session, app, channel=channel, source_ref=source_ref, state="RESERVED", plan_id=plan_id)
     session.add(DeliveryActionGrant(attempt_id=row.id, packet_sha256=plan.packet_sha256,
+                                   connection_id=connection.id if connection else None,
+                                   connection_epoch=connection.epoch if connection else None,
                                    reviewed_sha256=reviewed_sha256, destination_sha256=_hash(destination),
                                    attachment_sha256=attachment_sha256, tracker_version=app.version,
                                    contract=f"{channel.lower()}-v1", issued_at=now, expires_at=expiry))
@@ -192,9 +202,11 @@ def _locked_attempt(session: Session, source_ref: str) -> DeliveryAttempt | None
     ).with_for_update().execution_options(populate_existing=True))
 
 
-def issue_permit(session: Session, source_ref: str, *, reviewed_sha256: str, seconds: int) -> datetime:
+def issue_permit(
+    session: Session, source_ref: str, *, reviewed_sha256: str, seconds: int, connection_scope: str | None = None,
+) -> datetime:
     """Commit an irrevocably possible effect before releasing a permit to the connector."""
-    lock_submission_workspace(session)
+    workspace = lock_submission_workspace(session)
     row = _locked_attempt(session, source_ref)
     if row is None or row.state != "RESERVED":
         raise SubmissionLedgerError("SUBMISSION_PERMIT_UNAVAILABLE")
@@ -212,12 +224,33 @@ def issue_permit(session: Session, source_ref: str, *, reviewed_sha256: str, sec
             or grant.tracker_version != app.version or app.approved_submission_plan_id != plan.id
             or _utc(grant.expires_at) < now + timedelta(seconds=seconds)):
         raise SubmissionLedgerError("SUBMISSION_GRANT_CHANGED")
+    if row.channel in {"GMAIL", "LEVER"}:
+        try:
+            require_authority(session, workspace.id, row.channel, connection_scope, grant.connection_id,
+                              grant.connection_epoch)
+        except ConnectionAuthorityError as exc:
+            raise SubmissionLedgerError(exc.code) from None
     deadline = now + timedelta(seconds=seconds)
     row.state = "WRITE_INTENT"
     row.permit_expires_at = deadline
     record_audit_event(session, "SUBMISSION_WRITE_INTENT", "DELIVERY_ATTEMPT", row.id, {"channel": row.channel})
     session.commit()
     return deadline
+
+
+def check_permit_connection(session: Session, source_ref: str, scope: str) -> None:
+    workspace = session.get(WorkspaceIdentity, 1)
+    record = session.execute(select(DeliveryAttempt.channel, DeliveryActionGrant.connection_id,
+                                    DeliveryActionGrant.connection_epoch).join(
+        DeliveryActionGrant, DeliveryActionGrant.attempt_id == DeliveryAttempt.id,
+    ).where(DeliveryAttempt.source_ref == source_ref, DeliveryAttempt.state == "WRITE_INTENT")).one_or_none()
+    if workspace is None or record is None:
+        raise SubmissionLedgerError("SUBMISSION_PERMIT_UNAVAILABLE")
+    try:
+        require_authority(session, workspace.id, record.channel, scope, record.connection_id, record.connection_epoch,
+                          lock_for_delivery=True)
+    except ConnectionAuthorityError as exc:
+        raise SubmissionLedgerError(exc.code) from None
 
 
 def _receipt(

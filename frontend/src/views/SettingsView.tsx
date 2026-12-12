@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { api } from '../api/client';
 import type { UserSettings } from '../types';
+import { DeliveryConnections } from '../components/DeliveryConnections';
 
 const CANONICAL_ROLES = [
   'AI Engineer',
@@ -641,6 +642,7 @@ export const SettingsView: React.FC = () => {
             )}
           </div>
         </form>}
+        <DeliveryConnections />
       </div>
     </main>
   );
