@@ -697,6 +697,10 @@ Resumption closed the PostgreSQL evidence-decision rollback, false worker-contro
 
 ADR-0024 records the replacement for temporary-database drills. Every recovery drill now requires positively verified `jobpilot_test` and rolls back a generated schema at transaction end. New authenticated archives record database row and file fingerprints, and the drill verifies restored evidence against database references, checks foreign keys, and upgrades the archived revision to the current Alembic head. The full-database restore command returns an authorization error before inspecting an archive or opening a connection. The backup and drill wrappers require the operator to name their source and archive respectively. The current executed evidence and remaining release checks are in `docs/codex-execution/`.
 
+### 2026-12-12 Stage 1 source identity and permissions
+
+The local Stage 1 candidate adds additive migration `0027_source_identity`, operation-scoped public reads, canonical posting identity and read-only explanations in Sources and Preparation. It retains the FR-37 approval boundary and the existing delivery channels. Native Windows full functionality, the fast gate, PostgreSQL migration and recovery, Redis AOF recovery and Chromium passed on isolated test resources. This candidate remains local. The Stage 0 documentation closeout was published separately. [Stage 1 acceptance and publication manifest](codex-execution/STAGE_1_FINAL_ACCEPTANCE.md).
+
 ## 9. Update protocol
 
 After meaningful work, update sections 1, 4, 5, 6, 7 and the change log. Record only verifiable outcomes. A checkbox may be marked complete only with an artifact, test result, decision record or reproducible observation. Never infer completion from intended work or from a model-generated summary alone.
