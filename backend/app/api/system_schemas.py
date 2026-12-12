@@ -1,4 +1,4 @@
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 
 class DatabaseStatus(TypedDict):
@@ -65,6 +65,7 @@ class AiProviderStatus(TypedDict):
 
 
 class SystemStatusResponse(TypedDict):
+    workspace_mode: NotRequired[Literal["controlled", "candidate"]]
     status: str
     loopback_enforced: bool
     database: DatabaseStatus

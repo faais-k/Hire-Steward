@@ -119,10 +119,18 @@ class MatchDetail(BaseModel):
     assessed_at: str
 
 
+class PublishedApplicationContact(BaseModel):
+    address: str
+    source_url: str
+    observed_at: str
+
+
 class OpportunityDetail(BaseModel):
     posting: PostingDetail
     snapshot: SnapshotDetail
     assessment: MatchDetail
+    application_contact: PublishedApplicationContact | None = None
+    candidate_application_url: str | None = None
     job_identity: JobIdentityView | None
     capabilities: list[CapabilityView]
 

@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useCallback, useLayoutEffect, useRef } from 'react';
 import { api } from './api/client';
-import type { CampaignDraft, JobPosting, TrackedApplication } from './types';
+import type { CampaignDraft, CandidateProfile, JobPosting, SystemStatus, TrackedApplication } from './types';
 import { Sidebar } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
 import { AddJobModal } from './components/AddJobModal';
+import { CandidateSetup } from './components/CandidateSetup';
+import { FindPublicJobs } from './components/FindPublicJobs';
 import { ToastContainer, type ToastMessage } from './components/Toast';
 
 import { OverviewView } from './views/OverviewView';
@@ -21,6 +23,10 @@ import { ActivityView } from './views/ActivityView';
 import { SystemView } from './views/SystemView';
 import { InterviewView } from './views/InterviewView';
 import { AutopilotView } from './views/AutopilotView';
+
+const candidateTitles: Record<string, string> = {
+  overview: 'Home', opportunities: 'Find Jobs', autopilot: 'My Job Agent', pipeline: 'Applications', profile: 'My Profile',
+};
 
 const pageTitles: Record<string, string> = {
   overview: 'Overview',
@@ -71,6 +77,9 @@ export const App: React.FC = () => {
   const [factsCount, setFactsCount] = useState(0);
   const [verifiedFactsCount, setVerifiedFactsCount] = useState(0);
   const [profileScore, setProfileScore] = useState(0);
+  const [candidateProfile, setCandidateProfile] = useState<CandidateProfile>();
+  const [workspaceMode, setWorkspaceMode] = useState<SystemStatus['workspace_mode']>();
+  const candidateMode = workspaceMode === 'candidate';
   const [answersCount, setAnswersCount] = useState(0);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -120,7 +129,7 @@ export const App: React.FC = () => {
 
   const loadJobs = useCallback(async () => {
     try {
-      const data = await api.getJobs();
+      const data = await api.getJobs(candidateMode ? { includeFiltered: true } : undefined);
       setJobs(data.items || []);
       setOpportunitiesCount(data.total);
       setDemoAvailable(data.demo_fixtures_available === true);
@@ -130,7 +139,7 @@ export const App: React.FC = () => {
     } catch {
       // ignore
     }
-  }, []);
+  }, [candidateMode]);
 
   const loadApplications = useCallback(async () => {
     try {
@@ -150,9 +159,19 @@ export const App: React.FC = () => {
     )).catch(() => {});
     api.getAnswers().then((a) => setAnswersCount(a.length)).catch(() => {});
     api.getProfile().then((p) => {
+      setCandidateProfile(p);
       if (typeof p?.completeness?.percentage === 'number') setProfileScore(p.completeness.percentage);
     }).catch(() => {});
   }, [loadJobs, loadApplications, updateFactCounts]);
+
+  useEffect(() => {
+    api.getSystemStatus().then(status => setWorkspaceMode(status.workspace_mode)).catch(() => {});
+  }, []);
+
+  const handleProfileUpdated = useCallback((percentage: number, profile?: CandidateProfile) => {
+    setProfileScore(percentage);
+    if (profile) setCandidateProfile(profile);
+  }, []);
 
   // Keep the initial Tab stop available, then announce view changes by moving focus.
   useEffect(() => {
@@ -205,6 +224,13 @@ export const App: React.FC = () => {
     setCurrentView('opportunities');
   };
 
+  const openImportedJob = (job: JobPosting) => {
+    setJobs(current => [job, ...current.filter(item => item.id !== job.id)]);
+    setSearchQuery('');
+    setSelectedJobId(job.id);
+    setCurrentView('opportunities');
+  };
+
   const handleTrackJob = async (jobId: string) => {
     try {
       await api.createApplication({ job_posting_id: jobId });
@@ -249,11 +275,12 @@ export const App: React.FC = () => {
         evidenceCount={factsCount}
         profileScore={profileScore}
         answersCount={answersCount}
+        workspaceMode={workspaceMode}
       />
 
       <div className="main-content" id="main-content" ref={mainContent}>
         <Topbar
-          pageTitle={pageTitles[currentView] ?? 'Hire-Steward'}
+          pageTitle={(candidateMode ? candidateTitles[currentView] : undefined) ?? pageTitles[currentView] ?? 'Hire-Steward'}
           onToggleSidebar={() => setIsSidebarOpen(true)}
           isSidebarOpen={isSidebarOpen}
           searchQuery={searchQuery}
@@ -276,6 +303,8 @@ export const App: React.FC = () => {
             factsCount={factsCount}
             verifiedFactsCount={verifiedFactsCount}
             profileScore={profileScore}
+            setup={candidateMode ? <CandidateSetup profile={candidateProfile} verifiedFacts={verifiedFactsCount}
+              onNavigate={setCurrentView} /> : undefined}
           />
         </WorkspaceView>
 
@@ -289,6 +318,10 @@ export const App: React.FC = () => {
             onSelectJob={setSelectedJobId}
             onTrackJob={handleTrackJob}
             searchQuery={searchQuery}
+            candidateMode={candidateMode}
+            onPrepare={jobId => { setSelectedJobId(jobId); setCurrentView('preparation'); }}
+            finder={candidateMode ? <FindPublicJobs onImported={openImportedJob} onSynced={loadJobs}
+              onPasteDescription={() => setIsAddJobOpen(true)} onSources={() => setCurrentView('sources')} /> : undefined}
           />
         </WorkspaceView>
 
@@ -298,6 +331,7 @@ export const App: React.FC = () => {
             applications={trackedApplications}
             onTransitionStatus={handleTransitionStatus}
             onRefresh={loadApplications}
+            candidateMode={candidateMode}
             onSelectJobForPrep={(jobId) => {
               setSelectedJobId(jobId);
               setCurrentView('preparation');
@@ -314,6 +348,8 @@ export const App: React.FC = () => {
             applications={trackedApplications}
             campaignDraft={pendingCampaignDraft}
             onCampaignDraftHandled={() => setPendingCampaignDraft(undefined)}
+            candidateMode={candidateMode}
+            onPlanSaved={() => { void loadApplications(); }}
           />
         </WorkspaceView>
 
@@ -330,7 +366,7 @@ export const App: React.FC = () => {
         </WorkspaceView>
 
         <WorkspaceView active={currentView === 'profile'}>
-          <ProfileView onProfileUpdated={setProfileScore} />
+          <ProfileView onProfileUpdated={handleProfileUpdated} />
         </WorkspaceView>
 
         {/* View 6: Evidence Library */}

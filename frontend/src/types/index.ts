@@ -1,3 +1,11 @@
+export interface PublicBoard {
+  source: string;
+  board: string;
+  employer: string;
+  careers_url: string;
+  terms_url: string;
+}
+
 export interface JobPosting {
   id: string;
   title: string;
@@ -354,6 +362,7 @@ export interface AiSpendApprovalResponse {
 }
 
 export interface SystemStatus {
+  workspace_mode?: 'controlled' | 'candidate';
   status: string;
   database?: {
     connected: boolean;

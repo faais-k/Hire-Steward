@@ -293,10 +293,12 @@ def prepare_hosted_application_draft(
     snapshot, subscription, _, current_payload = _hosted_request(session, posting_id)
     if payload.task_name != current_payload.task_name or evidence != _verified_hosted_evidence(session, fact_ids):
         raise ApplicationPreparationError("Posting or evidence changed during generation.", "AI_EVIDENCE_CHANGED")
+    profile = session.scalar(select(CandidateProfile).limit(1))
     draft = build_application_draft(
         job_posting_id=posting_id, job_title=snapshot.title, employer_handle=subscription.employer_handle,
         lists_json=snapshot.lists_json, description_plain=snapshot.description_plain, workplace_type=snapshot.workplace_type,
         location=snapshot.location, candidate_evidence=evidence, ranked_requirement_ids=ranked,
+        employer_name=subscription.display_name, candidate_name=profile.name if profile else None,
     )
     return draft, response.actual_cost_usd
 
@@ -339,6 +341,7 @@ def prepare_application_draft(
     if use_local_model:
         candidate_evidence = _select_evidence_locally(session, snapshot, candidate_evidence)
 
+    profile = session.scalar(select(CandidateProfile).limit(1))
     return build_application_draft(
         job_posting_id=posting.id,
         job_title=snapshot.title,
@@ -348,6 +351,7 @@ def prepare_application_draft(
         workplace_type=snapshot.workplace_type,
         location=snapshot.location,
         candidate_evidence=candidate_evidence,
+        employer_name=sub.display_name if sub else None, candidate_name=profile.name if profile else None,
     )
 
 

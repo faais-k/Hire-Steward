@@ -10,6 +10,7 @@ interface SidebarProps {
   evidenceCount: number;
   profileScore: number;
   answersCount: number;
+  workspaceMode?: 'controlled' | 'candidate';
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -22,7 +23,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   evidenceCount,
   profileScore,
   answersCount,
+  workspaceMode,
 }) => {
+  const candidateMode = workspaceMode === 'candidate';
   return (
     <>
       <aside
@@ -48,7 +51,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="brand">
           <div className="brand-icon" aria-hidden="true">H</div>
           <div className="brand-name">Hire-Steward</div>
-          <span className="scope-badge">Local</span>
+          <span className="scope-badge">{workspaceMode === 'controlled' ? 'Synthetic' : 'Local'}</span>
           {isOpen && (
             <button type="button" className="mobile-menu-btn" id="sidebar-close-btn" aria-label="Close navigation" onClick={onClose}>
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
@@ -74,7 +77,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <rect x="2" y="9" width="5" height="5" rx="1" strokeWidth="1.5" />
               <rect x="9" y="9" width="5" height="5" rx="1" strokeWidth="1.5" />
             </svg>
-            <span>Overview</span>
+            <span>{candidateMode ? 'Home' : 'Overview'}</span>
           </button>
 
           <button
@@ -89,7 +92,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <rect x="2" y="3" width="12" height="10" rx="1.5" strokeWidth="1.5" />
               <path d="M5 6h6M5 9h4" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
-            <span>Opportunities</span>
+            <span>{candidateMode ? 'Find Jobs' : 'Opportunities'}</span>
             <span className="nav-count num" id="sidebar-count">{opportunitiesCount}</span>
           </button>
 
@@ -107,7 +110,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <circle cx="9" cy="8" r="1.5" fill="currentColor" />
               <circle cx="13" cy="12" r="1.5" fill="currentColor" />
             </svg>
-            <span>Pipeline</span>
+            <span>{candidateMode ? 'Applications' : 'Pipeline'}</span>
             <span className="nav-count num" id="pipeline-count">{pipelineCount}</span>
           </button>
 
@@ -132,7 +135,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" width="16" height="16" aria-hidden="true">
               <path d="M2.5 4h11M2.5 8h8M2.5 12h5m4-1 1.5 1.5 2.5-3" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-            <span>Autopilot</span>
+            <span>{candidateMode ? 'My Job Agent' : 'Autopilot'}</span>
           </button>
 
           <button
@@ -163,7 +166,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <circle cx="8" cy="5" r="3" strokeWidth="1.5" />
               <path d="M3 14c0-2.5 2.2-4 5-4s5 1.5 5 4" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
-            <span>Candidate Profile</span>
+            <span>{candidateMode ? 'My Profile' : 'Candidate Profile'}</span>
             <span className="nav-count num" id="profile-score-indicator">{profileScore}%</span>
           </button>
 
@@ -201,7 +204,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="nav-count num" id="answers-count">{answersCount}</span>
           </button>
 
-          <div className="sidebar-section-title">Management &amp; Tools</div>
+          <button
+            type="button"
+            className={`nav-item ${currentView === 'settings' ? 'active' : ''}`}
+            id="nav-settings-btn"
+            data-view="settings"
+            aria-current={currentView === 'settings' ? 'page' : undefined}
+            onClick={() => onSelectView('settings')}
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" width="16" height="16" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.5" strokeWidth="1.5" />
+              <path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
+            <span>Settings &amp; Policy</span>
+          </button>
+          <details className="candidate-tools" open={!candidateMode || ['sources', 'ai', 'portability', 'activity', 'system'].includes(currentView)}>
+            <summary className="sidebar-section-title">{candidateMode ? 'Advanced Tools' : 'Management & Tools'}</summary>
           <button
             type="button"
             className={`nav-item ${currentView === 'sources' ? 'active' : ''}`}
@@ -232,20 +250,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>AI &amp; Usage</span>
           </button>
 
-          <button
-            type="button"
-            className={`nav-item ${currentView === 'settings' ? 'active' : ''}`}
-            id="nav-settings-btn"
-            data-view="settings"
-            aria-current={currentView === 'settings' ? 'page' : undefined}
-            onClick={() => onSelectView('settings')}
-          >
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" width="16" height="16" aria-hidden="true">
-              <circle cx="8" cy="8" r="2.5" strokeWidth="1.5" />
-              <path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-            <span>Settings &amp; Policy</span>
-          </button>
+
 
           <button
             type="button"
@@ -290,12 +295,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </svg>
             <span>System Health</span>
           </button>
+          </details>
         </nav>
 
         <div className="sidebar-bottom">
           <div className="fixture-notice">
-            <strong>Local workspace</strong><br />
-            Check Source Registry and AI &amp; Usage for integration status.
+            <strong>{workspaceMode === 'controlled' ? 'Synthetic workspace' : candidateMode ? 'Candidate workspace' : 'Local workspace'}</strong><br />
+            {workspaceMode === 'controlled' ? 'Use sample data only.' : 'Review permissions before enabling a source.'}
           </div>
         </div>
       </aside>

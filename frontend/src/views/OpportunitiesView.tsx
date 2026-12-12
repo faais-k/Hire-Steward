@@ -6,6 +6,7 @@ const fitTiers: Record<string, string> = {
   Strong: 'STRONG_MATCH',
   Partial: 'PARTIAL_MATCH',
   Weak: 'WEAK_MATCH',
+  'Insufficient evidence': 'INSUFFICIENT_DATA',
   Blocked: 'BLOCKED_OR_CONTRADICTED',
 };
 
@@ -21,6 +22,9 @@ interface OpportunitiesViewProps {
   onSelectJob: (id: string) => void;
   onTrackJob: (jobId: string) => Promise<void>;
   searchQuery: string;
+  candidateMode?: boolean;
+  finder?: React.ReactNode;
+  onPrepare?: (id: string) => void;
 }
 
 export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
@@ -30,6 +34,9 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
   onSelectJob,
   onTrackJob,
   searchQuery,
+  candidateMode,
+  finder,
+  onPrepare,
 }) => {
   const [selectedTier, setSelectedTier] = useState<string>('all');
   const [workplaceFilter, setWorkplaceFilter] = useState<string>('');
@@ -47,9 +54,10 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
   const sortOrder = sortBy || (query ? 'relevance' : 'observed_desc');
   const searchKey = JSON.stringify([query, workplaceFilter, selectedTier, sortBy]);
   const currentSearch = searchResult?.key === searchKey ? searchResult : undefined;
+  const serverResults = Boolean(query || candidateMode && sortBy);
 
   useEffect(() => {
-    if (!query) return;
+    if (!serverResults) return;
     const controller = new AbortController();
     const timeout = window.setTimeout(async () => {
       try {
@@ -58,6 +66,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
           workplace: workplaceFilter,
           tier: fitTiers[selectedTier],
           sort: sortBy,
+          includeFiltered: candidateMode,
           signal: controller.signal,
         });
         if (!controller.signal.aborted) setSearchResult({ key: searchKey, items });
@@ -69,14 +78,14 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, [query, workplaceFilter, selectedTier, sortBy, searchKey, jobs]);
+  }, [query, workplaceFilter, selectedTier, sortBy, searchKey, jobs, candidateMode, serverResults]);
 
   const trackedJobIds = useMemo(() => {
     return new Set(trackedApplications.map((a) => a.job_posting_id));
   }, [trackedApplications]);
 
   const filteredJobs = useMemo(() => {
-    if (query) return currentSearch?.items ?? [];
+    if (serverResults) return currentSearch?.items ?? [];
     return jobs.filter((job) => {
       return (selectedTier === 'all' || tierLabel(job.match_tier) === selectedTier)
         && (!workplaceFilter || job.workplace_type === workplaceFilter);
@@ -86,7 +95,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
       if (sortOrder === 'score_asc') return (a.match_score ?? 2) - (b.match_score ?? 2);
       return new Date(b.observed_at).getTime() - new Date(a.observed_at).getTime();
     });
-  }, [jobs, query, currentSearch, selectedTier, workplaceFilter, sortOrder]);
+  }, [jobs, serverResults, currentSearch, selectedTier, workplaceFilter, sortOrder]);
 
   const selectedJob = filteredJobs.find((job) => job.id === selectedJobId) ?? filteredJobs[0];
   const detailId = selectedJob?.id;
@@ -97,6 +106,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
     ? [...assessment.required_evaluations, ...assessment.preferred_evaluations, ...assessment.structural_evaluations]
     : [];
   const postingUrl = currentDetail?.detail?.snapshot.canonical_url ?? selectedJob?.url;
+  const officialApplication = currentDetail?.detail?.candidate_application_url;
 
   useEffect(() => {
     setMobileDetailOpen(false);
@@ -168,6 +178,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
   return (
     <main className={`workbench${mobileDetailOpen && selectedJob ? ' workbench-detail-open' : ''}`} id="workbench-view">
       <section className="jobs-pane" aria-label="Opportunities list">
+        {finder}
         <div className="jobs-pane-header">
           <div className="jobs-count">
             <span id="total-visible" className="num">{filteredJobs.length}</span> opportunities
@@ -218,6 +229,12 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
             >
               Blocked
             </button>
+            {candidateMode && <button type="button"
+              className={`pill-btn tier-filter-pill ${selectedTier === 'Insufficient evidence' ? 'active' : ''}`}
+              aria-pressed={selectedTier === 'Insufficient evidence'}
+              onClick={() => setSelectedTier(selectedTier === 'Insufficient evidence' ? 'all' : 'Insufficient evidence')}>
+              Insufficient evidence
+            </button>}
           </div>
           <div className="jobs-filters-bar" style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '8px' }}>
             <select
@@ -246,6 +263,11 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               <option value="observed_asc">Oldest First</option>
               <option value="score_desc">Highest Match</option>
               <option value="score_asc">Lowest Match</option>
+              {candidateMode && <>
+                <option value="required_desc">Mandatory requirements covered</option>
+                <option value="confidence_desc">Highest evidence confidence</option>
+                <option value="published_desc">Most recently published</option>
+              </>}
             </select>
           </div>
         </div>
@@ -326,6 +348,8 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
                 <div className="detail-meta">
                   {selectedJob.location && <span>📍 {selectedJob.location}</span>}
                   {selectedJob.workplace_type && <span>🏢 {selectedJob.workplace_type}</span>}
+                  {candidateMode && selectedJob.source_name && <span>Source {selectedJob.source_name.replaceAll('_', ' ')}</span>}
+                  {candidateMode && selectedJob.observed_at && <time dateTime={selectedJob.observed_at}>Observed {new Date(selectedJob.observed_at).toLocaleDateString()}</time>}
                   {postingUrl && /^https?:\/\//i.test(postingUrl) && (
                     <a href={postingUrl} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--jp-primary)' }}>
                       Original Posting ↗
@@ -337,8 +361,14 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               <div className="detail-header-actions" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px' }}>
                 {selectedJob.match_score !== undefined && (
                   <span className="badge match-score-badge" style={{ fontSize: '14px', padding: '6px 12px' }}>
-                    {Math.round(selectedJob.match_score * 100)}% Match
+                    {Math.round(selectedJob.match_score * 100)}% {candidateMode ? 'Compatibility' : 'Match'}
                   </span>
+                )}
+                {candidateMode && onPrepare && <button type="button" className="btn-primary" onClick={() => onPrepare(selectedJob.id)}>
+                  Prepare application
+                </button>}
+                {candidateMode && officialApplication && /^https:\/\//i.test(officialApplication) && (
+                  <a className="btn-secondary" href={officialApplication} target="_blank" rel="noopener noreferrer">Open official application</a>
                 )}
                 <button
                   type="button"
@@ -383,6 +413,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
                 <div>
                   <p>{assessment.overall_explanation || 'No assessment summary is available.'}</p>
                   {assessment.heuristic_notice && <p>{assessment.heuristic_notice}</p>}
+                  {candidateMode && assessment.confidence_level && <p>Evidence confidence <strong>{assessment.confidence_level.toLowerCase().replaceAll('_', ' ')}</strong>{' · '}{assessment.required_evaluations.filter(item => item.status === 'MET').length} of {assessment.required_evaluations.length} extracted mandatory requirements supported</p>}
                   {gaps.length > 0 && (
                     <>
                       <h4>Uncertainties &amp; Evidence Gaps</h4>

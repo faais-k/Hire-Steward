@@ -454,7 +454,7 @@ def calculate_merged_employment_tenure_years(intervals: list[tuple[str | None, s
 REQUIRED_SECTION_TITLES = {
     "requirements", "qualifications", "minimum qualifications",
     "what you need", "what you bring", "must have", "basic qualifications",
-    "required skills", "skills & experience", "who you are",
+    "required skills", "skills & experience", "who you are", "you should have",
 }
 
 PREFERRED_SECTION_TITLES = {
@@ -535,15 +535,19 @@ def extract_requirements_from_snapshot(
             if not trimmed:
                 continue
 
-            lowered = trimmed.lower()
-            if any(p in lowered for p in PREFERRED_SECTION_TITLES) and (len(trimmed) < 60 or trimmed.endswith(":")):
-                current_category = RequirementCategory.PREFERRED_QUALIFICATION
-                current_section = trimmed.rstrip(":")
-                continue
-            if any(r in lowered for r in REQUIRED_SECTION_TITLES) and (len(trimmed) < 60 or trimmed.endswith(":")):
-                current_category = RequirementCategory.REQUIRED_QUALIFICATION
-                current_section = trimmed.rstrip(":")
-                continue
+            heading = trimmed.lstrip("#").strip().rstrip(":").strip().lower()
+            if not trimmed.startswith(("-", "*", "•")):
+                if heading in PREFERRED_SECTION_TITLES:
+                    current_category = RequirementCategory.PREFERRED_QUALIFICATION
+                    current_section = trimmed.rstrip(":")
+                    continue
+                if heading in REQUIRED_SECTION_TITLES:
+                    current_category = RequirementCategory.REQUIRED_QUALIFICATION
+                    current_section = trimmed.rstrip(":")
+                    continue
+                if heading in {"responsibilities", "what you'll do", "benefits", "about us", "about the company"}:
+                    current_category = None
+                    continue
 
             if current_category is not None:
                 if trimmed.startswith(("-", "*", "•")) or (len(trimmed) > 10 and not trimmed.endswith(":")):

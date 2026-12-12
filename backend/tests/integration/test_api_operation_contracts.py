@@ -122,7 +122,7 @@ def assert_operation_access_guards(contract_app):
     }
     assert routes.keys() == contract.keys()
     assert Counter(method for method, _ in contract) == {
-        "GET": 48, "POST": 60, "PATCH": 8, "PUT": 3, "DELETE": 1,
+        "GET": 50, "POST": 61, "PATCH": 8, "PUT": 3, "DELETE": 1,
     }
     assert len({operation["operationId"] for operation in contract.values()}) == len(contract)
 
@@ -140,6 +140,7 @@ def assert_operation_access_guards(contract_app):
             assert denied.headers["x-content-type-options"] == "nosniff", (method, path)
             if method != "GET" or path in {
                 "/api/v1/data/export", "/api/v1/campaign/candidates/{candidate_id}/draft",
+                "/api/v1/preparation/plan/current/{posting_id}",
                 "/api/v1/preparation/plan/{plan_id}/export.docx",
                 "/api/v1/preparation/plan/{plan_id}/export.pdf",
                 "/api/v1/integrations/gmail/status",
@@ -185,7 +186,7 @@ def assert_operation_input_validation(contract_app):
                     method, path, parameter["name"],
                 )
                 exercised["query"] += 1
-    assert exercised == {"body": 50, "query": 13}
+    assert exercised == {"body": 51, "query": 13}
 
 
 def test_validation_error_openapi_matches_the_redacted_wire_response(contract_app):
@@ -430,6 +431,11 @@ def exercise_settings_and_sources(probe):
     assert report["outcome"] == "REVIEW_REQUIRED"
     assert call("GET", "/compensation/assessments/{assessment_id}", path_params=assessment_id) == report
 
+    assert call("GET", "/sources/board-catalog") == []
+    call("POST", "/sources/posting-link", 422, detail="POSTING_LINK_UNSUPPORTED",
+         json={"url": "https://unapproved.example.com/posting"})
+    call("POST", "/sources/posting-link", 409, detail="LIVE_DISCOVERY_DISABLED",
+         json={"url": "https://job-boards.greenhouse.io/contract-employer/jobs/123"})
     source = {"source_name": "greenhouse"}
     patched = call("PATCH", "/sources/{source_name}", path_params=source, json={
         "is_enabled": True,
@@ -656,6 +662,11 @@ def exercise_jobs_and_applications(probe):
         "cover_letter_text": materials["cover_letter_markdown"],
     })
     assert len(second_plan["plan_hash"]) == 64
+    current_plan_path = "/preparation/plan/current/{posting_id}"
+    current = call("GET", current_plan_path, path_params={"posting_id": other_id})
+    assert current["plan_id"] == second_plan["plan_id"] and current["reviewed"] is False
+    assert current["cover_letter_markdown"] == materials["cover_letter_markdown"]
+    call("GET", current_plan_path, 404, path_params={"posting_id": ABSENT_ID}, detail="SUBMISSION_PLAN_NOT_FOUND")
     second_tracking = call("GET", "/jobs/{posting_id}/tracking", path_params={"posting_id": other_id})
     second_app = {"application_id": second_tracking["application"]["id"]}
     displayed = call("GET", "/applications/{application_id}/handoff", path_params=second_app)
@@ -875,6 +886,7 @@ def assert_all_operation_outcomes(contract_app):
         ("POST", "/api/v1/system/worker/pause"),
         ("POST", "/api/v1/system/worker/resume"),
         ("POST", "/api/v1/sources/{source_name}/sync"),
+        ("POST", "/api/v1/sources/posting-link"),
         ("POST", "/api/v1/sources/greenhouse/postings/{posting_id}/application-questions"),
     }
 

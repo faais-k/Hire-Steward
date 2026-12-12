@@ -26,18 +26,22 @@ from backend.app.adapters.source_registry import (
     require_public_board_authorization,
 )
 from backend.app.api.dependencies import get_session, require_local_same_origin
+from backend.app.api.job_schemas import OpportunityDetail
 from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
-from backend.app.db.models import DiscoveryCheckpoint, EmployerSubscription, JobSource
+from backend.app.db.models import DiscoveryCheckpoint, EmployerSubscription, JobPosting, JobSource
 from backend.app.domain.job_posting import DiscoveryRunStatus, JobDiscoveryError, SourceCapabilityStatus, SourceTermsReviewStaleError
 from backend.app.domain.provider_capabilities import CapabilityView, Operation
+from backend.app.domain.public_board_catalog import PUBLIC_BOARDS, PublicBoard
+from backend.app.domain.public_posting_link import parse_public_posting_link
 from backend.app.services.job_discovery import (
     _get_db_wall_clock,
     create_employer_subscription,
+    get_recent_public_observation,
     orchestrate_discovery_run,
     set_employer_subscription_enabled,
     verify_source_authorization_gate,
 )
-from backend.app.services.source_permissions import advance_read_revisions, capability_views, record_read_permission, reviewed_window
+from backend.app.services.source_permissions import advance_read_revisions, capability_views, projections_enabled, record_read_permission, reviewed_window
 from backend.app.services.source_request_budget import SourceRequestBudget
 
 router = APIRouter(
@@ -155,6 +159,67 @@ class SourceSyncResponse(TypedDict):
 
 class SyncRequest(BaseModel):
     subscription_id: Annotated[str, StringConstraints(min_length=1, max_length=36)] | None = None
+
+
+class PostingLinkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
+
+
+@router.get("/board-catalog")
+def board_catalog() -> list[PublicBoard]:
+    return [
+        board for board in PUBLIC_BOARDS
+        if is_live_discovery_enabled() and is_public_board_authorized(board.source, board.board)
+    ]
+
+
+@router.post("/posting-link", response_model=OpportunityDetail, responses={
+    404: error_response("The exact posting is absent from its permitted board."),
+    409: error_response("The provider board needs approval or the current posting cannot be verified."),
+    422: error_response("Unsupported or malformed public posting URL."),
+    429: error_response("The board is rate limited or its polling interval has not elapsed."),
+    502: error_response("The board returned an unusable response."),
+})
+def import_posting_link(
+    payload: PostingLinkRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> dict:
+    """Use a current stored observation or sync its approved board through the existing connector."""
+    link = parse_public_posting_link(payload.url)
+    if link is None:
+        raise HTTPException(status_code=422, detail="POSTING_LINK_UNSUPPORTED")
+    if not is_live_discovery_enabled():
+        raise HTTPException(status_code=409, detail="LIVE_DISCOVERY_DISABLED")
+    board = session.scalar(select(EmployerSubscription).where(
+        EmployerSubscription.source_name == link.provider, EmployerSubscription.employer_handle == link.board,
+    ))
+    if board is None:
+        raise HTTPException(status_code=409, detail="POSTING_BOARD_SETUP_REQUIRED")
+    if not projections_enabled():
+        raise HTTPException(status_code=409, detail="SOURCE_OPERATION_NOT_ALLOWED")
+    discovery = next((view for view in capability_views(
+        session, link.provider, session.get(JobSource, link.provider), board,
+        checkpoint=session.get(DiscoveryCheckpoint, board.id),
+    ) if view.operation == Operation.DISCOVER_LIST), None)
+    if discovery is None or discovery.state != "AVAILABLE":
+        raise HTTPException(status_code=409, detail=discovery.reason if discovery else "SOURCE_OPERATION_NOT_ALLOWED")
+
+    query = select(JobPosting).where(JobPosting.subscription_id == board.id, JobPosting.posting_id == link.posting_id)
+    posting = session.scalar(query)
+    if posting is None or get_recent_public_observation(session, posting) is None:
+        sync_source(link.provider, request, SyncRequest(subscription_id=board.id), session, _guard)
+        posting = session.scalar(query.execution_options(populate_existing=True))
+    if posting is None or posting.lifecycle_status != "ACTIVE":
+        raise HTTPException(status_code=404, detail="POSTING_LINK_NOT_ACTIVE")
+    if get_recent_public_observation(session, posting) is None:
+        raise HTTPException(status_code=409, detail="POSTING_LINK_UNVERIFIED")
+
+    from backend.app.api.routes.job_discovery import get_job_detail
+
+    return get_job_detail(posting.id, session)
 
 
 def _as_utc(value: datetime) -> datetime:

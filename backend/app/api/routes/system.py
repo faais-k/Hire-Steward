@@ -229,7 +229,9 @@ def get_system_status(
         "committed_spend_usd": budget.committed_spend_usd if budget is not None else None,
     }
 
+    mode = getattr(request.app.state, "workspace_mode", None)
     return {
+        **({"workspace_mode": mode} if mode in {"controlled", "candidate"} else {}),
         "status": "healthy" if db_ok and storage_writable else "degraded",
         "loopback_enforced": True,
         "database": {

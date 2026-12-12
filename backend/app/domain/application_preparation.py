@@ -151,6 +151,7 @@ def generate_tailored_resume(
     employer_handle: str,
     usable_evidence: list[CandidateEvidenceItem],
     matched_evaluations: list[RequirementEvaluation],
+    candidate_name: str | None = None,
 ) -> tuple[str, list[TailoredClaim]]:
     """Build a tailored resume markdown strictly from usable candidate evidence.
 
@@ -160,7 +161,7 @@ def generate_tailored_resume(
     claims: list[TailoredClaim] = []
 
     # 1. Header
-    lines.append(f"# Candidate Application Profile")
+    lines.append(f"# {candidate_name or 'Candidate Application Profile'}")
     lines.append(f"**Target Role:** {job_title} at {employer_handle}")
     lines.append("*Tailored from candidate evidence records*\n")
 
@@ -376,6 +377,7 @@ def generate_tailored_cover_letter(
     usable_evidence: list[CandidateEvidenceItem],
     matched_evaluations: list[RequirementEvaluation],
     gaps: list[JobRequirement],
+    candidate_name: str | None = None,
 ) -> str:
     """Build a truthful, job-specific cover-letter draft grounded in candidate evidence."""
     verified = [item for item in usable_evidence if item.verification_state in _VERIFIED_FACT_STATES]
@@ -469,7 +471,7 @@ def generate_tailored_cover_letter(
         f"will contribute to {employer_handle}.\n"
     )
     lines.append("Sincerely,")
-    lines.append("Candidate")
+    lines.append(candidate_name or "Candidate")
 
     return "\n".join(lines).strip()
 
@@ -484,6 +486,9 @@ def build_application_draft(
     location: str | None,
     candidate_evidence: list[CandidateEvidenceItem],
     ranked_requirement_ids: list[str] | None = None,
+    *,
+    employer_name: str | None = None,
+    candidate_name: str | None = None,
 ) -> ApplicationDraft:
     """Deterministically assemble an application draft tailored to a specific job."""
     # 1. Extract requirements
@@ -587,17 +592,19 @@ def build_application_draft(
 
     resume_md, resume_claims = generate_tailored_resume(
         job_title=job_title,
-        employer_handle=employer_handle,
+        employer_handle=employer_name or employer_handle,
         usable_evidence=usable_evidence,
         matched_evaluations=matched_evaluations,
+        candidate_name=candidate_name,
     )
 
     cover_letter_md = generate_tailored_cover_letter(
         job_title=job_title,
-        employer_handle=employer_handle,
+        employer_handle=employer_name or employer_handle,
         usable_evidence=usable_evidence,
         matched_evaluations=matched_evaluations,
         gaps=gap_requirements,
+        candidate_name=candidate_name,
     )
 
     # 6. Collect unreviewed claims and conflicted claims

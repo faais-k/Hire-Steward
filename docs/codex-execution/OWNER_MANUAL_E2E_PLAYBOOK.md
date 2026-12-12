@@ -1,6 +1,6 @@
 # Hire-Steward owner manual E2E playbook
 
-Use the isolated final-product checkout for both modes. The launcher creates a separate PostgreSQL cluster for each named profile inside `%LOCALAPPDATA%\HireStewardManualE2E`. It creates dedicated evidence and Chroma paths, uses PostgreSQL task polling and binds to loopback. Installed Fieldwork has its own data and launcher.
+Use the `codex/real-world-hire-steward-completion` checkout for both modes. The launcher creates a separate PostgreSQL cluster for each named profile inside `%LOCALAPPDATA%\HireStewardManualE2E`. It creates dedicated evidence and Chroma paths, uses PostgreSQL task polling and binds to loopback. Installed Fieldwork has its own data and launcher.
 
 ## Start and diagnose
 
@@ -45,21 +45,30 @@ The extension uses temporary current-tab access and accepts pairing messages fro
 
 ## Mode B · Owner-approved public boards and candidate handoff
 
+Start the real-candidate profile from the linked checkout. Use a fresh profile name for personal data.
+
 ```powershell
-./start-manual-e2e.ps1 -Mode Manual -Workspace owner-pilot
+Set-Location -LiteralPath (Join-Path $env:USERPROFILE '.codex\worktrees\final-product-build\Autonomous-Job-Search-Agent')
+./start-manual-e2e.ps1 -Mode Manual -Workspace owner-candidate -Setup
 ```
 
-This starts empty. To enable discovery, restart with one or more `-Board` values in `provider/board-slug` form. Use exact employer boards whose public-read operation you have approved. The supported providers are Greenhouse, Lever and Ashby. Board flags grant no write operation.
+Open [the candidate workbench](http://127.0.0.1:8797/) and check the **Candidate workspace** label. Omit `-Setup` after the first build. Prefer the same name on restart to keep the named database and evidence.
 
 | Action | Expected evidence and recovery |
 | --- | --- |
-| Open **Candidate Profile**, **Evidence Library** and **Answer Bank** | Add the owner-approved profile and supporting documents. Review source snippets before verifying facts. Grant reuse separately for any saved answer. |
-| Open **Source Registry**, choose a supported provider and configure the exact board | Record the reviewed terms reference and enable read-only discovery. Add the board and choose **Sync**. The board shows its latest observation or a safe error for missing permission, quotas or a paused connector. |
-| Open **Opportunities** | Select an observed posting and inspect its original source, last observation, requirements and match explanation. For unsupported sources use **Add Job** and enter the job's own link or text. The workbench keeps candidate-supplied information unverified. |
-| Use **Autopilot** for safe scan and preparation, or open **Preparation** from the opportunity | Review missing facts and compensation, edit the materials, and use **Record Packet Review** and **Approve Reviewed Packet** when the packet qualifies. Unknown facts require review. |
-| Choose **Open manual handoff** for an approved packet | Inspect the exact destination and question answers and download the reviewed PDFs. Unsupported sites remain a human-controlled process. Open the official posting, answer material questions and decide whether to apply personally. |
-| Open **Pipeline** and record the actual status | A candidate attestation is distinct from an ATS receipt. Keep an uncertain delivery pending while you check the destination. |
-| Open **Settings & Policy → Delivery connections** | Gmail and Lever show their authorization state. The manual launcher keeps credentialed deliveries off. A separately authorized workspace can follow the private OAuth and exact-recipient instructions. Lever requires an employer-issued key for the precise board and posting. [Private Gmail configuration](../gmail-connection.md) · [Operations runbook](../operations-deployment.md). |
+| In **Home**, choose **Edit my profile**, **Upload or review résumé** and **Set job preferences** | Save the candidate's own contact details and import a PDF or DOCX. Check each proposed fact against its source passage before verification. Record legal answers yourself and grant reuse only after review. Home shows saved identity and verified facts. |
+| Choose **Find My Jobs**, then select an employer under **Public employer boards** | Read the employer and provider references. Approve periodic public reads and click **Enable and find jobs**. Results are real observations. Revoke an employer board from **Advanced Tools → Source Registry**. Its future reads stop. |
+| Choose **Paste job link** | Enter a hosted Greenhouse, Lever or Ashby posting under an enabled, permitted board. The current posting opens with its match. For an unsupported or unavailable link, choose **Paste job description**. Candidate-supplied details remain unverified. |
+| Select an opportunity and open **Match Assessment** and **Requirements & Facts** | Check compatibility, coverage, confidence and open questions. The **Full Job Description** tab shows the source text. Use the search and sort controls to compare results. Open the verified official application from its exact active posting. |
+| Choose **Prepare application** and **Generate Tailored Draft** | Edit the grounded résumé and cover letter. Verify claims and sensitive answers. **Save to Pipeline Plan** freezes them. **Record Packet Review** records review so you can download PDF or Word versions. Pay shown on a public listing may still need trusted proof. An approval block keeps in-app delivery disabled. |
+| In **Preparation**, choose **Draft Recruiter Message** | Review the draft subject and message. The workbench shows an explicit published application address only when the current official posting supplies one. Use **Copy Message** to transfer the text yourself. Check the recipient and attachments in your mail client. |
+| Use **Open official application** in Find Jobs for personal completion | Review the employer's official form, pick the reviewed files and answer the remaining questions yourself. The local extension is for Controlled form rehearsal. The real workspace does not fill or submit hosted forms automatically. |
+| In **Applications**, choose **Prep → Open saved packet** | The saved local packet opens after a reload or restart. Generate a fresh draft when you need to edit it. Apply only after reviewing the current posting and requirements. |
+| In **Applications**, open **Handoff → Record a Past Submission** after completing a submission yourself | Record the actual date and notes. The tracking history stores candidate attestation. For an uncertain automated attempt, inspect the delivery state and use the corresponding reconciliation control. |
+| In **My Job Agent**, enable local Autopilot and select a scan or schedule | Review progress and address policy flags. **Stop Autopilot** disables pending campaign work. Enable it again only when you want a fresh campaign revision. |
+| In **Settings & Policy → Delivery connections**, review Gmail and Lever | This launcher keeps credentialed sends off. The existing Gmail OAuth flow is configured in a separately authorized workspace. Lever needs an employer-issued key for the exact posting scope. [Private Gmail configuration](../gmail-connection.md) · [Operations runbook](../operations-deployment.md). |
+
+Featured boards are preconfigured as options. For another employer, add an explicit reviewed board allowlist entry such as `-Board 'lever/your-employer-board'` when starting the workspace. In **Advanced Tools → Source Registry**, enable the source with its reviewed terms, add the exact subscription and choose **Sync**. Confirm the posting provenance before moving to Preparation.
 
 ## Stop and restart
 

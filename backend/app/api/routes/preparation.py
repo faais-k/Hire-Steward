@@ -70,7 +70,9 @@ from backend.app.services.simulation_service import (
     SimulationPolicyError,
     approve_submission_plan_and_application,
     execute_simulation,
+    load_frozen_packet,
     load_reviewed_packet_materials,
+    verify_recorded_review,
 )
 from backend.app.services.submission_eligibility import (
     evaluate_submission_eligibility,
@@ -141,6 +143,57 @@ class FrozenPlanResponse(BaseModel):
     answers: list[FrozenAnswerPreview]
     resume_markdown: str
     cover_letter_markdown: str
+
+
+class SavedPacketResponse(FrozenPlanResponse):
+    reviewed: bool
+
+
+@router.get("/plan/current/{posting_id}", response_model=SavedPacketResponse, responses={
+    403: error_response("Local same-origin request required"),
+    404: error_response("No saved packet for this posting"),
+    409: error_response("Saved packet is no longer current"),
+    422: error_response("Frozen packet failed integrity verification"),
+})
+def open_saved_packet(
+    posting_id: str,
+    response: Response,
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> dict[str, Any]:
+    """Reopen the latest exact packet for local review without restoring authorization."""
+    plan_id = session.scalar(
+        select(SubmissionPlanModel.id)
+        .where(SubmissionPlanModel.job_posting_id == posting_id)
+        .order_by(SubmissionPlanModel.created_at.desc(), SubmissionPlanModel.id.desc())
+        .limit(1)
+    )
+    if plan_id is None:
+        raise HTTPException(status_code=404, detail="SUBMISSION_PLAN_NOT_FOUND")
+    try:
+        plan, app, posting = load_frozen_packet(session, plan_id)
+        if posting.lifecycle_status != "ACTIVE" or (plan.review_evidence or {}).get("posting_hash") != posting.current_raw_hash:
+            raise SimulationPolicyError("JOB_POSTING_CONTENT_DRIFT", "Create a fresh plan for the current posting.")
+        if plan.review_state == "USER_REVIEWED":
+            verify_recorded_review(plan, app, posting)
+    except SimulationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=exc.code) from None
+    except SimulationPolicyError as exc:
+        raise HTTPException(status_code=409, detail=exc.code) from None
+    except (SimulationIntegrityError, SimulationMaterialsError, SimulationMismatchError) as exc:
+        raise HTTPException(status_code=422, detail=exc.code) from None
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "plan_id": plan.id,
+        "plan_hash": plan.packet_sha256,
+        "is_compensation_eligible": plan.is_compensation_eligible,
+        "is_cooldown_clear": plan.is_cooldown_clear,
+        "message": "Saved packet loaded for local review.",
+        "answers": plan.answers_json,
+        "resume_markdown": plan.resume_markdown,
+        "cover_letter_markdown": plan.cover_letter_markdown,
+        "reviewed": plan.review_state == "USER_REVIEWED",
+    }
 
 
 class PlanReviewRequest(BaseModel):

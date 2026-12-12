@@ -9,7 +9,7 @@ import type {
 } from '../types';
 
 interface ProfileViewProps {
-  onProfileUpdated: (pct: number) => void;
+  onProfileUpdated: (pct: number, profile?: CandidateProfile) => void;
 }
 
 const textValue = (value: unknown) => typeof value === 'string' ? value : '';
@@ -81,7 +81,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
       setBaseline(fields);
       const percentage = profile.completeness?.percentage ?? 0;
       setCompletenessPct(percentage);
-      onProfileUpdated(percentage);
+      onProfileUpdated(percentage, profile);
       setLoadedProfile(profile);
     }).catch(() => {
       if (active) setLoadError(true);
@@ -198,7 +198,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
       setLoadedProfile(updated);
       if (updated.completeness?.percentage !== undefined) {
         setCompletenessPct(updated.completeness.percentage);
-        onProfileUpdated(updated.completeness.percentage);
+        onProfileUpdated(updated.completeness.percentage, updated);
       }
       setStatusMessage({ type: 'success', text: 'Candidate profile saved.' });
     } catch (err) {

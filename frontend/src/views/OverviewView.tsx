@@ -11,6 +11,7 @@ interface OverviewViewProps {
   factsCount: number;
   verifiedFactsCount: number;
   profileScore: number;
+  setup?: React.ReactNode;
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
@@ -21,6 +22,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   factsCount,
   verifiedFactsCount,
   profileScore,
+  setup,
 }) => {
   const [activities, setActivities] = useState<ActivityEvent[]>([]);
   const [loading, setLoading] = useState(false);
@@ -71,6 +73,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
   return (
     <main className="view-container" id="overview-view">
+      {setup}
       <div className="dashboard-kpi-grid">
         <div className="kpi-card">
           <span className="kpi-label">Saved postings</span>

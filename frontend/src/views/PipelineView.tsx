@@ -9,6 +9,7 @@ interface PipelineViewProps {
   onTransitionStatus: (appId: string, targetStatus: string) => Promise<void>;
   onRefresh: () => Promise<void>;
   onSelectJobForPrep?: (jobId: string) => void;
+  candidateMode?: boolean;
 }
 
 interface ApplicationSelection {
@@ -154,6 +155,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   onTransitionStatus,
   onRefresh,
   onSelectJobForPrep,
+  candidateMode = false,
 }) => {
   const [filterStage, setFilterStage] = useState<string>('');
   const [selection, setSelection] = useState<ApplicationSelection | null>(null);
@@ -164,6 +166,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   const now = new Date();
 
   const filteredApps = applications.filter((app) => {
+    if (filterStage === 'PREPARATION_ACTION') return app.status === 'READY_FOR_REVIEW' || app.status === 'PREPARING';
     if (filterStage && app.status !== filterStage) return false;
     return true;
   });
@@ -207,6 +210,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
               aria-label="Filter applications by stage"
             >
               <option value="">All Stages ({applications.length})</option>
+              {candidateMode && <option value="PREPARATION_ACTION">Needs preparation or review</option>}
               {STAGES.map((s) => (
                 <option key={s} value={s}>
                   {s.replace(/_/g, ' ')} ({applications.filter((a) => a.status === s).length})
@@ -226,11 +230,12 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
           <div className="state-box" style={{ margin: '40px 0' }}>
             <div className="state-title">No Applications Tracked Yet</div>
             <div className="state-desc">
-              Visit the Opportunities tab and click "Track Opportunity" to add a job to your pipeline.
+              {candidateMode ? 'In Find Jobs, choose Track Opportunity to save a role, or prepare an application and save the packet.'
+                : 'Visit the Opportunities tab and click "Track Opportunity" to add a job to your pipeline.'}
             </div>
           </div>
         ) : (
-          <div className="pipeline-table-container" role="region" aria-label="Tracked applications" tabIndex={0}>
+          filteredApps.length ? <div className="pipeline-table-container" role="region" aria-label="Tracked applications" tabIndex={0}>
             <table className="data-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid var(--jp-border)', textAlign: 'left' }}>
@@ -318,7 +323,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                 })}
               </tbody>
             </table>
-          </div>
+          </div> : <p role="status">No applications in this view. Choose another stage to see more.</p>
         )}
       </div>
 

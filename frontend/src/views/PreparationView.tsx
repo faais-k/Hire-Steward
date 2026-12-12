@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { api, ApiError } from '../api/client';
+import { api, ApiError, type JobDetail } from '../api/client';
 import type { AiSpendApprovalResponse, CampaignDraft, JobPosting, TrackedApplication } from '../types';
 import { ManualHandoffModal } from '../components/ManualHandoffModal';
 import { PostingChannelDetails } from '../components/PostingChannelDetails';
@@ -12,6 +12,8 @@ interface PreparationViewProps {
   applications?: TrackedApplication[];
   campaignDraft?: CampaignDraft;
   onCampaignDraftHandled?: () => void;
+  candidateMode?: boolean;
+  onPlanSaved?: () => void;
 }
 
 interface ReadinessReport {
@@ -149,6 +151,8 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   applications,
   campaignDraft,
   onCampaignDraftHandled,
+  candidateMode = false,
+  onPlanSaved,
 }) => {
   const [currentJobId, setCurrentJobId] = useState<string>(selectedJobId || (jobs[0]?.id || ''));
   const [resumeText, setResumeText] = useState<string>('');
@@ -165,6 +169,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   const [hostedQuote, setHostedQuote] = useState<AiSpendApprovalResponse>();
   const [isReviewingHostedQuote, setIsReviewingHostedQuote] = useState(false);
   const [isPlanning, setIsPlanning] = useState(false);
+  const [reopenedPacket, setReopenedPacket] = useState(false);
   const [isApproving, setIsApproving] = useState(false);
   const [isReviewing, setIsReviewing] = useState(false);
   const [isExportingMaterial, setIsExportingMaterial] = useState(false);
@@ -185,6 +190,8 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   const [recruiterBody, setRecruiterBody] = useState<string>('');
   const [isGeneratingRecruiter, setIsGeneratingRecruiter] = useState(false);
   const [copiedRecruiter, setCopiedRecruiter] = useState(false);
+  const [applicationContact, setApplicationContact] = useState<JobDetail['application_contact']>();
+  const [contactLookupFailed, setContactLookupFailed] = useState(false);
 
   // Readiness State
   const [readinessReport, setReadinessReport] = useState<ReadinessReport | null>(null);
@@ -198,6 +205,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     if (jobId === currentJobId) return;
     jobRevision.current += 1;
     setCurrentJobId(jobId);
+    setReopenedPacket(false);
     setHostedQuote(undefined);
     setDraftEvidenceToken(undefined);
     setCampaignCandidateId(undefined);
@@ -212,6 +220,11 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     setPlanHash('');
     setFrozenAnswers([]);
     setSimulationReceipt('');
+    setRecruiterSubject('');
+    setRecruiterBody('');
+    setApplicationContact(undefined);
+    setCopiedRecruiter(false);
+    setContactLookupFailed(false);
   };
 
   useEffect(() => {
@@ -249,6 +262,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   const loadCampaignDraft = () => {
     if (!campaignDraft || isGenerating || packetBusy) return;
     changeOpportunity(campaignDraft.posting_id);
+    setReopenedPacket(false);
     onSelectJob(campaignDraft.posting_id);
     setResumeText(campaignDraft.resume_markdown);
     setCoverText(campaignDraft.cover_letter_markdown);
@@ -309,6 +323,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         ));
         return;
       }
+      setReopenedPacket(false);
       setResumeText(res.tailored_resume || '');
       setCoverText(res.tailored_cover_letter || '');
       setDraftEvidenceToken(res.draft_evidence_token);
@@ -357,8 +372,37 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     }
   };
 
+  const reopenSavedPacket = async () => {
+    if (!currentJobId || packetBusy) return;
+    const revision = jobRevision.current;
+    setIsPlanning(true);
+    setCurrentError(null);
+    try {
+      const packet = await api.getSavedPacket(currentJobId);
+      if (revision !== jobRevision.current) return;
+      setReopenedPacket(true);
+      setCreatedPlanId(packet.plan_id);
+      setPlanHash(packet.plan_hash);
+      setResumeText(packet.resume_markdown);
+      setCoverText(packet.cover_letter_markdown);
+      setFrozenAnswers(packet.answers);
+      setClaims([]);
+      setSimulationReceipt('');
+      setWorkflowStage(packet.reviewed ? 'REVIEWED' : 'PLAN_CREATED');
+      setSuccessNotice('Saved packet opened. Generate a new draft if you need to edit the materials.');
+    } catch (err) {
+      if (revision === jobRevision.current) {
+        setCurrentError(err instanceof ApiError && err.status === 404
+          ? { action: 'review', category: 'VALIDATION_FAILURE', title: 'No saved packet', message: 'Generate and save the application materials first.', retryFn: null }
+          : parseActionError(err, 'review', reopenSavedPacket));
+      }
+    } finally {
+      setIsPlanning(false);
+    }
+  };
+
   const handleCreatePlan = async () => {
-    if (!currentJobId) return;
+    if (!currentJobId || reopenedPacket) return;
     const revision = jobRevision.current;
     setIsPlanning(true);
     setCurrentError(null);
@@ -387,6 +431,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         `Approval Status: REVIEW_REQUIRED (Explicit candidate approval required before simulation)`
       );
       setSuccessNotice('Review the frozen materials and answers before requesting approval.');
+      onPlanSaved?.();
     } catch (err) {
       if (revision !== jobRevision.current) return;
       // Never fabricate plan IDs or hashes on failure
@@ -501,15 +546,27 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
 
   const handleGenerateRecruiter = async () => {
     if (!currentJobId) return;
+    const revision = jobRevision.current;
     setIsGeneratingRecruiter(true);
+    setContactLookupFailed(false);
+    if (candidateMode) {
+      setApplicationContact(undefined);
+      void api.getJob(currentJobId).then(detail => {
+        if (revision === jobRevision.current) setApplicationContact(detail.application_contact ?? null);
+      }).catch(() => {
+        if (revision === jobRevision.current) setContactLookupFailed(true);
+      });
+    }
     setCurrentError(null);
     setSuccessNotice('');
     try {
       const res = await api.generateRecruiterMessage(currentJobId, 'Professional & Direct');
+      if (revision !== jobRevision.current) return;
       setRecruiterSubject(res.subject);
       setRecruiterBody(res.body);
       setSuccessNotice('Personalized recruiter outreach draft generated from verified candidate facts.');
     } catch (err) {
+      if (revision !== jobRevision.current) return;
       // Never fabricate generic template text on failure
       setRecruiterSubject('');
       setRecruiterBody('');
@@ -520,10 +577,16 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   };
 
   const handleCopyRecruiter = () => {
-    const fullText = `Subject: ${recruiterSubject}\n\n${recruiterBody}`;
-    navigator.clipboard.writeText(fullText);
-    setCopiedRecruiter(true);
-    setTimeout(() => setCopiedRecruiter(false), 2000);
+    const recipient = applicationContact ? `To: ${applicationContact.address}\n` : '';
+    const fullText = `${recipient}Subject: ${recruiterSubject}\n\n${recruiterBody}`;
+    const revision = jobRevision.current;
+    void navigator.clipboard.writeText(fullText).then(() => {
+      if (revision !== jobRevision.current) return;
+      setCopiedRecruiter(true);
+      setTimeout(() => setCopiedRecruiter(false), 2000);
+    }).catch(() => {
+      if (revision === jobRevision.current) setSuccessNotice('Clipboard unavailable. Select and copy the draft text manually.');
+    });
   };
 
   const handleCheckReadiness = async () => {
@@ -691,10 +754,14 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             id="prep-create-plan-btn"
             className="btn-secondary"
             onClick={handleCreatePlan}
-            disabled={!resumeText || !coverText || isGenerating || packetBusy}
+            disabled={!resumeText || !coverText || isGenerating || packetBusy || reopenedPacket}
           >
             {isPlanning ? 'Saving Plan...' : '2. Save to Pipeline Plan'}
           </button>
+
+          {candidateMode && <button type="button" className="btn-secondary"
+            disabled={!currentJobId || packetBusy || isGenerating || Boolean(resumeText || coverText)}
+            onClick={() => { void reopenSavedPacket(); }}>Open saved packet</button>}
 
           <button
             type="button"
@@ -915,7 +982,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
       </div>
 
       {/* Recruiter Outreach Card */}
-      {(recruiterSubject || recruiterBody) && (
+      {(recruiterSubject || recruiterBody || applicationContact !== undefined || contactLookupFailed) && (
         <div className="section-card" id="prep-recruiter-card" style={{ marginTop: '20px' }}>
           <div className="section-header">
             <div>
@@ -927,12 +994,24 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
               id="prep-copy-recruiter-btn"
               className="btn-secondary"
               onClick={handleCopyRecruiter}
+              disabled={!recruiterSubject && !recruiterBody}
               style={{ fontSize: '12px', padding: '6px 12px' }}
             >
               {copiedRecruiter ? '✓ Copied to Clipboard' : 'Copy Message'}
             </button>
           </div>
 
+          {candidateMode && (
+            <div className="recruiting-address">
+              {applicationContact ? <p>Published application address <strong>{applicationContact.address}</strong>{' '}
+                <a href={applicationContact.source_url} target="_blank" rel="noopener noreferrer">View the posting</a>{' '}
+                <small>Observed {new Date(applicationContact.observed_at).toLocaleDateString()}</small></p>
+                : <p>{contactLookupFailed ? 'Could not verify an application contact. Try again or use the official posting.'
+                  : applicationContact === null ? 'No verified application contact found. Use the official application page.'
+                    : 'Checking the posting for an application address…'}</p>}
+              <p className="state-desc">Review and copy this draft for personal use. This action keeps the draft in your workspace.</p>
+            </div>
+          )}
           <div style={{ marginTop: '12px' }}>
             <label htmlFor="prep-recruiter-subject" style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
               Subject Line:
@@ -1045,7 +1124,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             className="form-input form-textarea"
             rows={16}
             value={resumeText}
-            readOnly={packetBusy}
+            readOnly={packetBusy || reopenedPacket}
             onChange={(e) => handleMaterialChange('resume', e.target.value)}
             placeholder="Click '1. Generate Tailored Draft' or paste your customized resume here..."
           />
@@ -1063,7 +1142,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
             className="form-input form-textarea"
             rows={16}
             value={coverText}
-            readOnly={packetBusy}
+            readOnly={packetBusy || reopenedPacket}
             onChange={(e) => handleMaterialChange('cover', e.target.value)}
             placeholder="Click '1. Generate Tailored Draft' or draft your cover letter here..."
           />

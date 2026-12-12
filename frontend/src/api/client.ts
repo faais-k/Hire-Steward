@@ -16,6 +16,7 @@ import type {
   PostingIdentityEvidence,
   SourceSubscription,
   SourceSyncResult,
+  PublicBoard,
   AiStatus,
   AiProviderInfo,
   AiConnectionStatus,
@@ -92,11 +93,19 @@ type RequirementEvaluation = {
 };
 
 export interface JobDetail {
+  candidate_application_url?: string | null;
+  application_contact?: { address: string; source_url: string; observed_at: string } | null;
   job_identity?: PostingIdentityEvidence | null;
   capabilities?: SourceCapability[];
-  snapshot: { description_plain: string | null; canonical_url: string | null };
+  posting?: Pick<JobListItem, 'id' | 'source_name' | 'employer_name' | 'employer_handle' | 'last_observed_at'> & {
+    source_verification_status: string;
+    lifecycle_status: string;
+    is_synthetic_fixture: boolean;
+  };
+  snapshot: { description_plain: string | null; canonical_url: string | null; apply_url?: string | null; level?: string | null };
   assessment: {
     overall_explanation?: string;
+    confidence_level?: string;
     heuristic_notice?: string | null;
     qualification_gaps: string[];
     uncertainties: string[];
@@ -157,12 +166,13 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
 export const api = {
   // Jobs
-  async getJobs(params?: { search?: string; workplace?: string; tier?: string; sort?: string; signal?: AbortSignal }): Promise<{ items: JobPosting[]; total: number; demo_fixtures_available?: boolean }> {
+  async getJobs(params?: { search?: string; workplace?: string; tier?: string; sort?: string; includeFiltered?: boolean; signal?: AbortSignal }): Promise<{ items: JobPosting[]; total: number; demo_fixtures_available?: boolean }> {
     const q = new URLSearchParams();
     if (params?.search) q.append('search', params.search);
     if (params?.workplace) q.append('workplace_type', params.workplace === 'on_site' ? 'onsite' : params.workplace);
     if (params?.tier) q.append('tier', params.tier);
     if (params?.sort) q.append('sort_by', params.sort);
+    if (params?.includeFiltered) q.append('include_filtered', 'true');
     const qs = q.toString();
     const response = await request<{ items: JobListItem[]; total: number; demo_fixtures_available?: boolean }>(
       `/api/v1/jobs${qs ? `?${qs}` : ''}`, { signal: params?.signal },
@@ -385,6 +395,19 @@ export const api = {
       throw new ApiError(502, 'The server returned an unexpected download format.');
     }
     return response.blob();
+  },
+
+  async getSavedPacket(postingId: string): Promise<{
+    plan_id: string;
+    plan_hash: string;
+    resume_markdown: string;
+    cover_letter_markdown: string;
+    answers: Array<{ question: string; answer: string; category: string }>;
+    reviewed: boolean;
+  }> {
+    return request(`/api/v1/preparation/plan/current/${encodeURIComponent(postingId)}`, {
+      cache: 'no-store', referrerPolicy: 'same-origin',
+    });
   },
 
   async createSubmissionPlan(data: {
@@ -812,6 +835,23 @@ export const api = {
     return request(`/api/v1/sources/${encodeURIComponent(sourceName)}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
+    });
+  },
+
+  async getPublicBoardCatalogue(): Promise<PublicBoard[]> {
+    return request('/api/v1/sources/board-catalog');
+  },
+
+  async importPublicPosting(url: string): Promise<JobPosting> {
+    const result = await request<{
+      posting: JobListItem;
+      snapshot: Pick<JobListItem, 'title' | 'location' | 'workplace_type' | 'canonical_url'> & { description_plain: string | null };
+      assessment: NonNullable<JobListItem['assessment']>;
+    }>('/api/v1/sources/posting-link', { method: 'POST', body: JSON.stringify({ url }) });
+    const { title, location, workplace_type, canonical_url, description_plain } = result.snapshot;
+    return normalizePosting({
+      ...result.posting, title, location, workplace_type, canonical_url,
+      description_text: description_plain ?? '', assessment: result.assessment,
     });
   },
 

@@ -1867,3 +1867,14 @@ a { color: inherit; text-decoration: none; }
   from { opacity: 0; transform: translateY(12px); }
   to { opacity: 1; transform: translateY(0); }
 }
+.candidate-setup { margin-block-end: 1rem; }
+.onboarding-steps { display: grid; gap: .75rem; padding-inline-start: 1.5rem; }
+.onboarding-steps li > div { display: grid; gap: .25rem; margin-block-end: .45rem; }
+.candidate-discovery { margin-block-end: 1rem; }
+.candidate-discovery-form { display: grid; gap: .5rem; max-width: 46rem; margin-block: .85rem; }
+.candidate-discovery-form .btn-primary { justify-self: start; }
+.candidate-discovery-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.candidate-discovery input[type="checkbox"] { margin-inline: 0 .25rem; }
+.candidate-tools > summary { cursor: pointer; }
+.candidate-tools > summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.recruiting-address { margin-block: .75rem; }

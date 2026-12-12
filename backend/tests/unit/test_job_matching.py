@@ -352,6 +352,23 @@ def test_incomplete_job_description_assigns_insufficient_data() -> None:
     assert assessment.overall_score is None
 
 
+def test_posting_headings_do_not_turn_preferred_language_into_a_section() -> None:
+    description = (
+        "You should have\n\n"
+        "2+ years experience in contributing production code (required)\n"
+        "Experience with Ruby, C#, Java, or Python (Ruby preferred)\n"
+        "Proficient understanding of JavaScript or TypeScript fundamentals\n\n"
+        "Nice to have\n\n"
+        "Experience with Rails\n\n"
+        "Benefits\n\n"
+        "Annual development stipend\n"
+    )
+    required, preferred, _, _ = extract_requirements_from_snapshot([], description)
+    assert len(required) == 3
+    assert required[0].min_years_experience == 2
+    assert [item.text for item in preferred] == ["Experience with Rails"]
+
+
 # --- 7. Duplicate or Overlapping Requirements ---
 
 def test_duplicate_requirements_are_deduplicated() -> None:

@@ -1,5 +1,7 @@
 # Hire-steward — Project Memory and Current Status
 
+**December 12 candidate workbench.** The Manual workspace fetched 18 genuine Greenhouse postings. Exact URL intake opens the stored assessment, and editable deterministic materials can be reviewed, downloaded and reopened after restart. The guided candidate workflow, official handoff and local recruiter drafts keep source consent, compensation and outcome labeling intact. [Candidate completion ledger](codex-execution/REAL_WORLD_PRODUCT_COMPLETION.md).
+
 **December 12 Stage 6 campaign dispatch.** An actual synthetic employer accepted a queued managed application after Stop before the repair. Managed packets now require the current campaign revision at approval and dispatch. Manual preparation remains independently controlled. Autopilot reads durable delivery outcomes and refreshes ongoing work. [Campaign decision](decisions/ADR-0050-campaign-stop-and-delivery-progress.md).
 
 **December 12 Stage 3 connection custody.** Added secret-free provider authority and versioned local Settings controls on top of the existing Gmail OAuth and Lever employer configuration. Their scoped generations fence both permit issuance and final network dispatch. Scope tests and typed protocol fixtures run without provider access. [Stage execution](codex-execution/MULTICHANNEL_MASTER_EXECUTION.md).

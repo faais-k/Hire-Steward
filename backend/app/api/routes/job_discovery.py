@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session
 from backend.app.adapters.source_registry import list_registered_sources
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.job_schemas import FixtureSeedResult, OpportunityDetail, OpportunityList
+from backend.app.domain.public_posting_link import PublicPostingLink, parse_public_posting_link
+from backend.app.domain.published_application_contact import published_application_address
 from backend.app.api.schemas import error_response
 from backend.app.db.models import (
     CompensationAssessment,
@@ -57,7 +59,11 @@ from backend.app.api.routes.job_intake import JobIntakeRequest, intake_user_job
 router = APIRouter(prefix="/api/v1")
 
 DISCOVERY_ATS_SOURCES = frozenset(list_registered_sources())
-VALID_SORT_BY = {"relevance", "observed_desc", "observed_asc", "score_desc", "score_asc", "title_asc"}
+VALID_SORT_BY = {
+    "relevance", "observed_desc", "observed_asc", "score_desc", "score_asc", "title_asc",
+    "required_desc", "confidence_desc", "published_desc",
+}
+CONFIDENCE_ORDER = {"HIGH": 3, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
 VALID_WORKPLACE_TYPES = {"remote", "hybrid", "onsite"}
 VALID_TIERS = {
     "STRONG_MATCH",
@@ -324,6 +330,18 @@ def list_job_postings(
             ),
             reverse=True,
         )
+    elif sort_by == "required_desc":
+        items.sort(key=lambda item: (
+            item["assessment"]["required_coverage"] is not None,
+            item["assessment"]["required_coverage"] or 0.0,
+            item["last_observed_at"],
+        ), reverse=True)
+    elif sort_by == "confidence_desc":
+        items.sort(key=lambda item: (
+            CONFIDENCE_ORDER[item["assessment"]["confidence_level"]], item["last_observed_at"],
+        ), reverse=True)
+    elif sort_by == "published_desc":
+        items.sort(key=lambda item: (item["published_at"] or "", item["last_observed_at"]), reverse=True)
     elif sort_by == "observed_asc":
         items.sort(key=lambda x: x["last_observed_at"])
     elif sort_by == "title_asc":
@@ -394,8 +412,26 @@ def get_job_detail(
         if observation is not None and observation[0].id == snapshot.id:
             lever_review_fields["lever_submission_fingerprint"] = f"{posting.posting_id}:{snapshot.source_raw_hash}"
 
+    application_contact = None
+    candidate_application_url = None
+    if observation is not None and observation[0].id == snapshot.id and sub is not None:
+        form_url = _visible_reference(snapshot.apply_url)
+        if form_url and parse_public_posting_link(form_url) == PublicPostingLink(
+            sub.source_name, sub.employer_handle, posting.posting_id,
+        ):
+            candidate_application_url = form_url.split("?", 1)[0].split("#", 1)[0]
+        source_url = _visible_reference(snapshot.canonical_url)
+        address = published_application_address(snapshot.description_plain, snapshot.additional_plain)
+        if source_url and address:
+            application_contact = {
+                "address": address, "source_url": source_url,
+                "observed_at": posting.last_observed_at.isoformat(),
+            }
+
     return {
         "job_identity": identity_view(session, posting.id) if projections_enabled() else None,
+        "application_contact": application_contact,
+        "candidate_application_url": candidate_application_url,
         "capabilities": capability_views(
             session, sub.source_name, session.get(JobSource, sub.source_name), sub,
             posting_active=posting.lifecycle_status == "ACTIVE", posting_observed=observation is not None,

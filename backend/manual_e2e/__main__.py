@@ -63,6 +63,9 @@ def scoped_environment(root: Path, mode: str, boards: list[str]) -> None:
         )) or upper.endswith(("_PROXY", "_API_KEY")):
             os.environ.pop(key)
     (root / "tmp").mkdir(exist_ok=True)
+    from backend.app.domain.public_board_catalog import PUBLIC_BOARDS
+
+    permitted = list(dict.fromkeys([*boards, *(f"{board.source}/{board.board}" for board in PUBLIC_BOARDS)])) if mode == "manual" else []
     os.environ.update({
         "EVIDENCE_STORAGE_ROOT": str(root / "evidence"),
         "VECTOR_STORAGE_ROOT": str(root / "vectors"),
@@ -71,8 +74,8 @@ def scoped_environment(root: Path, mode: str, boards: list[str]) -> None:
         "TMP": str(root / "tmp"), "TEMP": str(root / "tmp"), "TMPDIR": str(root / "tmp"),
         "NO_PROXY": "*", "HF_HUB_OFFLINE": "1", "ANONYMIZED_TELEMETRY": "false",
         "ENABLE_BACKGROUND_SERVICES": "true", "HIRE_STEWARD_AUTOPILOT_FREEZE_PACKETS": "true",
-        "LIVE_DISCOVERY_ENABLED": "true" if mode == "manual" and boards else "false",
-        "HIRE_STEWARD_LIVE_DISCOVERY_BOARDS": ",".join(boards),
+        "LIVE_DISCOVERY_ENABLED": "true" if permitted else "false",
+        "HIRE_STEWARD_LIVE_DISCOVERY_BOARDS": ",".join(permitted),
         "HIRE_STEWARD_OLLAMA_BASE_URL": "http://127.0.0.1:1",
     })
 
@@ -198,10 +201,14 @@ def serve(root: Path, mode: str, binaries: Path, port: int, boards: list[str]) -
                     os.environ["HIRE_STEWARD_BROWSER_TEST_TARGET"] = target
                     print(f"CONTROLLED SYNTHETIC WORKSPACE at http://{HOST}:{port}", flush=True)
                     print(f"Synthetic receiver and receipt count at {target}/receipts", flush=True)
-                    uvicorn.run(create_app(session_factory=factory), host=HOST, port=port, proxy_headers=False)
+                    app = create_app(session_factory=factory)
+                    app.state.workspace_mode = "controlled"
+                    uvicorn.run(app, host=HOST, port=port, proxy_headers=False)
             else:
                 print(f"CANDIDATE MANUAL WORKSPACE at http://{HOST}:{port}", flush=True)
-                uvicorn.run(create_app(session_factory=factory), host=HOST, port=port, proxy_headers=False)
+                app = create_app(session_factory=factory)
+                app.state.workspace_mode = "candidate"
+                uvicorn.run(app, host=HOST, port=port, proxy_headers=False)
         finally:
             engine.dispose()
 
