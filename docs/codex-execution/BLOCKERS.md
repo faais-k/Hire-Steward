@@ -1,5 +1,12 @@
 # Execution constraints and blockers
 
+## Multi-channel release gates — December 12
+
+- Exact-candidate hosted verification is NOT RUN. Stage 1 and later remain local pending publication authority.
+- Exact Compose lifecycle is NOT RUN for the new candidate. The Docker engine is unavailable in Windows and the isolated WSL fixture. Redis 7.4.12 and native PostgreSQL passed in separate isolated runs.
+- A hosted browser adapter requires an exact approved form and destination contract. The candidate extension also requires packaging and native-host review. Partner connectors and extractor trials require a named source and operation approval.
+- No live Gmail or ATS submission, additional hosted inference, owner migration or deployment was attempted. [Capability gates and authorizations](MULTICHANNEL_FINAL_ACCEPTANCE.md).
+
 ## Stage 0 current verification — December 12
 
 - **No outstanding mandatory Stage 0 gates.** The amended Windows functional gate passed on `fc60fc2` in 181.253 s, with 1,708 passes and exit 0. The fast gate, full hosted CI and actual Compose gates pass on the same source. [Current acceptance matrix](STAGE_0_FINAL_ACCEPTANCE.md#final-gate-matrix).

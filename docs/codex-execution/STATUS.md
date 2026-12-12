@@ -1,5 +1,9 @@
 # Hire-Steward execution checkpoint
 
+## Multi-channel execution checkpoint — December 12
+
+Local work through the supported campaign path is committed in the isolated Stage 6 branch. Runtime `32d8068c9a87549c3749907ec9fae214121c0522` verified the candidate-approved loopback workflow and the stopped-campaign rejection. The final candidate Windows and PostgreSQL suites, authenticated Redis 7.4.12 recovery and the isolated Fieldwork upgrade and encrypted rollback passed. Product release remains NO-GO pending exact hosted CI, Compose lifecycle and scoped external and distribution requirements. [Acceptance and scope](MULTICHANNEL_FINAL_ACCEPTANCE.md).
+
 ## Stage 0 acceptance after the FR-46 amendment — December 12
 
 **STAGE 0 — GO.** The owner retained 240 seconds as a nonblocking target on December 11. The unchanged full Windows command passed on `fc60fc2bc0d5a336f4f06569b5f125dca11e9aad` with 1,708 passes, three justified skips, 125 approved PostgreSQL deselections and exit 0 in 181.253 s. The Windows fingerprint matched before and after. The 3.827 s fast result, exact-commit hosted CI and Compose recovery all pass. The previous timing failures and the initial harness failure are retained as evidence. Benchmark calibration remains open. This acceptance verifies Stage 0. Deployment has a separate approval boundary. [Amended contract](FR-46-PROPOSAL.md) · [Final acceptance](STAGE_0_FINAL_ACCEPTANCE.md).

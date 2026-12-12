@@ -1,8 +1,8 @@
 # ADR-0050 · Campaign stop and delivery state
 
-Status: Implemented locally. Final candidate verification is in progress.
+Status: Implemented and tested in the approved local loopback scope. [Candidate acceptance](../codex-execution/MULTICHANNEL_FINAL_ACCEPTANCE.md).
 
-The existing campaign revision remains the authority for Auto­pilot-managed work. When the worker freezes an application, it records its campaign candidate ID and `prepared_by_campaign`. Approval and delivery recheck the active campaign revision, exact candidate, snapshot and posting under the existing database guards. A stopped or revised campaign blocks its own unsent delivery. Independently prepared applications that incorporate a campaign draft retain their explicit per-packet review and approval workflow.
+The existing campaign revision remains the authority for Autopilot-managed work. When the worker freezes an application, it records its campaign candidate ID and `prepared_by_campaign`. Approval and delivery recheck the active campaign revision, exact candidate, snapshot and posting under the existing database guards. A stopped or revised campaign blocks its own unsent delivery. Independently prepared applications that incorporate a campaign draft retain their explicit per-packet review and approval workflow.
 
 The campaign list reads its progress from the existing delivery attempts and tracked application. A missing or ambiguous receipt enters review. Applied history comes from the existing tracker. An in-flight or unresolved delivery takes precedence over a preparation stop. This preserves the attempt and any confirmation evidence if an already authorized effect needs reconciliation.
 

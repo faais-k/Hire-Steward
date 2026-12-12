@@ -39,8 +39,12 @@ Local branch `codex/stage3-connection-custody-2026-12-12` is based on Stage 2 cl
 
 ## Stage 6 · local campaign through delivery
 
-The production loopback worker used to confirm a managed campaign's already queued synthetic application after Stop. `ADR-0050` restricts those packets to the active campaign revision and current job. A separately prepared packet can still be reviewed and explicitly authorized without restarting Autopilot. The list reads actual queued, uncertain, stopped and tracked outcomes. The genuine local browser regression uses the real scan, match, policy and freeze stages before sending to a controlled employer. Both the stopped and confirmed variants passed on SQLite. Exact-candidate native, browser, recovery and performance acceptance is in progress. [Campaign decision](../decisions/ADR-0050-campaign-stop-and-delivery-progress.md).
+The production loopback worker used to confirm a managed campaign's already queued synthetic application after Stop. `ADR-0050` restricts those packets to the active campaign revision and current job. A separately prepared packet can still be reviewed and explicitly authorized without restarting Autopilot. The list reads actual queued, uncertain, stopped and tracked outcomes. The genuine local browser regression uses the real scan, match, policy and freeze stages before sending to a controlled employer. Both the stopped and confirmed variants passed on SQLite. Final evidence for the frozen runtime, the release blockers and the reviewed local scope are recorded in the [multi-channel acceptance report](MULTICHANNEL_FINAL_ACCEPTANCE.md). [Campaign decision](../decisions/ADR-0050-campaign-stop-and-delivery-progress.md).
 
 ## Stage 7 · available source scope
 
 Official scoped board feeds and user-supplied hiring posts have an existing intake path. Additional hosted connectors and extraction require named permission and contract evidence. [Source scope](STAGE_7_SOURCE_SCOPE.md).
+
+## Stage 8 · isolated upgrade and release review
+
+The Fieldwork binary and `0020_profile_revisions` schema ran with generated fixtures in their own cluster. The frozen candidate migrated the fixture to `0029_integration_connections` and started with matching profile and evidence response hashes and a rebuilt Chroma index. An encrypted restore into a second cluster reproduced the prior state and the archived binary reopened it after restart. Windows reference-environment, Redis 7.4.12 and exact-candidate compatibility evidence is recorded in the acceptance report. Hosted CI, exact Compose and owner rollout are still open. [Final acceptance](MULTICHANNEL_FINAL_ACCEPTANCE.md).

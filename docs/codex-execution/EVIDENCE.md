@@ -1,5 +1,9 @@
 # Execution evidence
 
+## Multi-channel candidate — December 12
+
+Runtime `32d8068c9a87549c3749907ec9fae214121c0522`, Windows fingerprint `7fb5dfed8f95a76f854479192629a58142f328da7fbfa2e3b40dbcb9cd551e89`. The frozen Windows run passed 1,728 in 202.985 seconds command wall. The fast gate ran in 2.560 seconds. Native PostgreSQL passed 134. A disposable Fieldwork `0020` database passed migration to `0029`, Chroma rebuilt, and an independent encrypted restore reopened the prior application after restart. Redis 7.4.12 authenticated restart recovered AOF state and pending work. The [acceptance report](MULTICHANNEL_FINAL_ACCEPTANCE.md) ties the results, receipt proof and commands to the source.
+
 ## FR-46 amendment and Windows functional verification
 
 The December 11 owner approval retains the 240-second full-suite target and retires its release cutoff. The 15-second fast gate and every functional and safety gate remain mandatory. The original 1,282-test, 172.673-second baseline and prior timing misses remain archived. [FR-46 contract](FR-46-PROPOSAL.md) · [Decision](../decisions/ADR-0046-fr-46-windows-release-and-performance.md) · [Performance monitoring](PERFORMANCE_BACKLOG.md).

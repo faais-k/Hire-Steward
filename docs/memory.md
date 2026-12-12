@@ -711,6 +711,10 @@ The local Stage 1 candidate adds additive migration `0027_source_identity`, oper
 
 Added migration `0028_submission_ledger` and a shared delivery fence in an isolated local worktree. Lever, Gmail and the loopback browser retain their channel-specific reviews. The tracker distinguishes employer confirmation, email transport acceptance and candidate attestation. The focused SQLite, API, PostgreSQL and Chromium evidence is recorded in the [multi-channel ledger](codex-execution/MULTICHANNEL_MASTER_EXECUTION.md). Full candidate acceptance remains open.
 
+### 2026-12-12 Multi-channel local acceptance and release limits
+
+The shared submission ledger and scoped delivery connections were accepted locally. Campaign stop is enforced on campaign-frozen packets at the existing policy boundary. The loopback receiver test confirms a reviewed submission while the campaign is active and zero POSTs after Stop. The final frozen candidate successfully migrated a synthetic Fieldwork workspace and restored the encrypted baseline into a separate cluster. Hosted verification, external integrations requiring an approved contract and owner release remain open. [Multi-channel acceptance](codex-execution/MULTICHANNEL_FINAL_ACCEPTANCE.md).
+
 ## 9. Update protocol
 
 After meaningful work, update sections 1, 4, 5, 6, 7 and the change log. Record only verifiable outcomes. A checkbox may be marked complete only with an artifact, test result, decision record or reproducible observation. Never infer completion from intended work or from a model-generated summary alone.
