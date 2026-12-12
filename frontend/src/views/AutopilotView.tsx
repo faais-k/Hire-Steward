@@ -12,6 +12,14 @@ const STAGE_LABELS: Record<CampaignCandidate['stage'], string> = {
   BLOCKED: 'Blocked by policy', STALE: 'Posting changed', STOPPED: 'Stopped',
 };
 
+const DELIVERY_LABELS: Record<NonNullable<CampaignCandidate['delivery_state']>, string> = {
+  EXECUTING: 'Approved delivery in progress',
+  RECONCILE: 'Delivery outcome needs review',
+  TRACKING: 'Application in Pipeline',
+  ACTION_NEEDED: 'Delivery stopped before confirmation',
+  STOPPED: 'Autopilot stopped for this opportunity.',
+};
+
 const ERRORS: Record<string, string> = {
   CAMPAIGN_SETTINGS_CHANGED: 'Settings changed in another session. Refresh before saving again.',
   CAMPAIGN_DISABLED: 'Enable local Autopilot before queuing a scan.',
@@ -26,6 +34,7 @@ const PACKET_ACTIONS: Record<string, string> = {
   APPLICATION_NOT_OPEN_FOR_SUBMISSION: 'The tracked application is closed.',
   FACT_VERIFICATION_INVALID: 'Check the cited facts and active evidence before reviewing a fresh packet.',
   CAMPAIGN_DRAFT_STALE: ERRORS.CAMPAIGN_DRAFT_STALE,
+  CAMPAIGN_DELIVERY_STOPPED: 'The campaign stopped or changed. Review a fresh packet before delivery.',
   JOB_POSTING_CONTENT_DRIFT: ERRORS.CAMPAIGN_DRAFT_STALE,
 };
 
@@ -119,6 +128,20 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onApp
     return () => { requestSequence.current += 1; };
   }, [active]);
 
+  useEffect(() => {
+    if (!active || !campaign || busy || handoff) return;
+    const taskIsPending = (state?: string | null) => state === 'PENDING' || state === 'QUEUED' || state === 'RUNNING';
+    const needsRefresh = taskIsPending(campaign.latest_run?.status) || campaign.candidates.some(candidate =>
+      candidate.delivery_state === 'EXECUTING' || taskIsPending(candidate.task_status));
+    if (!needsRefresh) return;
+    const timeout = window.setTimeout(() => {
+      void refreshCampaign(campaign.packet_validation?.candidate_id).catch(() => {
+        setError('Could not refresh campaign progress. Use Refresh results to try again.');
+      });
+    }, 4000);
+    return () => window.clearTimeout(timeout);
+  }, [active, busy, campaign, handoff]);
+
   const openHandoff = (validation: PacketValidation, opener: HTMLButtonElement) => {
     handoffOpener.current = opener;
     void perform(async () => {
@@ -211,9 +234,13 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onApp
               return (
                 <li key={candidate.id}>
                   <h3>{candidate.job_title ?? candidate.posting_id}</h3>
-                  <p>{STAGE_LABELS[candidate.stage]}{candidate.reason_code ? ` · ${candidate.reason_code.toLowerCase().replaceAll('_', ' ')}` : ''}</p>
+                  <p>{candidate.delivery_state ? DELIVERY_LABELS[candidate.delivery_state] : STAGE_LABELS[candidate.stage]}
+                    {!candidate.delivery_state && candidate.reason_code
+                      ? ` · ${candidate.reason_code.toLowerCase().replaceAll('_', ' ')}` : ''}</p>
+                  {candidate.delivery_state === 'TRACKING' && validation?.state !== 'TRACKING' && onOpenPipeline &&
+                    <button type="button" className="btn-secondary" onClick={onOpenPipeline}>Open Pipeline</button>}
                   {candidate.task_status === 'FAILED' && <p>Processing failed. Check background tasks in System Health.</p>}
-                  {candidate.stage === 'READY_FOR_REVIEW' && <>
+                  {candidate.stage === 'READY_FOR_REVIEW' && candidate.delivery_state !== 'TRACKING' && <>
                     <button type="button" className="btn-secondary" disabled={busy}
                       onClick={() => { void perform(async () => {
                         setDraft(undefined);

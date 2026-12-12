@@ -19,6 +19,9 @@ class CampaignStage(StrEnum):
     STOPPED = "STOPPED"
 
 
+CampaignDeliveryState = Literal["EXECUTING", "RECONCILE", "TRACKING", "ACTION_NEEDED", "STOPPED"]
+
+
 @dataclass(frozen=True)
 class CampaignDispatchSummary:
     channel: Literal["GMAIL", "LEVER", "BROWSER"]

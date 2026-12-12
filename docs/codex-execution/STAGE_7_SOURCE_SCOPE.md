@@ -1,0 +1,7 @@
+# Stage 7 source scope and readiness
+
+Hire-Steward already has exact public board connectors for Greenhouse, Lever and Ashby, persisted operation permissions, source budgets, subscription checkpoints, observation provenance, snapshot comparison and a typed manual intake path. A user can copy a public hiring post into Add Job with its source link. The stored text is user-supplied. That operation neither fetches the linked account nor converts the post into submission authority or trusted compensation.
+
+The authorized local verification uses synthetic structured board responses and stored observations. Pending additional live source access, the existing official individually approved feeds remain the default. Site expansion requires a named permitted corpus and a reliable official contract. Partners may provide separate feeds and permissions. Ashby's partner documentation specifically distinguishes those feeds from unsupported aggregation of its Job Postings API. [Ashby integration partner guidance](https://developers.ashbyhq.com/docs/integration-partners).
+
+Apify, Firecrawl, local crawling automation, connected accounts, partner submissions and hiring-post scraping have no approved additional source-operation contract in this milestone. Keep them disabled. A future integration should reuse the existing budget, permission, normalization and identity services with separate credentials and resource limits. No new provider calls were used as acceptance evidence.

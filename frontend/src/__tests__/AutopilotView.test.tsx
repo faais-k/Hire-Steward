@@ -40,6 +40,29 @@ it('requires enabling the local campaign and distinguishes a queued scan from se
   expect(screen.queryByText(/submitted successfully/i)).not.toBeInTheDocument();
 });
 
+it('refreshes an in-progress delivery into its persisted Pipeline state', async () => {
+  vi.useFakeTimers();
+  const queued: CampaignStatus = {
+    ...readyCampaign, candidates: [{ ...readyCampaign.candidates[0], delivery_state: 'EXECUTING' }],
+  };
+  const tracked: CampaignStatus = {
+    ...readyCampaign, candidates: [{ ...readyCampaign.candidates[0], delivery_state: 'TRACKING' }],
+  };
+  vi.spyOn(api, 'getCampaign').mockResolvedValueOnce(queued).mockResolvedValue(tracked);
+  const openPipeline = vi.fn();
+  try {
+    render(<AutopilotView active onOpenPreparation={() => {}} onOpenPipeline={openPipeline} />);
+    await act(async () => {});
+    expect(screen.getByText('Approved delivery in progress')).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(screen.getByText('Application in Pipeline')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Pipeline' }));
+    expect(openPipeline).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('shows a review-only draft and opens Preparation for the exact posting', async () => {
   vi.spyOn(api, 'getCampaign').mockResolvedValue({
     ...initial, enabled: true,

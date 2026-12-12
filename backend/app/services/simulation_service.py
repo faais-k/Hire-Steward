@@ -34,8 +34,11 @@ from backend.app.db.models import (
     ApplicationAttempt,
     ApplicationStatusHistory,
     AuditEvent,
+    CampaignCandidate,
     CandidateFact,
     JobPosting,
+    JobPostingSnapshot,
+    LocalCampaign,
     SubmissionPlanModel,
     TrackedApplication,
     UserSettingsModel,
@@ -1314,12 +1317,28 @@ def load_reviewed_packet_materials(session: Session, plan_id: str) -> tuple[str,
     return plan.resume_markdown, plan.cover_letter_markdown
 
 
+def _verify_campaign_delivery(session: Session, plan: SubmissionPlanModel, posting: JobPosting) -> None:
+    evidence = plan.review_evidence or {}
+    if evidence.get("prepared_by_campaign") is not True:
+        return
+    candidate_id = evidence.get("campaign_candidate_id")
+    campaign = session.get(LocalCampaign, "default", with_for_update={"read": True}, populate_existing=True)
+    candidate = session.get(CampaignCandidate, candidate_id, populate_existing=True) if isinstance(candidate_id, str) else None
+    if campaign is None or not campaign.enabled or candidate is None or candidate.campaign_revision != campaign.revision:
+        raise SimulationPolicyError("CAMPAIGN_DELIVERY_STOPPED", "The approved packet belongs to a stopped or changed campaign.")
+    snapshot = session.get(JobPostingSnapshot, candidate.snapshot_id)
+    if (candidate.stage != "READY_FOR_REVIEW" or candidate.posting_id != posting.id or snapshot is None
+            or snapshot.posting_id != posting.id or snapshot.source_raw_hash != posting.current_raw_hash):
+        raise SimulationPolicyError("CAMPAIGN_DRAFT_STALE", "Review a fresh packet for the current posting.")
+
+
 def _verify_current_packet_policy(
     session: Session, plan: SubmissionPlanModel, app: TrackedApplication, posting: JobPosting,
     *, exclude_gmail_dispatch_id: str | None = None, exclude_lever_dispatch_id: str | None = None,
     exclude_browser_dispatch_id: str | None = None,
 ) -> None:
     verify_recorded_review(plan, app, posting)
+    _verify_campaign_delivery(session, plan, posting)
     compensation = evaluate_compensation_eligibility(session, posting, require_trusted_provenance=True)
     if not compensation.is_eligible:
         raise SimulationPolicyError(compensation.reason_code, compensation.explanation)

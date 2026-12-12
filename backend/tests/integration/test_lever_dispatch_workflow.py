@@ -23,7 +23,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.app.adapters.lever_application_submission import LeverSubmissionResult
 from backend.app.db.models import (
-    AuditEvent, BackgroundTask, BrowserDispatch, DeliveryActionGrant, DeliveryAttempt, DeliveryReceipt,
+    AuditEvent, BackgroundTask, BrowserDispatch, CampaignCandidate, DeliveryActionGrant, DeliveryAttempt, DeliveryReceipt,
     GmailDispatch, JobIdentityAlias, JobPosting, JobPostingSnapshot,
     LeverDispatch, SubmissionPlanModel, TrackedApplication,
 )
@@ -32,11 +32,13 @@ from backend.app.domain.public_job_observation import public_job_digest
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
 from backend.app.services import browser_dispatch, lever_dispatch
+from backend.app.services.local_campaign import enqueue_discovered_campaign_scan
 from backend.app.services.background_worker import BackgroundWorker, claim_next_task, reap_zombies
 from backend.app.services.submission_orchestrator import SubmissionLedgerError, issue_permit, reserve_delivery
 from backend.tests.integration.conftest import local_headers, upgrade
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet
+from backend.tests.unit.test_local_campaign import add_python_skill
 
 
 @pytest.fixture(scope="module")
@@ -63,6 +65,9 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
     else:
         engine = create_migrated_sqlite_engine()
         factory = sessionmaker(bind=engine, expire_on_commit=False)
+    campaign_case = request.node.callspec.params.get("outcome", "").startswith("campaign-")
+    title = "AI Engineer" if campaign_case else "Python Backend Engineer"
+    description = "Requirements:\n- Python\n\nResponsibilities:\n- Maintain APIs." if campaign_case else "Maintain Python APIs."
     board, provider_id = "fixture-lever-board", "88715232-2405-4df3-8009-dd063437e39e"
     url = f"https://jobs.lever.co/{board}/{provider_id}"
     salary = {"min": 400_000, "max": 500_000, "currency": "INR", "interval": "per-year-salary"}
@@ -71,7 +76,11 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
         assert request.method == "GET" and request.url.host == "api.lever.co"
         assert request.url.path == f"/v0/postings/{board}"
         return httpx.Response(200, json=[{
-            "id": provider_id, "text": "Python Backend Engineer", "descriptionPlain": "Maintain Python APIs.",
+            "id": provider_id, "text": title, "descriptionPlain": description,
+            **({
+                "categories": {"location": "Remote"},
+                "lists": [{"text": "Requirements", "content": "<li>Python</li>"}],
+            } if campaign_case else {}),
             "workplaceType": "remote", "hostedUrl": url, "applyUrl": f"{url}/apply", "salaryRange": salary,
         }])
 
@@ -120,12 +129,37 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
                 "name": "Synthetic Candidate", "contact_info": {"email": "candidate@example.test"},
             })
             assert profile.status_code == 200, profile.text
-            plan = client.post("/api/v1/preparation/plan", headers=headers, json={
-                "job_posting_id": job_id, "resume_text": "# Reviewed resume", "cover_letter_text": "Reviewed cover letter.",
-            })
-            assert plan.status_code == 200, plan.text
-            plan_id = plan.json()["plan_id"]
-            assert review_frozen_test_packet(client, plan.json(), headers=headers).status_code == 200
+            if campaign_case:
+                monkeypatch.setenv("HIRE_STEWARD_AUTOPILOT_FREEZE_PACKETS", "true")
+                initial = client.get("/api/v1/campaign", headers=headers).json()
+                enabled = client.patch("/api/v1/campaign", headers=headers, json={
+                    "enabled": True, "expected_revision": initial["revision"],
+                })
+                assert enabled.status_code == 200, enabled.text
+                with factory.begin() as session:
+                    add_python_skill(session)
+                    assert enqueue_discovered_campaign_scan(session, enabled.json()["revision"], datetime.now(timezone.utc).date())
+                worker = BackgroundWorker(factory)
+                for index in range(4):
+                    if not worker.run_once():
+                        with factory() as session:
+                            stages = session.execute(select(CampaignCandidate.stage, CampaignCandidate.reason_code)).all()
+                        pytest.fail(f"Expected four campaign steps. Missing step {index + 1}. Stored stages: {stages}")
+                with factory() as session:
+                    candidate = session.scalars(select(CampaignCandidate)).one()
+                    assert candidate.stage == "READY_FOR_REVIEW", candidate.reason_code
+                    frozen = session.scalars(select(SubmissionPlanModel)).one()
+                    assert frozen.review_evidence.get("prepared_by_campaign") is True
+                    assert frozen.review_evidence.get("campaign_candidate_id") == candidate.id
+                    packet = {"plan_id": frozen.id, "plan_hash": frozen.packet_sha256}
+            else:
+                plan = client.post("/api/v1/preparation/plan", headers=headers, json={
+                    "job_posting_id": job_id, "resume_text": "# Reviewed resume", "cover_letter_text": "Reviewed cover letter.",
+                })
+                assert plan.status_code == 200, plan.text
+                packet = plan.json()
+            plan_id = packet["plan_id"]
+            assert review_frozen_test_packet(client, packet, headers=headers).status_code == 200
             approve = client.post(f"/api/v1/preparation/plan/{plan_id}/approve", headers=headers)
             assert approve.status_code == 200, approve.text
             path = f"/api/v1/integrations/lever/plans/{plan_id}"
@@ -141,7 +175,7 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
     "confirmed", "lost-receipt", "authorization-revoked", "cancelled", "commit-failure", "materials-changed",
     "interactive-resume", "interactive-revoked", "interactive-cancelled", "interactive-form-change",
     "interactive-reopen", "reaped-before-intent",
-    "interactive-expired-lease", "storage-unavailable",
+    "interactive-expired-lease", "storage-unavailable", "campaign-stopped", "campaign-confirmed",
 ])
 def test_browser_executor_persists_loopback_employer_receipt(
     controlled_lever_plan, isolated_browser_employer, monkeypatch, tmp_path, outcome, capsys,
@@ -157,6 +191,10 @@ def test_browser_executor_persists_loopback_employer_receipt(
 
         monkeypatch.setattr(browser_dispatch, "confirm_application_submission", fail_settlement)
     plan_id = path.rsplit("/", 1)[-1]
+    candidate_id = None
+    if outcome in {"campaign-stopped", "campaign-confirmed"}:
+        with factory() as session:
+            candidate_id = session.get(SubmissionPlanModel, plan_id).review_evidence["campaign_candidate_id"]
     with factory() as session:
         job = session.scalars(select(JobPosting)).one()
         posting_id = job.posting_id
@@ -291,6 +329,9 @@ def test_browser_executor_persists_loopback_employer_receipt(
         assert first.status_code == 200 and first.json()["status"] == "QUEUED", first.text
         task = first.json()["task_id"]
         queued_task_id = task
+        if candidate_id:
+            summary = client.get("/api/v1/campaign", headers=local_headers()).json()["candidates"]
+            assert next(row for row in summary if row["id"] == candidate_id)["delivery_state"] == "EXECUTING"
         assert client.post(f"{base}/send", headers=local_headers(), json=approval).json() == first.json()
         if outcome == "cancelled":
             cancelled = client.post(f"/api/v1/system/tasks/{task}/cancel", headers=local_headers())
@@ -306,6 +347,11 @@ def test_browser_executor_persists_loopback_employer_receipt(
                 assert session.get(BackgroundTask, task).status == "FAILED"
             assert not BackgroundWorker(factory).run_once()
         else:
+            if outcome == "campaign-stopped":
+                settings = client.get("/api/v1/campaign", headers=local_headers()).json()
+                stopped = client.patch("/api/v1/campaign", headers=local_headers(),
+                                       json={"enabled": False, "expected_revision": settings["revision"]})
+                assert stopped.status_code == 200
             if outcome == "materials-changed":
                 with factory.begin() as session:
                     session.get(SubmissionPlanModel, plan_id).resume_markdown = "Changed after queueing."
@@ -347,14 +393,17 @@ def test_browser_executor_persists_loopback_employer_receipt(
             "interactive-form-change": "REJECTED",
             "interactive-reopen": "CONFIRMED", "reaped-before-intent": "REJECTED",
             "interactive-expired-lease": "REJECTED", "storage-unavailable": "REJECTED",
+            "campaign-stopped": "REJECTED", "campaign-confirmed": "CONFIRMED",
         }[outcome]
         assert first.json()["provider_application_id"] == (
-            "test-app-12345" if outcome in {"confirmed", "interactive-resume", "interactive-reopen"} else None
+            "test-app-12345" if outcome in {"confirmed", "interactive-resume", "interactive-reopen", "campaign-confirmed"} else None
         )
         if outcome in {"interactive-revoked", "interactive-cancelled"}:
             assert first.json()["error_code"] == ("CANDIDATE_PLAN_APPROVAL_REQUIRED" if outcome == "interactive-revoked" else "BROWSER_DISPATCH_CANCELLED")
         if outcome in {"interactive-expired-lease", "storage-unavailable"}:
             assert first.json()["error_code"] == ("BROWSER_WORKER_LEASE_EXPIRED" if outcome == "interactive-expired-lease" else "BROWSER_EXECUTOR_UNAVAILABLE")
+        if outcome == "campaign-stopped":
+            assert first.json()["error_code"] == "CAMPAIGN_DELIVERY_STOPPED"
         assert client.post(f"{base}/send", headers=local_headers(), json=approval).json() == first.json()
         assert client.get(f"{base}/delivery", headers=local_headers()).json()["delivery"] == first.json()
         if outcome in {"confirmed", "lost-receipt", "commit-failure"}:
@@ -366,13 +415,18 @@ def test_browser_executor_persists_loopback_employer_receipt(
         rows = receipts.execute("SELECT * FROM receipts").fetchall()
     assert rows == ([] if outcome in {"authorization-revoked", "cancelled", "materials-changed", "interactive-revoked",
                                        "interactive-cancelled", "interactive-form-change", "reaped-before-intent",
-                                       "interactive-expired-lease", "storage-unavailable"} else [(
+                                       "interactive-expired-lease", "storage-unavailable", "campaign-stopped"} else [(
         "test-app-12345", "candidate@example.test", preview.json()["resume_sha256"], preview.json()["cover_letter_sha256"],
     )])
     pipeline = client.get("/api/v1/applications", params={"status": "APPLIED"}, headers=local_headers())
     assert pipeline.status_code == 200
-    confirmed = outcome in {"confirmed", "interactive-resume", "interactive-reopen"}
+    confirmed = outcome in {"confirmed", "interactive-resume", "interactive-reopen", "campaign-confirmed"}
     assert [row["job_posting_id"] for row in pipeline.json()] == ([job_id] if confirmed else [])
+    if candidate_id:
+        campaign = client.get("/api/v1/campaign", headers=local_headers()).json()
+        result = next(row for row in campaign["candidates"] if row["id"] == candidate_id)
+        assert result["delivery_state"] == ("TRACKING" if confirmed else "STOPPED")
+        assert campaign["packet_validation"] is None
     with factory() as session:
         app = session.scalars(select(TrackedApplication)).one()
         assert (app.status == "APPLIED" and app.applied_at is not None) is confirmed
@@ -392,6 +446,8 @@ def test_browser_executor_persists_loopback_employer_receipt(
             "reaped-before-intent": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
             "interactive-expired-lease": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
             "storage-unavailable": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+            "campaign-stopped": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
+            "campaign-confirmed": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_CLAIMED", "BROWSER_APPLICATION_OUTCOME"},
         }[outcome]
 
 

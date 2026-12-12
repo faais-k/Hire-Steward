@@ -430,6 +430,7 @@ export interface CampaignCandidate {
   snapshot_id: string;
   job_title: string;
   task_status: string | null;
+  delivery_state?: 'EXECUTING' | 'RECONCILE' | 'TRACKING' | 'ACTION_NEEDED' | 'STOPPED' | null;
   stage: 'DISCOVERED' | 'MATCHED' | 'POLICY_CHECKED' | 'READY_FOR_REVIEW' | 'REVIEW_REQUIRED' | 'BLOCKED' | 'STALE' | 'STOPPED';
   reason_code: string | null;
   fit_tier: string | null;

@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from backend.app.adapters.source_registry import is_live_discovery_enabled
 from backend.app.db.models import (
     BackgroundTask, BrowserDispatch, CampaignCandidate, CandidateFact, EmployerSubscription, GmailDispatch,
-    JobPosting, JobPostingSnapshot, LeverDispatch, LocalCampaign, SubmissionPlanModel,
+    DeliveryAttempt, JobPosting, JobPostingSnapshot, LeverDispatch, LocalCampaign, SubmissionPlanModel,
     TrackedApplication, UserSettingsModel,
 )
 from backend.app.domain.application_preparation import build_application_draft
@@ -22,7 +22,8 @@ from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.domain.job_matching import CandidateEvidenceItem, FitTier
 from backend.app.domain.job_posting import JobDiscoveryError
 from backend.app.domain.local_campaign import (
-    CampaignDispatchSummary, CampaignPacketValidation, CampaignStage, has_unpaid_indicator, targeting_issue,
+    CampaignDeliveryState, CampaignDispatchSummary, CampaignPacketValidation, CampaignStage, has_unpaid_indicator,
+    targeting_issue,
 )
 from backend.app.domain.user_settings import UserSettings
 from backend.app.services.application_preparation import freeze_submission_packet
@@ -37,6 +38,8 @@ from backend.app.services.simulation_service import (
 from backend.app.services.submission_eligibility import (
     EligibilityDecision, evaluate_compensation_eligibility, evaluate_same_company_cooldown,
 )
+from backend.app.services.submission_orchestrator import related_submission_hold, visible_state
+
 
 TASK_TYPE = "LOCAL_CAMPAIGN"
 TASK_KEY_PREFIX = "hire-steward:local-campaign:"
@@ -453,8 +456,6 @@ def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPa
     if any(record.status != "REJECTED" for record in dispatches):
         return replace(packet, state="RECONCILE", reason_code="DISPATCH_NEEDS_RECONCILIATION")
 
-    from backend.app.services.submission_orchestrator import related_submission_hold
-
     if application and related_submission_hold(session, candidate.posting_id, application.id):
         return replace(packet, reason_code="SUBMISSION_ALREADY_RESERVED")
 
@@ -475,6 +476,35 @@ def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPa
     if evidence.get("campaign_candidate_id") != candidate.id or _current_snapshot(session, candidate) is None:
         return replace(packet, reason_code="CAMPAIGN_DRAFT_STALE")
     return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256)
+
+
+def campaign_delivery_states(
+    session: Session, posting_ids: set[str],
+) -> dict[str, CampaignDeliveryState]:
+    """Return delivery progress for the bounded list without minting approvals."""
+    if not posting_ids:
+        return {}
+    states: dict[str, CampaignDeliveryState] = {}
+    precedence: dict[CampaignDeliveryState, int] = {"ACTION_NEEDED": 1, "EXECUTING": 2, "RECONCILE": 3, "TRACKING": 4}
+    for attempt in session.scalars(select(DeliveryAttempt).where(
+        DeliveryAttempt.posting_id.in_(posting_ids), DeliveryAttempt.channel != "SIMULATION",
+    )):
+        state = visible_state(attempt)
+        outcome: CampaignDeliveryState
+        if state in {"RESERVED", "WRITE_INTENT"}:
+            outcome = "EXECUTING"
+        elif state == "PROVEN_NOT_SENT":
+            outcome = "ACTION_NEEDED"
+        else:
+            outcome = "RECONCILE"
+        previous = states.get(attempt.posting_id)
+        if previous is None or precedence[outcome] > precedence[previous]:
+            states[attempt.posting_id] = outcome
+    for posting_id in session.scalars(select(TrackedApplication.job_posting_id).where(
+        TrackedApplication.job_posting_id.in_(posting_ids), TrackedApplication.applied_at.is_not(None),
+    )):
+        states[posting_id] = "TRACKING"
+    return states
 
 
 def _campaign_dispatch_summaries(session: Session, posting_id: str) -> tuple[CampaignDispatchSummary, ...]:

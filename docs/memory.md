@@ -1,5 +1,7 @@
 # Hire-steward — Project Memory and Current Status
 
+**December 12 Stage 6 campaign dispatch.** An actual synthetic employer accepted a queued managed application after Stop before the repair. Managed packets now require the current campaign revision at approval and dispatch. Manual preparation remains independently controlled. Autopilot reads durable delivery outcomes and refreshes ongoing work. [Campaign decision](decisions/ADR-0050-campaign-stop-and-delivery-progress.md).
+
 **December 12 Stage 3 connection custody.** Added secret-free provider authority and versioned local Settings controls on top of the existing Gmail OAuth and Lever employer configuration. Their scoped generations fence both permit issuance and final network dispatch. Scope tests and typed protocol fixtures run without provider access. [Stage execution](codex-execution/MULTICHANNEL_MASTER_EXECUTION.md).
 
 **December 12 Stage 2 local acceptance.** Native PostgreSQL reproduced a stale tracker conflict and a stale permit replay. Locked reads now refresh ORM state before deciding. Exact links and submitted portable tracker history block a second delivery without adding receipt authority. Encrypted recovery verified populated-ledger row hashes. Exact source `1ebc28b` passed Windows, PostgreSQL, Redis 7.4.12, frontend, Chromium and synthetic loopback. Hosted verification is pending. [Stage 2 acceptance](codex-execution/STAGE_2_FINAL_ACCEPTANCE.md).

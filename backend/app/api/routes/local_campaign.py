@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, StrictRequest, error_response
 from backend.app.db.models import BackgroundTask, CampaignCandidate, JobPostingSnapshot, LocalCampaign
-from backend.app.domain.local_campaign import CampaignPacketValidation, CampaignStage
+from backend.app.domain.local_campaign import CampaignDeliveryState, CampaignPacketValidation, CampaignStage
 from backend.app.services import local_campaign as service
 
 router = APIRouter(prefix="/api/v1/campaign", tags=["Local campaign"], responses={503: DATABASE_UNAVAILABLE_RESPONSE})
@@ -39,6 +39,7 @@ class CampaignCandidateSummary(BaseModel):
     task_id: str | None
     task_status: str | None
     updated_at: datetime
+    delivery_state: CampaignDeliveryState | None
 
 
 class CampaignRunSummary(BaseModel):
@@ -122,7 +123,8 @@ def get_campaign_status(
         .outerjoin(BackgroundTask, BackgroundTask.idempotency_key == task_key)
         .order_by(CampaignCandidate.updated_at.desc(), CampaignCandidate.id)
         .offset(offset).limit(limit)
-    )
+    ).all()
+    delivery_states = service.campaign_delivery_states(session, {row[0].posting_id for row in candidates})
     latest = session.scalar(
         select(BackgroundTask)
         .where(BackgroundTask.task_type.in_((service.TASK_TYPE, "DISCOVERY_POLL")),
@@ -137,6 +139,12 @@ def get_campaign_status(
                 job_title=title, campaign_revision=candidate.campaign_revision, stage=candidate.stage,
                 reason_code=candidate.reason_code, fit_tier=candidate.fit_tier, fit_score=candidate.fit_score,
                 task_id=task_id, task_status=task_status, updated_at=candidate.updated_at,
+                delivery_state=(
+                    "STOPPED" if candidate.stage == CampaignStage.READY_FOR_REVIEW
+                    and (not settings.enabled or settings.revision != candidate.campaign_revision)
+                    and delivery_states.get(candidate.posting_id) not in {"EXECUTING", "RECONCILE", "TRACKING"}
+                    else delivery_states.get(candidate.posting_id)
+                ),
             )
             for candidate, title, task_id, task_status in candidates
         ],

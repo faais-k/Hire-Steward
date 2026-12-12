@@ -36,3 +36,11 @@ The focused native rerun passed seven cases against a positively identified disp
 Local branch `codex/stage3-connection-custody-2026-12-12` is based on Stage 2 closeout `5045745`. Migration C is `0029_integration_connections`. The initial mounted Lever status regression failed with a missing route. Settings now reads only typed availability, ownership and operation metadata. Scoped generations fence Gmail and Lever claims and the final permit. The focused SQLite, provider-protocol and mounted contract tests passed. Final frozen verification covers the independent PostgreSQL claim and revocation paths, recovery, and a narrow-screen Settings journey. [Connection authority decision](../decisions/ADR-0049-scoped-delivery-connections.md).
 
 **Stage 3 locally accepted** on `5819e61`. Full encrypted recovery restored historical audit and fenced the active connection. Windows, PostgreSQL, Redis, the browser and frontend passed on the candidate. Stage 4 hosted execution still needs an exact authorized sandbox form and receipt contract. Stage 5 installation needs that form contract and an approved extension identity, native host registration and distribution scope. The Stage 6 campaign may use the already verified local employer path. [Stage 3 acceptance](STAGE_3_FINAL_ACCEPTANCE.md).
+
+## Stage 6 · local campaign through delivery
+
+The production loopback worker used to confirm a managed campaign's already queued synthetic application after Stop. `ADR-0050` restricts those packets to the active campaign revision and current job. A separately prepared packet can still be reviewed and explicitly authorized without restarting Autopilot. The list reads actual queued, uncertain, stopped and tracked outcomes. The genuine local browser regression uses the real scan, match, policy and freeze stages before sending to a controlled employer. Both the stopped and confirmed variants passed on SQLite. Exact-candidate native, browser, recovery and performance acceptance is in progress. [Campaign decision](../decisions/ADR-0050-campaign-stop-and-delivery-progress.md).
+
+## Stage 7 · available source scope
+
+Official scoped board feeds and user-supplied hiring posts have an existing intake path. Additional hosted connectors and extraction require named permission and contract evidence. [Source scope](STAGE_7_SOURCE_SCOPE.md).
