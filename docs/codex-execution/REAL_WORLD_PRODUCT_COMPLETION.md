@@ -30,7 +30,7 @@ The main candidate journey uses **Home → Find Jobs → Prepare application →
 - Native Chrome exercised candidate navigation, board review, real discovery, exact URL import, match explanation, stored job tracking, deterministic documents, both reviewed PDFs, local recruiter draft and official handoff. The restarted isolated process reopened the frozen packet. The known compensation block and prior-submission form were both visible.
 - Focused Python includes source permissions, public URL and mailbox negatives, exact matching, document preparation, the mounted API inventory and actual Playwright employer-loopback confirmation. No schema changes were required.
 - The focused Python result was 130 passed, one approved PostgreSQL deselection and exit 0. Locked dependencies, Python compilation, Alembic head and the real browser-loopback case passed.
-- Frontend typecheck, production build and 43 focused Vitest tests passed. Full regression, Docker recovery and exact-candidate hosted CI remain separate QA work.
+- Frontend typecheck, production build and 43 focused Vitest tests passed. After the final import-filter correction, a fresh production build and its eight focused frontend tests passed. Native Chrome repeated the genuine link import twice with an excluding filter and kept the same 18 stored jobs. Full regression, Docker recovery and exact-candidate hosted CI remain separate QA work.
 - The isolated walkthrough used no owner documents, employer credentials, applicant transmissions, sent email or paid inference. The candidate runtime remains loopback-only. No checkpoint was rewritten or published.
 
 ## Run locally

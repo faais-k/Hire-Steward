@@ -46,7 +46,6 @@ export function FindPublicJobs({ onImported, onSynced, onPasteDescription, onSou
     try {
       const posting = await api.importPublicPosting(link.trim());
       onImported(posting);
-      setResult({ text: 'Opened the current posting and its match assessment.', error: false });
     } catch (error) {
       setResult({ text: message(error), error: true });
     } finally {

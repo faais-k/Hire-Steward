@@ -72,7 +72,7 @@ export const App: React.FC = () => {
   const [trackedApplications, setTrackedApplications] = useState<TrackedApplication[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [pendingCampaignDraft, setPendingCampaignDraft] = useState<CampaignDraft>();
-  const [lastIntakeId, setLastIntakeId] = useState<string | null>(null);
+  const [intakeRevision, setIntakeRevision] = useState(0);
 
   const [factsCount, setFactsCount] = useState(0);
   const [verifiedFactsCount, setVerifiedFactsCount] = useState(0);
@@ -220,7 +220,7 @@ export const App: React.FC = () => {
     setJobs((current) => current.some((job) => job.id === created.id) ? current : [created, ...current]);
     setSelectedJobId(created.id);
     setSearchQuery('');
-    setLastIntakeId(created.id);
+    setIntakeRevision(current => current + 1);
     setCurrentView('opportunities');
   };
 
@@ -228,7 +228,9 @@ export const App: React.FC = () => {
     setJobs(current => [job, ...current.filter(item => item.id !== job.id)]);
     setSearchQuery('');
     setSelectedJobId(job.id);
+    setIntakeRevision(current => current + 1);
     setCurrentView('opportunities');
+    showToast('Opened the current posting and its match assessment.', 'success');
   };
 
   const handleTrackJob = async (jobId: string) => {
@@ -311,7 +313,7 @@ export const App: React.FC = () => {
         {/* View 2: Opportunities Workbench */}
         <WorkspaceView active={currentView === 'opportunities'} split>
           <OpportunitiesView
-            key={lastIntakeId}
+            key={intakeRevision}
             jobs={jobs}
             trackedApplications={trackedApplications}
             selectedJobId={selectedJobId}
