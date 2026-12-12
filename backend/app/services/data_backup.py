@@ -307,7 +307,7 @@ def create_workspace_backup(
     if root.is_relative_to(evidence_path):
         raise ValueError("Backup destination must be outside the evidence source.")
 
-    # Pre-flight: Check free disk space
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     free_bytes = shutil.disk_usage(root).free
     if free_bytes < MIN_FREE_DISK_BYTES:
         raise RuntimeError(

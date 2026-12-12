@@ -115,9 +115,11 @@ def save_or_track_job(
     return app
 
 
-def get_tracked_application(session: Session, application_id: str) -> TrackedApplication:
+def get_tracked_application(
+    session: Session, application_id: str, *, refresh: bool = False,
+) -> TrackedApplication:
     """Get a tracked application by its ID."""
-    app = session.get(TrackedApplication, application_id)
+    app = session.get(TrackedApplication, application_id, populate_existing=refresh)
     if app is None:
         raise ApplicationNotFoundError(application_id)
     return app
@@ -283,7 +285,7 @@ def confirm_application_submission(
     """
     if not provider_confirmed:
         lock_submission_workspace(session)
-    app = get_tracked_application(session, application_id)
+    app = get_tracked_application(session, application_id, refresh=True)
 
     if request.expected_version is not None and app.version != request.expected_version:
         raise ConcurrencyConflictError(request.expected_version, app.version)

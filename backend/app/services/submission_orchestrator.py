@@ -46,8 +46,15 @@ def _reference_key(canonical_url: str | None, apply_url: str | None) -> str | No
 
 
 def _current_posting_references(statement):
-    return statement.join(JobPosting, JobPosting.id == JobIdentityAlias.posting_id).join(JobPostingSnapshot, and_(
+    return statement.join(JobPostingSnapshot, and_(
         JobPostingSnapshot.posting_id == JobPosting.id, JobPostingSnapshot.source_raw_hash == JobPosting.current_raw_hash,
+    ))
+
+
+def _applied_history():
+    return select(TrackedApplication.id).where(or_(
+        TrackedApplication.applied_at.is_not(None),
+        TrackedApplication.status.in_(("APPLIED", "INTERVIEWING", "OFFER_RECEIVED")),
     ))
 
 
@@ -64,49 +71,66 @@ def lock_submission_workspace(session: Session) -> WorkspaceIdentity:
 def _scope(session: Session, posting_id: str) -> tuple[str, set[str], set[str]]:
     """Possible exact aliases fence effects without merging application histories."""
     alias = session.get(JobIdentityAlias, posting_id)
-    if alias is None:
-        return posting_id, {posting_id}, {posting_id}
-    canonical = session.get(CanonicalJob, alias.canonical_job_id)
-    assert canonical is not None
-    exact = canonical.identity_key or alias.possible_key
-    if exact is None and alias.state == "UNRESOLVED":
+    canonical = session.get(CanonicalJob, alias.canonical_job_id) if alias else None
+    canonical_id = canonical.id if canonical else posting_id
+    exact = (canonical.identity_key or alias.possible_key) if canonical and alias else None
+    if exact is None and (alias is None or alias.state == "UNRESOLVED"):
         snapshot = session.execute(_current_posting_references(
-            select(JobPostingSnapshot.canonical_url, JobPostingSnapshot.apply_url).select_from(JobIdentityAlias),
-        ).where(JobIdentityAlias.posting_id == posting_id)).first()
+            select(JobPostingSnapshot.canonical_url, JobPostingSnapshot.apply_url).select_from(JobPosting),
+        ).where(JobPosting.id == posting_id)).first()
         if snapshot is not None:
             exact = _reference_key(snapshot.canonical_url, snapshot.apply_url)
+    workspace = session.get(WorkspaceIdentity, 1)
+    if workspace is None:
+        return canonical_id, {posting_id}, {canonical_id}
     stmt = select(JobIdentityAlias.posting_id, JobIdentityAlias.canonical_job_id).join(CanonicalJob).where(
-        JobIdentityAlias.workspace_id == alias.workspace_id,
+        JobIdentityAlias.workspace_id == workspace.id,
     )
     if exact is None:
-        stmt = stmt.where(JobIdentityAlias.canonical_job_id == canonical.id)
+        stmt = stmt.where(JobIdentityAlias.canonical_job_id == canonical_id)
     else:
-        stmt = stmt.where(or_(JobIdentityAlias.canonical_job_id == canonical.id,
+        stmt = stmt.where(or_(JobIdentityAlias.canonical_job_id == canonical_id,
                               JobIdentityAlias.possible_key == exact, CanonicalJob.identity_key == exact))
     aliases = session.execute(stmt).all()
     postings = {posting_id, *(row.posting_id for row in aliases)}
-    canonical_ids = {canonical.id, *(row.canonical_job_id for row in aliases)}
+    canonical_ids = {canonical_id, *(row.canonical_job_id for row in aliases)}
     if exact is not None:
-        # Stage 1 retained legacy observations without inferring their identities. Use their
-        # exact stored references only as a hold when a previous effect already exists.
+        # Keep legacy and portable history separate from verified identities and receipts.
         historical = _current_posting_references(select(
-            JobIdentityAlias.posting_id, JobIdentityAlias.canonical_job_id,
+            JobPosting.id, JobIdentityAlias.canonical_job_id,
             JobPostingSnapshot.canonical_url, JobPostingSnapshot.apply_url,
-        )).where(JobIdentityAlias.workspace_id == alias.workspace_id, JobIdentityAlias.state == "UNRESOLVED", select(
-            DeliveryAttempt.id,
-        ).where(DeliveryAttempt.posting_id == JobIdentityAlias.posting_id, DeliveryAttempt.state.in_(_BLOCKING)).exists())
+        ).select_from(JobPosting)).outerjoin(JobIdentityAlias, JobIdentityAlias.posting_id == JobPosting.id).where(
+            or_(JobIdentityAlias.posting_id.is_(None), and_(
+                JobIdentityAlias.workspace_id == workspace.id, JobIdentityAlias.state == "UNRESOLVED",
+            )),
+            or_(
+                select(DeliveryAttempt.id).where(DeliveryAttempt.posting_id == JobPosting.id,
+                                                  DeliveryAttempt.state.in_(_BLOCKING)).exists(),
+                _applied_history().where(TrackedApplication.job_posting_id == JobPosting.id).exists(),
+            ),
+        )
         for row in session.execute(historical):
             if _reference_key(row.canonical_url, row.apply_url) == exact:
-                postings.add(row.posting_id)
-                canonical_ids.add(row.canonical_job_id)
-    return canonical.id, postings, canonical_ids
+                postings.add(row.id)
+                canonical_ids.add(row.canonical_job_id or row.id)
+    return canonical_id, postings, canonical_ids
 
 
-def _scoped_attempts(session: Session, posting_id: str):
+def _delivery_held(
+    session: Session, posting_id: str, *, exclude_application: str | None = None, exclude_attempt: str | None = None,
+) -> bool:
     _, postings, canonical_ids = _scope(session, posting_id)
-    return select(DeliveryAttempt).join(SubmissionIntent).where(or_(
-        DeliveryAttempt.posting_id.in_(postings), SubmissionIntent.canonical_job_id.in_(canonical_ids),
-    ))
+    history = _applied_history().where(TrackedApplication.job_posting_id.in_(postings))
+    attempts = select(DeliveryAttempt.id).join(SubmissionIntent).where(
+        or_(DeliveryAttempt.posting_id.in_(postings), SubmissionIntent.canonical_job_id.in_(canonical_ids)),
+        DeliveryAttempt.state.in_(_BLOCKING),
+    )
+    if exclude_application is not None:
+        history = history.where(TrackedApplication.id != exclude_application)
+        attempts = attempts.where(DeliveryAttempt.application_id != exclude_application)
+    if exclude_attempt is not None:
+        attempts = attempts.where(DeliveryAttempt.id != exclude_attempt)
+    return session.scalar(history.limit(1)) is not None or session.scalar(attempts.limit(1)) is not None
 
 
 def _create_attempt(
@@ -147,8 +171,7 @@ def reserve_delivery(
     alias = session.get(JobIdentityAlias, app.job_posting_id)
     if alias is not None and alias.state == "REJECTED":
         raise SubmissionLedgerError("SUBMISSION_IDENTITY_CONFLICT")
-    held = session.scalar(_scoped_attempts(session, app.job_posting_id).where(DeliveryAttempt.state.in_(_BLOCKING)).limit(1))
-    if held is not None:
+    if _delivery_held(session, app.job_posting_id):
         raise SubmissionLedgerError("SUBMISSION_ALREADY_RESERVED")
     now = _now()
     expiry = expires_at or now + timedelta(minutes=5)
@@ -163,23 +186,26 @@ def reserve_delivery(
     return row.id
 
 
+def _locked_attempt(session: Session, source_ref: str) -> DeliveryAttempt | None:
+    return session.scalar(select(DeliveryAttempt).where(
+        DeliveryAttempt.source_ref == source_ref,
+    ).with_for_update().execution_options(populate_existing=True))
+
+
 def issue_permit(session: Session, source_ref: str, *, reviewed_sha256: str, seconds: int) -> datetime:
     """Commit an irrevocably possible effect before releasing a permit to the connector."""
     lock_submission_workspace(session)
-    row = session.scalar(select(DeliveryAttempt).where(DeliveryAttempt.source_ref == source_ref).with_for_update())
+    row = _locked_attempt(session, source_ref)
     if row is None or row.state != "RESERVED":
         raise SubmissionLedgerError("SUBMISSION_PERMIT_UNAVAILABLE")
     alias = session.get(JobIdentityAlias, row.posting_id, populate_existing=True)
     if alias is not None and alias.state == "REJECTED":
         raise SubmissionLedgerError("SUBMISSION_IDENTITY_CONFLICT")
-    competing = session.scalar(_scoped_attempts(session, row.posting_id).where(
-        DeliveryAttempt.id != row.id, DeliveryAttempt.state.in_(_BLOCKING),
-    ).limit(1))
-    if competing is not None:
+    if _delivery_held(session, row.posting_id, exclude_attempt=row.id):
         raise SubmissionLedgerError("SUBMISSION_ALREADY_RESERVED")
-    grant = session.get(DeliveryActionGrant, row.id, with_for_update=True)
-    plan = session.get(SubmissionPlanModel, row.plan_id)
-    app = session.get(TrackedApplication, row.application_id)
+    grant = session.get(DeliveryActionGrant, row.id, with_for_update=True, populate_existing=True)
+    plan = session.get(SubmissionPlanModel, row.plan_id, populate_existing=True)
+    app = session.get(TrackedApplication, row.application_id, populate_existing=True)
     now = _now()
     if (grant is None or plan is None or app is None or grant.revoked_at is not None
             or grant.reviewed_sha256 != reviewed_sha256 or grant.packet_sha256 != plan.packet_sha256
@@ -212,7 +238,7 @@ def _receipt(
 
 def settle_delivery(session: Session, source_ref: str, state: str, *, scope: str = "",
                     external: str | None = None, proof: str | None = None) -> str:
-    row = session.scalar(select(DeliveryAttempt).where(DeliveryAttempt.source_ref == source_ref).with_for_update())
+    row = _locked_attempt(session, source_ref)
     if row is None:
         raise SubmissionLedgerError("SUBMISSION_LEDGER_UNAVAILABLE")
     if row.state not in {"RESERVED", "WRITE_INTENT"} or state not in {
@@ -232,9 +258,8 @@ def record_attestation(
     session: Session, app: TrackedApplication, *, plan_id: str | None = None, reconciles_attempt: str | None = None,
 ) -> None:
     lock_submission_workspace(session)
-    scoped = _scoped_attempts(session, app.job_posting_id).where(DeliveryAttempt.state.in_(_BLOCKING))
     if reconciles_attempt is None:
-        if session.scalar(scoped.limit(1)) is not None:
+        if _delivery_held(session, app.job_posting_id):
             raise SubmissionLedgerError("SUBMISSION_ALREADY_RESERVED")
     else:
         prior = session.get(DeliveryAttempt, reconciles_attempt, with_for_update=True, populate_existing=True)
@@ -256,7 +281,7 @@ def visible_state(row: DeliveryAttempt) -> str:
 
 def close_unstarted_browser_claim(session: Session, source_ref: str, legacy_dispatch_id: str) -> None:
     for reference in (source_ref, f"legacy:BROWSER:{legacy_dispatch_id}"):
-        row = session.scalar(select(DeliveryAttempt).where(DeliveryAttempt.source_ref == reference).with_for_update())
+        row = _locked_attempt(session, reference)
         if row is not None:
             break
     if row is not None and row.state == "RESERVED":
@@ -264,9 +289,7 @@ def close_unstarted_browser_claim(session: Session, source_ref: str, legacy_disp
 
 
 def related_submission_hold(session: Session, posting_id: str, application_id: str) -> bool:
-    return session.scalar(_scoped_attempts(session, posting_id).where(
-        DeliveryAttempt.application_id != application_id, DeliveryAttempt.state.in_(_BLOCKING),
-    ).limit(1)) is not None
+    return _delivery_held(session, posting_id, exclude_application=application_id)
 
 
 def delivery_history(session: Session, app: TrackedApplication) -> DeliveryHistoryView:

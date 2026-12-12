@@ -33,6 +33,7 @@ from backend.app.evidence_config import EvidenceSettings
 from backend.app.main import create_app
 from backend.app.services import browser_dispatch, lever_dispatch
 from backend.app.services.background_worker import BackgroundWorker, claim_next_task, reap_zombies
+from backend.app.services.submission_orchestrator import SubmissionLedgerError, issue_permit, reserve_delivery
 from backend.tests.integration.conftest import local_headers, upgrade
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 from backend.tests.trusted_compensation_fixtures import review_frozen_test_packet
@@ -517,21 +518,27 @@ def _track_second_observation(client, preview):
     return tracked.json()["id"]
 
 
-@pytest.mark.parametrize("legacy_alias", [False, True])
-def test_manual_history_for_exact_posting_alias_blocks_a_second_channel(controlled_lever_plan, monkeypatch, legacy_alias):
+@pytest.mark.parametrize("record_type", ["reviewed", "legacy", "imported"])
+def test_manual_history_for_exact_posting_alias_blocks_a_second_channel(controlled_lever_plan, monkeypatch, record_type):
     client, factory, path, preview = controlled_lever_plan
     headers = local_headers()
     app_id = _track_second_observation(client, preview)
-    if legacy_alias:
+    submitted = datetime.now(timezone.utc) - timedelta(days=1)
+    if record_type != "reviewed":
         with factory.begin() as db:
             app = db.get(TrackedApplication, app_id)
             alias = db.get(JobIdentityAlias, app.job_posting_id)
-            alias.state, alias.possible_key = "UNRESOLVED", None
-    history = client.post(f"/api/v1/applications/{app_id}/confirm-submission", headers=headers, json={
-        "record_without_materials": True,
-        "applied_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
-    })
-    assert history.status_code == 200, history.text
+            if record_type == "imported":
+                # JSON portability imports tracker history without ingesting the ledger or alias proof.
+                db.delete(alias)
+                app.status, app.applied_at = "APPLIED", submitted
+            else:
+                alias.state, alias.possible_key = "UNRESOLVED", None
+    if record_type != "imported":
+        history = client.post(f"/api/v1/applications/{app_id}/confirm-submission", headers=headers, json={
+            "record_without_materials": True, "applied_at": submitted.isoformat(),
+        })
+        assert history.status_code == 200, history.text
 
     calls = []
 
@@ -576,6 +583,32 @@ def test_manual_and_provider_compete_under_the_same_fence(controlled_lever_plan,
         finally:
             release.set()
         assert pending.result(12).json()["status"] == "CONFIRMATION_UNKNOWN"
+
+
+@pytest.mark.postgres
+def test_already_issued_permit_cannot_be_reissued_from_a_stale_session(controlled_lever_plan):
+    _, factory, path, preview = controlled_lever_plan
+    if factory.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("Stale readers require independent PostgreSQL connections")
+    reference = f"lever:{uuid4().hex}"
+    digest = preview["submission_sha256"]
+    with factory.begin() as setup:
+        attempt_id = reserve_delivery(
+            setup, path.rsplit("/", 1)[-1], channel="LEVER", source_ref=reference, reviewed_sha256=digest,
+            destination=preview["posting_id"], attachment_sha256=preview["resume_pdf_sha256"],
+        )
+    with factory() as stale, factory() as winner:
+        cached = stale.get(DeliveryAttempt, attempt_id)
+        issue_permit(winner, reference, reviewed_sha256=digest, seconds=15)
+        assert cached.state == "RESERVED"
+        with pytest.raises(SubmissionLedgerError, match="SUBMISSION_PERMIT_UNAVAILABLE"):
+            issue_permit(stale, reference, reviewed_sha256=digest, seconds=15)
+    with factory() as check:
+        assert check.get(DeliveryAttempt, attempt_id).state == "WRITE_INTENT"
+        event = select(AuditEvent.id).where(
+            AuditEvent.entity_id == attempt_id, AuditEvent.event_type == "SUBMISSION_WRITE_INTENT",
+        )
+        assert len(list(check.scalars(event))) == 1
 
 
 def test_uncertain_delivery_requires_the_exact_candidate_attestation(controlled_lever_plan, monkeypatch):
