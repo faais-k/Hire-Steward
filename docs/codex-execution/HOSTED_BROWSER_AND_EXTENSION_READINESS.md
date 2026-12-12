@@ -1,0 +1,13 @@
+# Hosted browser and extension readiness
+
+December 12, 2026 documentation review. Stage 2's exact loopback contract passed. The hosted managed browser and installed-extension gates require authority for a concrete target. No authenticated provider access, employer record creation or native host registration was exercised.
+
+| Provider | Confirmed access requirement | Gate |
+| --- | --- | --- |
+| Greenhouse | Recruiting Pro offers sandbox access. A tester needs a sandbox login and matching sandbox credentials and endpoints. Job Board submission requires organization-controlled approval and an API key. [Sandbox](https://support.greenhouse.io/hc/en-us/articles/17057985865371-Troubleshoot-a-sandbox) · [Job Board key](https://support.greenhouse.io/hc/en-us/articles/13446638483355-Create-a-job-board-API-key-for-an-integration). | No provided sandbox organization, permission, posting, exact browser contract or verified notification rules. |
+| Lever | A Super Admin manages the Postings API key for the organization's custom site. Its programmatic write scope does not establish permission to automate a hosted candidate browser. Hosted site success pages can be customized. [Credentials](https://help.lever.co/s/article/Generating-and-using-API-credentials) · [Hosted site options](https://help.lever.co/s/article/Configure-Your-Lever-hosted-Job-Site). | No employer-issued sandbox credential, authorized hosted form contract or approved receipt witness. |
+| Ashby | The partner program grants sandbox access after product/workflow and legal approval. The application endpoint requires `candidatesWrite`. Its partner guidance distinguishes the approved job-board feeds from generic aggregation of the Job Postings API. [Partner onboarding](https://www.ashbyhq.com/integrations) · [Write endpoint](https://developers.ashbyhq.com/reference/applicationformsubmit) · [Job feeds](https://developers.ashbyhq.com/docs/integration-partners). | No approved partner sandbox, scope or browser contract. No broader Ashby aggregation permission established. |
+
+Stage 4 remains blocked for a hosted contract. Supply the exact authorized sandbox organization, browser origin and posting, permission for each read/fill/upload effect, consent and notification behavior, browser resource constraints and expected receipt. A real send requires separate exact reviewed synthetic data, one permitted POST and zero retries.
+
+Stage 5 remains blocked for installation/distribution. The roadmap requires an exact permitted browser contract and separately approved extension permissions and native-host registration. The project distribution license remains unconfirmed. The development work has used isolated local Chromium profiles through the existing Playwright test path.
