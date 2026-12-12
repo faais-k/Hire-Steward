@@ -715,6 +715,10 @@ Added migration `0028_submission_ledger` and a shared delivery fence in an isola
 
 The shared submission ledger and scoped delivery connections were accepted locally. Campaign stop is enforced on campaign-frozen packets at the existing policy boundary. The loopback receiver test confirms a reviewed submission while the campaign is active and zero POSTs after Stop. The final frozen candidate successfully migrated a synthetic Fieldwork workspace and restored the encrypted baseline into a separate cluster. Hosted verification, external integrations requiring an approved contract and owner release remain open. [Multi-channel acceptance](codex-execution/MULTICHANNEL_FINAL_ACCEPTANCE.md).
 
+### 2026-12-12 Isolated manual E2E workspaces
+
+The final-product branch creates distinct Controlled and Manual Windows profiles. The isolated worker completed a reviewed application against a real local synthetic receiver. A restart kept the receipt and Pipeline result. The unpacked extension paired to the exact synthetic workbench. Portal contracts, live provider checks and deeper QA remain pending. [Build report](codex-execution/FINAL_PRODUCT_BUILD_REPORT.md).
+
 ## 9. Update protocol
 
 After meaningful work, update sections 1, 4, 5, 6, 7 and the change log. Record only verifiable outcomes. A checkbox may be marked complete only with an artifact, test result, decision record or reproducible observation. Never infer completion from intended work or from a model-generated summary alone.
