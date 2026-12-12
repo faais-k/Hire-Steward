@@ -9,7 +9,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, PastDatetime
 from sqlalchemy import func, select
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
@@ -43,6 +43,7 @@ from backend.app.services.submission_eligibility import (
     evaluate_daily_application_cap,
     evaluate_same_company_cooldown,
 )
+from backend.app.services.submission_orchestrator import SubmissionLedgerError, delivery_history, lock_submission_workspace
 from backend.app.db.models import (
     AnswerBankItem,
     ApplicationAttempt,
@@ -64,6 +65,7 @@ from backend.app.domain.application_tracking import (
     ApplicationTrackingError,
     ApplicationUpdateRequest,
     ConcurrencyConflictError,
+    DeliveryHistoryView,
     DirectAppliedTransitionNotAllowedError,
     DuplicateApplicationTrackingError,
     InvalidStateTransitionError,
@@ -98,6 +100,15 @@ APPLICATION_NOT_FOUND = error_response("Application, plan, or posting unavailabl
 class JobTrackingStatus(BaseModel):
     tracked: bool
     application: TrackedApplicationDetailView | None
+
+
+class ReconcileDeliveryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attempt_id: uuid.UUID
+    expected_version: int = Field(ge=1)
+    applied_at: PastDatetime
+    notes: str | None = Field(default=None, max_length=10000)
 
 
 class SimulationExecution(BaseModel):
@@ -162,6 +173,7 @@ class ManualHandoffResponse(BaseModel):
     material_status: str
     review_required: bool
     unresolved_gates: list[str]
+    delivery: DeliveryHistoryView
     instructions: str
 
 
@@ -288,6 +300,7 @@ def confirm_submission(
     """Record an external submission, optionally binding the record to a current handoff."""
     try:
         if request.handoff_plan_id is not None:
+            lock_submission_workspace(session)
             tracked = _get_application_or_404(session, application_id)
             if request.expected_version is None:
                 raise HTTPException(status_code=422, detail="HANDOFF_VERSION_REQUIRED")
@@ -324,7 +337,28 @@ def confirm_submission(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.code)
     except ConcurrencyConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.code)
+    except SubmissionLedgerError as exc:
+        raise HTTPException(status_code=409, detail=exc.code) from None
 
+    return build_application_detail_view(session, app)
+
+
+@router.post("/applications/{application_id}/delivery/reconcile", response_model=TrackedApplicationDetailView,
+             responses={404: APPLICATION_NOT_FOUND, 409: error_response("The attempt or application version changed.")})
+def reconcile_delivery(
+    application_id: str, request: ReconcileDeliveryRequest,
+    session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin),
+) -> TrackedApplicationDetailView:
+    """Record an explicit candidate observation. This endpoint never retries a provider request."""
+    try:
+        app = confirm_application_submission(session, application_id, SubmissionConfirmRequest(
+            record_without_materials=True, applied_at=request.applied_at, notes=request.notes,
+            expected_version=request.expected_version,
+        ), reconciles_attempt=str(request.attempt_id))
+    except ApplicationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=exc.code) from None
+    except (SubmissionLedgerError, AlreadySubmittedError, ConcurrencyConflictError, InvalidStateTransitionError) as exc:
+        raise HTTPException(status_code=409, detail=exc.code) from None
     return build_application_detail_view(session, app)
 
 
@@ -770,6 +804,10 @@ def _build_manual_handoff_packet(
     )
     job_title = snapshot.title if snapshot else "Target Role"
     unresolved_gates: list[str] = []
+    delivery = delivery_history(session, app)
+    related_hold = delivery.related_hold
+    if related_hold:
+        unresolved_gates.append("SUBMISSION_ALREADY_RESERVED")
     try:
         destination_url = validate_reference_url(snapshot.canonical_url if snapshot else None)
     except InvalidJobIntakeError:
@@ -856,6 +894,9 @@ def _build_manual_handoff_packet(
     if browser_claim and browser_claim.status != "REJECTED":
         unresolved_gates.append("BROWSER_DELIVERY_REQUIRES_RECONCILIATION")
         destination_url = None
+    if related_hold:
+        destination_url = None
+        instructions = "A related posting already has a delivery record. Review the application history before taking another action."
     if (
         not unresolved_gates and gmail_plan_id is None and lever_plan_id is None
         and sub is not None and sub.source_name in {"ashby", "lever"}
@@ -889,5 +930,6 @@ def _build_manual_handoff_packet(
         "material_status": material_status,
         "review_required": len(unresolved_gates) > 0,
         "unresolved_gates": unresolved_gates,
+        "delivery": delivery,
         "instructions": instructions,
     }

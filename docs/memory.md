@@ -701,6 +701,10 @@ ADR-0024 records the replacement for temporary-database drills. Every recovery d
 
 The local Stage 1 candidate adds additive migration `0027_source_identity`, operation-scoped public reads, canonical posting identity and read-only explanations in Sources and Preparation. It retains the FR-37 approval boundary and the existing delivery channels. Native Windows full functionality, the fast gate, PostgreSQL migration and recovery, Redis AOF recovery and Chromium passed on isolated test resources. This candidate remains local. The Stage 0 documentation closeout was published separately. [Stage 1 acceptance and publication manifest](codex-execution/STAGE_1_FINAL_ACCEPTANCE.md).
 
+### 2026-12-12 Stage 2 submission ledger checkpoint
+
+Added migration `0028_submission_ledger` and a shared delivery fence in an isolated local worktree. Lever, Gmail and the loopback browser retain their channel-specific reviews. The tracker distinguishes employer confirmation, email transport acceptance and candidate attestation. The focused SQLite, API, PostgreSQL and Chromium evidence is recorded in the [multi-channel ledger](codex-execution/MULTICHANNEL_MASTER_EXECUTION.md). Full candidate acceptance remains open.
+
 ## 9. Update protocol
 
 After meaningful work, update sections 1, 4, 5, 6, 7 and the change log. Record only verifiable outcomes. A checkbox may be marked complete only with an artifact, test result, decision record or reproducible observation. Never infer completion from intended work or from a model-generated summary alone.

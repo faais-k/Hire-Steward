@@ -764,6 +764,18 @@ export const api = {
     });
   },
 
+  async reconcileDelivery(applicationId: string, data: {
+    attempt_id: string;
+    expected_version: number;
+    applied_at: string;
+    notes?: string;
+  }): Promise<TrackedApplicationDetail> {
+    return request(`/api/v1/applications/${encodeURIComponent(applicationId)}/delivery/reconcile`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
   // Sources Discovery & Sync
   async syncSource(sourceName: string, subscriptionId: string): Promise<SourceSyncResult> {
     return request(`/api/v1/sources/${encodeURIComponent(sourceName)}/sync`, {

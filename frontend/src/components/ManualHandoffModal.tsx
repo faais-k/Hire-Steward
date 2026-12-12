@@ -4,6 +4,7 @@ import type { ManualHandoffPacket, TrackedApplicationDetail } from '../types';
 import { GmailApplicationPanel } from './GmailApplicationPanel';
 import { LeverApplicationPanel } from './LeverApplicationPanel';
 import { BrowserApplicationPanel } from './BrowserApplicationPanel';
+import { DeliveryHistory } from './DeliveryHistory';
 
 interface ManualHandoffModalProps {
   applicationId: string;
@@ -112,6 +113,8 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
 
   const packet = loadedPacket?.application_id === applicationId ? loadedPacket : null;
   const history = historyTarget?.id === applicationId ? historyTarget : null;
+  const delivery = history?.delivery ?? packet?.delivery;
+  const reconciliation = delivery?.attempts.find(attempt => attempt.can_attest);
   const packetChanged = Boolean(packet && expectedPlanId && (
     packet.handoff_plan_id !== expectedPlanId || packet.material_status !== 'VERIFIED_APPROVED'
     || packet.review_required || packet.unresolved_gates.length > 0
@@ -121,12 +124,12 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
     || (packet.lever_dispatch_plan_id && packet.lever_dispatch_plan_id !== rejectedLeverPlanId)
   ));
   const handoffUnavailable = packetChanged || dispatchChanged;
-  const showMaterials = !reconciliationOnly && !dispatchChannel && !(expectedPlanId && confirmSuccess);
+  const showMaterials = !reconciliationOnly && !reconciliation && !dispatchChannel && !(expectedPlanId && confirmSuccess);
   const confirmationPlanId = reconciliationOnly ? undefined : packet?.handoff_plan_id;
   const canRecord = reconciliationOnly
     ? Boolean(history && ['SAVED', 'PREPARING', 'READY_FOR_REVIEW'].includes(history.status)
       && !history.applied_at && history.submitted_resume_snapshot === null && history.submitted_cover_letter_snapshot === null)
-    : Boolean(packet && !handoffUnavailable && !dispatchChannel && !leverConfirmed
+    : Boolean(packet && !delivery?.related_hold && !handoffUnavailable && !dispatchChannel && !leverConfirmed
       && !packet.unresolved_gates.includes('APPLICATION_NOT_OPEN_FOR_SUBMISSION'));
   const confirmationVersion = reconciliationOnly ? history?.version : packet?.application_version;
 
@@ -162,16 +165,20 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
     setIsConfirming(true);
     setConfirmError(null);
     try {
-      await api.confirmSubmission(applicationId, {
+      const observed = {
         applied_at: new Date(appliedAt).toISOString(),
         notes: notes.trim() || undefined,
         expected_version: confirmationVersion,
-        ...(confirmationPlanId && packet ? {
+      };
+      if (reconciliation) {
+        await api.reconcileDelivery(applicationId, { ...observed, attempt_id: reconciliation.id });
+      } else {
+        await api.confirmSubmission(applicationId, { ...observed, ...(confirmationPlanId && packet ? {
           handoff_plan_id: confirmationPlanId,
           resume_markdown: packet.resume_markdown,
           cover_letter_markdown: packet.cover_letter_markdown,
-        } : { record_without_materials: true }),
-      });
+        } : { record_without_materials: true }) });
+      }
       setConfirmSuccess(true);
       if (onSubmissionConfirmed) {
         onSubmissionConfirmed();
@@ -257,6 +264,7 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
 
         {/* Content Body */}
         <div style={{ padding: '20px', overflowY: 'auto', flex: 1 }}>
+          {delivery && (delivery.attempts.length > 0 || delivery.related_hold) && <DeliveryHistory delivery={delivery} />}
           {isLoading && (
             <div role="status" style={{ textAlign: 'center', padding: '40px', color: '#64748b' }}>
               {reconciliationOnly ? 'Checking the current application version…' : 'Preparing application materials and checking eligibility…'}
@@ -497,14 +505,14 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
               </div>}
 
               {dispatchChannel && <p role="status">Close Handoff and refresh the delivery outcome before using another application channel.</p>}
-              {!reconciliationOnly && (!expectedPlanId || !confirmSuccess) && gmailPlanId && (!dispatchChannel || dispatchChannel === 'GMAIL') && (
+              {!reconciliationOnly && !reconciliation && !delivery?.related_hold && (!expectedPlanId || !confirmSuccess) && gmailPlanId && (!dispatchChannel || dispatchChannel === 'GMAIL') && (
                 <GmailApplicationPanel key={`gmail:${gmailPlanId}`} planId={gmailPlanId}
                   disabled={Boolean(expectedPlanId && isConfirming)}
                   onDispatchStarted={expectedPlanId ? () => startDispatch('GMAIL') : undefined}
                   onDispatchSettled={expectedPlanId ? finishDispatch : undefined}
                   onExistingDelivery={expectedPlanId ? () => observeDispatch('GMAIL') : undefined} />
               )}
-              {!reconciliationOnly && !confirmSuccess && leverPlanId && (!dispatchChannel || dispatchChannel === 'LEVER') && (
+              {!reconciliationOnly && !reconciliation && !delivery?.related_hold && !confirmSuccess && leverPlanId && (!dispatchChannel || dispatchChannel === 'LEVER') && (
                 <LeverApplicationPanel
                   key={`lever:${leverPlanId}`}
                   planId={leverPlanId}
@@ -518,7 +526,7 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
                   }}
                 />
               )}
-              {!reconciliationOnly && !confirmSuccess && packet.browser_dispatch_plan_id && (!dispatchChannel || dispatchChannel === 'BROWSER') && (
+              {!reconciliationOnly && !reconciliation && !delivery?.related_hold && !confirmSuccess && packet.browser_dispatch_plan_id && (!dispatchChannel || dispatchChannel === 'BROWSER') && (
                 <BrowserApplicationPanel key={packet.browser_dispatch_plan_id} planId={packet.browser_dispatch_plan_id}
                   disabled={isConfirming} onStarted={() => startDispatch('BROWSER')} onSettled={finishDispatch}
                   onConfirmed={() => { if (!expectedPlanId) onSubmissionConfirmed?.(); }} />

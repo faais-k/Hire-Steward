@@ -292,5 +292,21 @@ class TrackedApplicationView(BaseModel):
     approved_submission_plan_id: str | None = None
 
 
+class DeliveryAttemptView(BaseModel):
+    id: str
+    channel: str
+    state: str
+    created_at: datetime
+    proof_kind: str | None = None
+    proof_sha256: str | None = None
+    can_attest: bool = False
+
+
+class DeliveryHistoryView(BaseModel):
+    attempts: list[DeliveryAttemptView] = Field(default_factory=list)
+    related_hold: bool = False
+
+
 class TrackedApplicationDetailView(TrackedApplicationView):
     status_history: list[ApplicationStatusHistoryView] = Field(default_factory=list)
+    delivery: DeliveryHistoryView = Field(default_factory=DeliveryHistoryView)

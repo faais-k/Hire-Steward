@@ -1,0 +1,295 @@
+"""Shared local submission fence. Provider adapters remain responsible for permission and I/O."""
+
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from uuid import uuid4
+
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.orm import Session
+
+from backend.app.db.models import (
+    ApplicationAttempt, CanonicalJob, DeliveryActionGrant, DeliveryAttempt, DeliveryReceipt, JobIdentityAlias,
+    JobPosting, JobPostingSnapshot,
+    SubmissionIntent, SubmissionPlanModel, TrackedApplication, WorkspaceIdentity,
+)
+from backend.app.domain.application_tracking import DeliveryAttemptView, DeliveryHistoryView
+from backend.app.services.audit import record_audit_event
+from backend.app.services.job_identity import identity_from_reference
+
+
+class SubmissionLedgerError(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+_FINAL_PROOFS = {"CONFIRMED": "PROVIDER_CONFIRMED", "TRANSPORT_ACCEPTED": "TRANSPORT_ACCEPTED",
+                 "ATTESTED": "CANDIDATE_ATTESTED", "SIMULATED": "SIMULATION"}
+_BLOCKING = ("RESERVED", "WRITE_INTENT", "CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED", "CONFIRMED", "ATTESTED")
+
+
+def _hash(value: str) -> str:
+    return sha256(value.encode()).hexdigest()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def _reference_key(canonical_url: str | None, apply_url: str | None) -> str | None:
+    scopes = {scope.key for url in (canonical_url, apply_url) if (scope := identity_from_reference(url)) is not None}
+    return next(iter(scopes)) if len(scopes) == 1 else None
+
+
+def _current_posting_references(statement):
+    return statement.join(JobPosting, JobPosting.id == JobIdentityAlias.posting_id).join(JobPostingSnapshot, and_(
+        JobPostingSnapshot.posting_id == JobPosting.id, JobPostingSnapshot.source_raw_hash == JobPosting.current_raw_hash,
+    ))
+
+
+def lock_submission_workspace(session: Session) -> WorkspaceIdentity:
+    """Serialize admission for this single-candidate workspace before taking channel locks."""
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(update(WorkspaceIdentity).where(WorkspaceIdentity.singleton == 1).values(id=WorkspaceIdentity.id))
+    row = session.get(WorkspaceIdentity, 1, with_for_update=True, populate_existing=True)
+    if row is None:
+        raise SubmissionLedgerError("SUBMISSION_LEDGER_UNAVAILABLE")
+    return row
+
+
+def _scope(session: Session, posting_id: str) -> tuple[str, set[str], set[str]]:
+    """Possible exact aliases fence effects without merging application histories."""
+    alias = session.get(JobIdentityAlias, posting_id)
+    if alias is None:
+        return posting_id, {posting_id}, {posting_id}
+    canonical = session.get(CanonicalJob, alias.canonical_job_id)
+    assert canonical is not None
+    exact = canonical.identity_key or alias.possible_key
+    if exact is None and alias.state == "UNRESOLVED":
+        snapshot = session.execute(_current_posting_references(
+            select(JobPostingSnapshot.canonical_url, JobPostingSnapshot.apply_url).select_from(JobIdentityAlias),
+        ).where(JobIdentityAlias.posting_id == posting_id)).first()
+        if snapshot is not None:
+            exact = _reference_key(snapshot.canonical_url, snapshot.apply_url)
+    stmt = select(JobIdentityAlias.posting_id, JobIdentityAlias.canonical_job_id).join(CanonicalJob).where(
+        JobIdentityAlias.workspace_id == alias.workspace_id,
+    )
+    if exact is None:
+        stmt = stmt.where(JobIdentityAlias.canonical_job_id == canonical.id)
+    else:
+        stmt = stmt.where(or_(JobIdentityAlias.canonical_job_id == canonical.id,
+                              JobIdentityAlias.possible_key == exact, CanonicalJob.identity_key == exact))
+    aliases = session.execute(stmt).all()
+    postings = {posting_id, *(row.posting_id for row in aliases)}
+    canonical_ids = {canonical.id, *(row.canonical_job_id for row in aliases)}
+    if exact is not None:
+        # Stage 1 retained legacy observations without inferring their identities. Use their
+        # exact stored references only as a hold when a previous effect already exists.
+        historical = _current_posting_references(select(
+            JobIdentityAlias.posting_id, JobIdentityAlias.canonical_job_id,
+            JobPostingSnapshot.canonical_url, JobPostingSnapshot.apply_url,
+        )).where(JobIdentityAlias.workspace_id == alias.workspace_id, JobIdentityAlias.state == "UNRESOLVED", select(
+            DeliveryAttempt.id,
+        ).where(DeliveryAttempt.posting_id == JobIdentityAlias.posting_id, DeliveryAttempt.state.in_(_BLOCKING)).exists())
+        for row in session.execute(historical):
+            if _reference_key(row.canonical_url, row.apply_url) == exact:
+                postings.add(row.posting_id)
+                canonical_ids.add(row.canonical_job_id)
+    return canonical.id, postings, canonical_ids
+
+
+def _scoped_attempts(session: Session, posting_id: str):
+    _, postings, canonical_ids = _scope(session, posting_id)
+    return select(DeliveryAttempt).join(SubmissionIntent).where(or_(
+        DeliveryAttempt.posting_id.in_(postings), SubmissionIntent.canonical_job_id.in_(canonical_ids),
+    ))
+
+
+def _create_attempt(
+    session: Session, app: TrackedApplication, *, channel: str, source_ref: str, state: str, plan_id: str | None = None,
+) -> DeliveryAttempt:
+    workspace = lock_submission_workspace(session)
+    canonical_id, _, _ = _scope(session, app.job_posting_id)
+    canonical = session.get(CanonicalJob, canonical_id)
+    if canonical is None:
+        canonical = CanonicalJob(id=canonical_id, workspace_id=workspace.id)
+        session.add(canonical)
+        session.flush()
+    intent = session.scalar(select(SubmissionIntent).where(
+        SubmissionIntent.workspace_id == workspace.id, SubmissionIntent.canonical_job_id == canonical_id,
+    ))
+    if intent is None:
+        intent = SubmissionIntent(id=str(uuid4()), workspace_id=workspace.id, canonical_job_id=canonical_id)
+        session.add(intent)
+        session.flush()
+    row = DeliveryAttempt(id=str(uuid4()), intent_id=intent.id, posting_id=app.job_posting_id, application_id=app.id,
+                          plan_id=plan_id, source_ref=source_ref, channel=channel, state=state, revisioned=True)
+    session.add(row)
+    session.flush()
+    return row
+
+
+def reserve_delivery(
+    session: Session, plan_id: str, *, channel: str, source_ref: str, reviewed_sha256: str,
+    destination: str, attachment_sha256: str, expires_at: datetime | None = None,
+) -> str:
+    lock_submission_workspace(session)
+    plan = session.get(SubmissionPlanModel, plan_id)
+    if plan is None:
+        raise SubmissionLedgerError("SUBMISSION_PLAN_NOT_FOUND")
+    app = session.get(TrackedApplication, plan.application_id, populate_existing=True)
+    if app is None or app.job_posting_id != plan.job_posting_id or app.applied_at is not None:
+        raise SubmissionLedgerError("SUBMISSION_ALREADY_RESERVED")
+    alias = session.get(JobIdentityAlias, app.job_posting_id)
+    if alias is not None and alias.state == "REJECTED":
+        raise SubmissionLedgerError("SUBMISSION_IDENTITY_CONFLICT")
+    held = session.scalar(_scoped_attempts(session, app.job_posting_id).where(DeliveryAttempt.state.in_(_BLOCKING)).limit(1))
+    if held is not None:
+        raise SubmissionLedgerError("SUBMISSION_ALREADY_RESERVED")
+    now = _now()
+    expiry = expires_at or now + timedelta(minutes=5)
+    if expiry <= now:
+        raise SubmissionLedgerError("SUBMISSION_GRANT_EXPIRED")
+    row = _create_attempt(session, app, channel=channel, source_ref=source_ref, state="RESERVED", plan_id=plan_id)
+    session.add(DeliveryActionGrant(attempt_id=row.id, packet_sha256=plan.packet_sha256,
+                                   reviewed_sha256=reviewed_sha256, destination_sha256=_hash(destination),
+                                   attachment_sha256=attachment_sha256, tracker_version=app.version,
+                                   contract=f"{channel.lower()}-v1", issued_at=now, expires_at=expiry))
+    record_audit_event(session, "SUBMISSION_RESERVED", "DELIVERY_ATTEMPT", row.id, {"channel": channel})
+    return row.id
+
+
+def issue_permit(session: Session, source_ref: str, *, reviewed_sha256: str, seconds: int) -> datetime:
+    """Commit an irrevocably possible effect before releasing a permit to the connector."""
+    lock_submission_workspace(session)
+    row = session.scalar(select(DeliveryAttempt).where(DeliveryAttempt.source_ref == source_ref).with_for_update())
+    if row is None or row.state != "RESERVED":
+        raise SubmissionLedgerError("SUBMISSION_PERMIT_UNAVAILABLE")
+    alias = session.get(JobIdentityAlias, row.posting_id, populate_existing=True)
+    if alias is not None and alias.state == "REJECTED":
+        raise SubmissionLedgerError("SUBMISSION_IDENTITY_CONFLICT")
+    competing = session.scalar(_scoped_attempts(session, row.posting_id).where(
+        DeliveryAttempt.id != row.id, DeliveryAttempt.state.in_(_BLOCKING),
+    ).limit(1))
+    if competing is not None:
+        raise SubmissionLedgerError("SUBMISSION_ALREADY_RESERVED")
+    grant = session.get(DeliveryActionGrant, row.id, with_for_update=True)
+    plan = session.get(SubmissionPlanModel, row.plan_id)
+    app = session.get(TrackedApplication, row.application_id)
+    now = _now()
+    if (grant is None or plan is None or app is None or grant.revoked_at is not None
+            or grant.reviewed_sha256 != reviewed_sha256 or grant.packet_sha256 != plan.packet_sha256
+            or grant.tracker_version != app.version or app.approved_submission_plan_id != plan.id
+            or _utc(grant.expires_at) < now + timedelta(seconds=seconds)):
+        raise SubmissionLedgerError("SUBMISSION_GRANT_CHANGED")
+    deadline = now + timedelta(seconds=seconds)
+    row.state = "WRITE_INTENT"
+    row.permit_expires_at = deadline
+    record_audit_event(session, "SUBMISSION_WRITE_INTENT", "DELIVERY_ATTEMPT", row.id, {"channel": row.channel})
+    session.commit()
+    return deadline
+
+
+def _receipt(
+    session: Session, row: DeliveryAttempt, state: str, scope: str, external: str | None, proof: str | None,
+) -> bool:
+    kind = _FINAL_PROOFS[state]
+    scope_hash = _hash(scope)
+    external_hash = _hash(external) if external else None
+    if external_hash and session.scalar(select(DeliveryReceipt.attempt_id).where(
+        DeliveryReceipt.proof_kind == kind, DeliveryReceipt.scope_sha256 == scope_hash,
+        DeliveryReceipt.external_id_sha256 == external_hash,
+    )) is not None:
+        return False
+    session.add(DeliveryReceipt(attempt_id=row.id, proof_kind=kind, scope_sha256=scope_hash,
+                                external_id_sha256=external_hash, proof_sha256=proof or _hash(external or row.source_ref)))
+    return True
+
+
+def settle_delivery(session: Session, source_ref: str, state: str, *, scope: str = "",
+                    external: str | None = None, proof: str | None = None) -> str:
+    row = session.scalar(select(DeliveryAttempt).where(DeliveryAttempt.source_ref == source_ref).with_for_update())
+    if row is None:
+        raise SubmissionLedgerError("SUBMISSION_LEDGER_UNAVAILABLE")
+    if row.state not in {"RESERVED", "WRITE_INTENT"} or state not in {
+        "PROVEN_NOT_SENT", "CONFIRMATION_UNKNOWN", "CONFIRMED", "TRANSPORT_ACCEPTED",
+    }:
+        raise SubmissionLedgerError("SUBMISSION_SETTLEMENT_CONFLICT")
+    if state in _FINAL_PROOFS and (row.state != "WRITE_INTENT" or not external
+                                  or not _receipt(session, row, state, scope, external, proof)):
+        state = "CONFIRMATION_UNKNOWN"
+    row.state = state
+    row.settled_at = _now()
+    record_audit_event(session, "SUBMISSION_SETTLED", "DELIVERY_ATTEMPT", row.id, {"state": state})
+    return state
+
+
+def record_attestation(
+    session: Session, app: TrackedApplication, *, plan_id: str | None = None, reconciles_attempt: str | None = None,
+) -> None:
+    lock_submission_workspace(session)
+    scoped = _scoped_attempts(session, app.job_posting_id).where(DeliveryAttempt.state.in_(_BLOCKING))
+    if reconciles_attempt is None:
+        if session.scalar(scoped.limit(1)) is not None:
+            raise SubmissionLedgerError("SUBMISSION_ALREADY_RESERVED")
+    else:
+        prior = session.get(DeliveryAttempt, reconciles_attempt, with_for_update=True, populate_existing=True)
+        if prior is None or prior.application_id != app.id or visible_state(prior) not in {
+            "CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED",
+        }:
+            raise SubmissionLedgerError("SUBMISSION_RECONCILIATION_UNAVAILABLE")
+    row = _create_attempt(session, app, channel="MANUAL", source_ref=f"manual:{app.id}", state="ATTESTED", plan_id=plan_id)
+    row.settled_at = _now()
+    _receipt(session, row, "ATTESTED", "candidate", None, _hash(f"{app.id}:{app.version}:{reconciles_attempt or ''}"))
+    record_audit_event(session, "SUBMISSION_ATTESTED", "DELIVERY_ATTEMPT", row.id, {"reconciles": reconciles_attempt})
+
+
+def visible_state(row: DeliveryAttempt) -> str:
+    if row.state == "WRITE_INTENT" and (row.permit_expires_at is None or _utc(row.permit_expires_at) <= _now()):
+        return "CONFIRMATION_UNKNOWN"
+    return row.state
+
+
+def close_unstarted_browser_claim(session: Session, source_ref: str, legacy_dispatch_id: str) -> None:
+    for reference in (source_ref, f"legacy:BROWSER:{legacy_dispatch_id}"):
+        row = session.scalar(select(DeliveryAttempt).where(DeliveryAttempt.source_ref == reference).with_for_update())
+        if row is not None:
+            break
+    if row is not None and row.state == "RESERVED":
+        settle_delivery(session, row.source_ref, "PROVEN_NOT_SENT")
+
+
+def related_submission_hold(session: Session, posting_id: str, application_id: str) -> bool:
+    return session.scalar(_scoped_attempts(session, posting_id).where(
+        DeliveryAttempt.application_id != application_id, DeliveryAttempt.state.in_(_BLOCKING),
+    ).limit(1)) is not None
+
+
+def delivery_history(session: Session, app: TrackedApplication) -> DeliveryHistoryView:
+    rows = session.execute(select(DeliveryAttempt, DeliveryReceipt).outerjoin(DeliveryReceipt).where(
+        DeliveryAttempt.application_id == app.id,
+    ).order_by(DeliveryAttempt.created_at.desc(), DeliveryAttempt.id).limit(30)).all()
+    attempts = []
+    historical_simulations = set()
+    for row, proof in rows:
+        state = visible_state(row)
+        if row.channel == "SIMULATION":
+            historical_simulations.add(row.source_ref.removeprefix("legacy:SIMULATION:"))
+        attempts.append(DeliveryAttemptView(
+            id=row.id, channel=row.channel, state=state, created_at=_utc(row.created_at),
+            proof_kind=proof.proof_kind if proof else None, proof_sha256=proof.proof_sha256 if proof else None,
+            can_attest=app.applied_at is None and app.status in {"SAVED", "PREPARING", "READY_FOR_REVIEW"}
+            and state in {"CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED"},
+        ))
+    simulations = session.scalars(select(ApplicationAttempt).where(ApplicationAttempt.application_id == app.id)
+                                  .order_by(ApplicationAttempt.started_at.desc(), ApplicationAttempt.id).limit(30))
+    for row in simulations:
+        if row.id not in historical_simulations:
+            attempts.append(DeliveryAttemptView(id=row.id, channel="SIMULATION", state="SIMULATED", created_at=_utc(row.started_at),
+                                               proof_kind="SIMULATION", proof_sha256=_hash(row.simulated_receipt or row.plan_sha256)))
+    attempts.sort(key=lambda entry: (_utc(entry.created_at), entry.id), reverse=True)
+    return DeliveryHistoryView(attempts=attempts[:30], related_hold=related_submission_hold(session, app.job_posting_id, app.id))

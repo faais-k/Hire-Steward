@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { api, ApiError } from '../api/client';
 import type { TrackedApplication, TrackedApplicationDetail } from '../types';
 import { ManualHandoffModal } from '../components/ManualHandoffModal';
+import { DeliveryHistory } from '../components/DeliveryHistory';
 
 interface PipelineViewProps {
   applications: TrackedApplication[];
@@ -337,6 +338,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                 onSaved={(detail) => setSelection((current) => current === selection ? { ...selection, detail } : current)}
                 onRefresh={onRefresh}
               />
+              {selectedDetail.delivery && <DeliveryHistory delivery={selectedDetail.delivery} />}
               <h4>Application Audit History</h4>
               {selectedDetail.status_history.length === 0 ? (
                 <p className="state-desc">No status transitions recorded.</p>

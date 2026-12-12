@@ -1078,6 +1078,79 @@ class BrowserDispatch(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class SubmissionIntent(Base):
+    __tablename__ = "submission_intents"
+    __table_args__ = (
+        ForeignKeyConstraint(["canonical_job_id", "workspace_id"], ["canonical_jobs.id", "canonical_jobs.workspace_id"],
+                             name="fk_submission_intent_workspace", ondelete="RESTRICT"),
+        UniqueConstraint("workspace_id", "canonical_job_id", name="uq_submission_intent_canonical"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    canonical_job_id: Mapped[str] = mapped_column(String(36), nullable=False)
+
+
+class DeliveryAttempt(Base):
+    __tablename__ = "delivery_attempts"
+    __table_args__ = (
+        CheckConstraint("channel IN ('LEVER', 'GMAIL', 'BROWSER', 'MANUAL', 'SIMULATION')", name="ck_delivery_channel"),
+        CheckConstraint("state IN ('RESERVED', 'WRITE_INTENT', 'CONFIRMATION_UNKNOWN', 'TRANSPORT_ACCEPTED', "
+                        "'CONFIRMED', 'ATTESTED', 'PROVEN_NOT_SENT', 'SIMULATED')", name="ck_delivery_state"),
+        Index("ix_delivery_intent", "intent_id"),
+        Index("ix_delivery_application", "application_id"),
+        Index("ix_delivery_posting", "posting_id"),
+        Index("uq_delivery_active_intent", "intent_id", unique=True,
+              postgresql_where=sa.text("state IN ('RESERVED', 'WRITE_INTENT') AND revisioned"),
+              sqlite_where=sa.text("state IN ('RESERVED', 'WRITE_INTENT') AND revisioned")),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    intent_id: Mapped[str] = mapped_column(ForeignKey("submission_intents.id", ondelete="RESTRICT"))
+    posting_id: Mapped[str] = mapped_column(ForeignKey("job_postings.id", ondelete="RESTRICT"))
+    application_id: Mapped[str] = mapped_column(ForeignKey("tracked_applications.id", ondelete="RESTRICT"))
+    plan_id: Mapped[str | None] = mapped_column(ForeignKey("submission_plans.id", ondelete="RESTRICT"))
+    source_ref: Mapped[str] = mapped_column(String(120), unique=True)
+    channel: Mapped[str] = mapped_column(String(16))
+    state: Mapped[str] = mapped_column(String(24))
+    revisioned: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    permit_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class DeliveryActionGrant(Base):
+    __tablename__ = "delivery_action_grants"
+    __table_args__ = (CheckConstraint("expires_at >= issued_at", name="ck_delivery_grant_window"),)
+
+    attempt_id: Mapped[str] = mapped_column(ForeignKey("delivery_attempts.id", ondelete="RESTRICT"), primary_key=True)
+    packet_sha256: Mapped[str] = mapped_column(String(64))
+    reviewed_sha256: Mapped[str] = mapped_column(String(64))
+    destination_sha256: Mapped[str] = mapped_column(String(64))
+    attachment_sha256: Mapped[str] = mapped_column(String(64))
+    tracker_version: Mapped[int] = mapped_column(Integer)
+    contract: Mapped[str] = mapped_column(String(32))
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class DeliveryReceipt(Base):
+    __tablename__ = "delivery_receipts"
+    __table_args__ = (
+        UniqueConstraint("proof_kind", "scope_sha256", "external_id_sha256", name="uq_delivery_receipt_scope"),
+        CheckConstraint("proof_kind IN ('PROVIDER_CONFIRMED', 'TRANSPORT_ACCEPTED', 'CANDIDATE_ATTESTED', "
+                        "'SIMULATION')", name="ck_delivery_receipt_kind"),
+    )
+
+    attempt_id: Mapped[str] = mapped_column(ForeignKey("delivery_attempts.id", ondelete="RESTRICT"), primary_key=True)
+    proof_kind: Mapped[str] = mapped_column(String(24))
+    scope_sha256: Mapped[str] = mapped_column(String(64))
+    external_id_sha256: Mapped[str | None] = mapped_column(String(64))
+    proof_sha256: Mapped[str] = mapped_column(String(64))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
     __table_args__ = (

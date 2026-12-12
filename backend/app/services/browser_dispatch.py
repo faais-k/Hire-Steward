@@ -36,6 +36,9 @@ from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import SimulationError, SimulationNotFoundError, load_authorized_packet
+from backend.app.services.submission_orchestrator import (
+    SubmissionLedgerError, close_unstarted_browser_claim, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery,
+)
 
 
 _EXECUTOR = Path(__file__).resolve().parents[3] / "frontend/server/browser-executor.mjs"
@@ -62,6 +65,7 @@ _ASSISTANCE_REASONS = frozenset({
 _REVIEW_AGAIN_REASONS = _ASSISTANCE_REASONS | {
     "BROWSER_FORM_REVIEW_REQUIRED", "BROWSER_FORM_VALIDATION_FAILED", "BROWSER_FORM_UNAVAILABLE",
     "BROWSER_EXECUTOR_UNAVAILABLE", "BROWSER_FORM_TIMEOUT", "BROWSER_WORKER_INTERRUPTED_BEFORE_POST",
+    "SUBMISSION_PERMIT_UNAVAILABLE",
 }
 TASK_TYPE = "BROWSER_APPLICATION_DISPATCH"
 
@@ -300,11 +304,16 @@ def can_reinspect(record: BrowserDispatch, plan_id: str) -> bool:
     return record.plan_id == plan_id and record.status == "REJECTED" and record.error_code in _REVIEW_AGAIN_REASONS
 
 
+def _delivery_ref(dispatch_id: str, approval_sha256: str) -> str:
+    return f"browser:{dispatch_id}:{approval_sha256}"
+
+
 def stop_unstarted_browser_task(session: Session, task: BackgroundTask, now: datetime) -> None:
     if task.task_type != TASK_TYPE:
         return
     record = session.scalar(select(BrowserDispatch).where(BrowserDispatch.task_id == task.id).with_for_update())
     if record is not None and record.status == "QUEUED":
+        close_unstarted_browser_claim(session, _delivery_ref(record.id, record.approval_sha256), record.id)
         record.status = "REJECTED"
         record.completed_at = now
         record.error_code = "BROWSER_WORKER_INTERRUPTED_BEFORE_POST"
@@ -349,6 +358,10 @@ def send(session: Session, plan_id: str, token: str, *, background: bool = False
     if not re.fullmatch(r"[0-9]{1,12}\.[a-f0-9]{64}\.[a-f0-9]{64}", token):
         raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
     approval_hash = sha256(token.encode()).hexdigest()
+    try:
+        lock_submission_workspace(session)
+    except SubmissionLedgerError as exc:
+        raise BrowserDispatchError(exc.code) from None
     _lock_dispatch_policy(session)
     existing = find_dispatch(session, plan_id)
     if existing is not None:
@@ -362,6 +375,14 @@ def send(session: Session, plan_id: str, token: str, *, background: bool = False
     if int(expiry) <= time.time() or not hmac.compare_digest(_token(binding, form, expiry), token):
         raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
     record = existing if existing is not None else BrowserDispatch(id=uuid4().hex, posting_id=packet.posting_id, plan_id=plan_id)
+    attachment_hash = sha256((sha256(b64decode(packet.inputs["resume"])).hexdigest()
+                              + sha256(b64decode(packet.inputs["cover_letter"])).hexdigest()).encode()).hexdigest()
+    try:
+        reserve_delivery(session, plan_id, channel="BROWSER", source_ref=_delivery_ref(record.id, approval_hash),
+                         reviewed_sha256=approval_hash, destination=packet.target, attachment_sha256=attachment_hash,
+                         expires_at=datetime.fromtimestamp(int(expiry), timezone.utc))
+    except SubmissionLedgerError as exc:
+        raise BrowserDispatchError(exc.code) from None
     task_id = None
     if background:
         task, _ = enqueue_task(session, TASK_TYPE, {"dispatch_id": record.id}, idempotency_key=f"browser:{record.id}:{approval_hash}",
@@ -405,6 +426,7 @@ def _execute_claim(session: Session, claim_id: str, *, lease: tuple[str, str] | 
     if record.status not in {"QUEUED", "CLAIMED"} or (lease and record.task_id != lease[0]):
         return record
     plan_id, form_sha256, approval_sha256 = record.plan_id, record.form_sha256, record.approval_sha256
+    reference = _delivery_ref(claim_id, approval_sha256)
 
     def revalidate(locked: BrowserDispatch) -> BrowserPacket:
         packet = _prepare(session, plan_id, claim_id=claim_id)
@@ -428,6 +450,10 @@ def _execute_claim(session: Session, claim_id: str, *, lease: tuple[str, str] | 
 
     def permit() -> int:
         nonlocal current, owns_intent
+        try:
+            lock_submission_workspace(session)
+        except SubmissionLedgerError as exc:
+            raise BrowserDispatchError(exc.code) from None
         locked = gate("QUEUED" if lease else "CLAIMED")
         if locked.status == "QUEUED":
             revalidate(locked)
@@ -436,6 +462,7 @@ def _execute_claim(session: Session, claim_id: str, *, lease: tuple[str, str] | 
             session.commit()
             owns_intent = True
             # Recover the policy and lease locks after the durable intent commit.
+            lock_submission_workspace(session)
             locked = gate("CLAIMED")
         current = revalidate(locked)
         session.get(TrackedApplication, current.application_id, with_for_update=True, populate_existing=True)
@@ -445,7 +472,13 @@ def _execute_claim(session: Session, claim_id: str, *, lease: tuple[str, str] | 
         remaining = expires.timestamp() - time.time()
         if remaining < _POST_BUDGET:
             raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
-        return int(min(expires.timestamp(), time.time() + _POST_BUDGET) * 1000)
+        try:
+            deadline = issue_permit(session, reference, reviewed_sha256=approval_sha256, seconds=_POST_BUDGET)
+        except SubmissionLedgerError as exc:
+            raise BrowserDispatchError(exc.code) from None
+        locked = gate("CLAIMED")
+        current = revalidate(locked)
+        return int(deadline.timestamp() * 1000)
 
     try:
         prepared = revalidate(record)
@@ -479,6 +512,16 @@ def _execute_claim(session: Session, claim_id: str, *, lease: tuple[str, str] | 
                      BrowserDispatch.destination == record.destination, BrowserDispatch.provider_application_id == receipt,
                  )) is None)
     record.status = "CONFIRMED" if confirmed else "REJECTED" if result.get("status") == "ACTION_NEEDED" else "CONFIRMATION_UNKNOWN"
+    if result.get("reason") == "SUBMISSION_PERMIT_UNAVAILABLE" and record.status == "REJECTED":
+        close_unstarted_browser_claim(session, reference, record.id)
+    else:
+        settled = settle_delivery(session, reference, {
+            "CONFIRMED": "CONFIRMED", "REJECTED": "PROVEN_NOT_SENT", "CONFIRMATION_UNKNOWN": "CONFIRMATION_UNKNOWN",
+        }[record.status], scope=f"BROWSER:{record.destination}", external=receipt if confirmed else None,
+            proof=receipt_sha if confirmed else None)
+        if confirmed and settled != "CONFIRMED":
+            confirmed = False
+            record.status = "CONFIRMATION_UNKNOWN"
     record.completed_at = datetime.now(timezone.utc)
     record.error_code = None if confirmed else result.get("reason", "BROWSER_RECEIPT_UNVERIFIED")
     record_audit_event(session, "BROWSER_APPLICATION_OUTCOME", "BROWSER_DISPATCH", claim_id, {"status": record.status})

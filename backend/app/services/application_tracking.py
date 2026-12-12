@@ -41,6 +41,7 @@ from backend.app.domain.application_tracking import (
     validate_status_transition,
     verify_snapshot_hashes,
 )
+from backend.app.services.submission_orchestrator import delivery_history, lock_submission_workspace, record_attestation
 
 
 def _schedule_time_in_utc(value: datetime | None) -> datetime | None:
@@ -273,13 +274,15 @@ def confirm_application_submission(
     session: Session,
     application_id: str,
     request: SubmissionConfirmRequest,
-    *, provider_confirmed: bool = False,
+    *, provider_confirmed: bool = False, reconciles_attempt: str | None = None,
 ) -> TrackedApplication:
     """Confirm external job application submission.
 
     Transitions to APPLIED, freezes immutable snapshots of submitted materials,
     and records content SHA-256 digests.
     """
+    if not provider_confirmed:
+        lock_submission_workspace(session)
     app = get_tracked_application(session, application_id)
 
     if request.expected_version is not None and app.version != request.expected_version:
@@ -312,6 +315,8 @@ def confirm_application_submission(
         if not (resume or cover_letter or (request.notes and request.notes.strip())):
             raise InvalidStateTransitionError(app.status, ApplicationStatus.APPLIED.value)
 
+    if not provider_confirmed:
+        record_attestation(session, app, plan_id=request.handoff_plan_id, reconciles_attempt=reconciles_attempt)
     update_current_application(session, app)
     now = datetime.now(timezone.utc)
     applied_time = request.applied_at or now
@@ -530,4 +535,5 @@ def build_application_detail_view(
     return TrackedApplicationDetailView(
         **base_view.model_dump(),
         status_history=history_views,
+        delivery=delivery_history(session, app),
     )

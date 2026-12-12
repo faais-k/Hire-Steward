@@ -1,7 +1,7 @@
 """Bind a controlled Lever form to reviewed materials and one durable attempt."""
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
@@ -26,6 +26,9 @@ from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import SimulationError, SimulationNotFoundError, load_authorized_packet
+from backend.app.services.submission_orchestrator import (
+    SubmissionLedgerError, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery,
+)
 
 
 class LeverDispatchError(Exception):
@@ -150,6 +153,10 @@ def _replay(record: LeverDispatch, plan_id: str, digest: str) -> LeverDispatch:
 def send_lever_application(session: Session, plan_id: str, digest: str) -> LeverDispatch:
     if existing := find_dispatch(session, plan_id):
         return _replay(existing, plan_id, digest)
+    try:
+        lock_submission_workspace(session)
+    except SubmissionLedgerError as exc:
+        raise LeverDispatchError(exc.code) from None
     if session.get_bind().dialect.name == "sqlite":
         session.execute(update(CompensationPreference).where(CompensationPreference.id == 1).values(
             version=CompensationPreference.version, updated_at=CompensationPreference.updated_at,
@@ -169,6 +176,13 @@ def send_lever_application(session: Session, plan_id: str, digest: str) -> Lever
     )):
         raise LeverDispatchError("APPLICATION_ALREADY_CLAIMED_BY_BROWSER")
     dispatch_id = uuid4().hex
+    reference = f"lever:{dispatch_id}"
+    try:
+        reserve_delivery(session, plan_id, channel="LEVER", source_ref=reference, reviewed_sha256=digest,
+                         destination=f"{prepared.credentials.site}:{prepared.application.posting_id}",
+                         attachment_sha256=prepared.attachment_sha256)
+    except SubmissionLedgerError as exc:
+        raise LeverDispatchError(exc.code) from None
     record = LeverDispatch(
         id=dispatch_id, posting_id=prepared.posting_id, plan_id=plan_id, submission_sha256=digest,
         resume_pdf_sha256=prepared.attachment_sha256, status="CLAIMED",
@@ -185,12 +199,17 @@ def send_lever_application(session: Session, plan_id: str, digest: str) -> Lever
 
     try:
         session.expire_all()
+        lock_submission_workspace(session)
         current = review_lever_application(session, plan_id, dispatch_id=dispatch_id)
         if current.digest != digest:
             raise LeverDispatchError("LEVER_SUBMISSION_CHANGED")
+        deadline = issue_permit(session, reference, reviewed_sha256=digest, seconds=15)
+        current = review_lever_application(session, plan_id, dispatch_id=dispatch_id)
+        if current.digest != digest or datetime.now(timezone.utc) + timedelta(seconds=10) > deadline:
+            raise LeverDispatchError("LEVER_SUBMISSION_CHANGED")
         # Hold the authoritative application row until provider receipt and history are settled.
         session.get(TrackedApplication, current.application_id, with_for_update=True, populate_existing=True)
-    except LeverDispatchError as exc:
+    except (LeverDispatchError, SubmissionLedgerError) as exc:
         status, receipt, error = "REJECTED", None, exc.code
     else:
         outcome = LeverApplicationSubmissionAdapter(current.credentials).submit(current.application)
@@ -199,6 +218,11 @@ def send_lever_application(session: Session, plan_id: str, digest: str) -> Lever
 
     record = session.get(LeverDispatch, dispatch_id)
     assert record is not None
+    ledger_status = settle_delivery(session, reference, {
+        "CONFIRMED": "CONFIRMED", "REJECTED": "PROVEN_NOT_SENT", "CONFIRMATION_UNKNOWN": "CONFIRMATION_UNKNOWN",
+    }[status], scope=f"LEVER:{prepared.credentials.site}", external=receipt)
+    if status == "CONFIRMED" and ledger_status != "CONFIRMED":
+        status, receipt, error = "CONFIRMATION_UNKNOWN", None, "SUBMISSION_RECEIPT_CONFLICT"
     record.status = status
     record.provider_application_id = receipt
     record.error_code = error

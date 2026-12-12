@@ -24,6 +24,9 @@ from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.packet_docx import DOCX_MEDIA_TYPE, render_packet_docx
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import SimulationError, SimulationNotFoundError, load_authorized_packet
+from backend.app.services.submission_orchestrator import (
+    SubmissionLedgerError, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery,
+)
 
 _ATOM = r"[A-Za-z0-9_+%-]+"
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -206,6 +209,10 @@ def send_application_email(
         return _same_dispatch(existing, plan_id, digest, recipient)
     if connection.status()["state"] not in {"connected", "expired"}:
         raise GmailDispatchError("GMAIL_CONNECTION_REQUIRED", 503)
+    try:
+        lock_submission_workspace(session)
+    except SubmissionLedgerError as exc:
+        raise GmailDispatchError(exc.code) from None
     if session.get_bind().dialect.name == "sqlite":
         # PostgreSQL locks the preference row during the packet check. SQLite needs a writer lock.
         session.execute(update(CompensationPreference).where(CompensationPreference.id == 1).values(
@@ -229,6 +236,12 @@ def send_application_email(
     now = datetime.now(timezone.utc)
     _enforce_daily_cap(session, now)
     record_id = uuid4().hex
+    reference = f"gmail:{record_id}"
+    try:
+        reserve_delivery(session, plan_id, channel="GMAIL", source_ref=reference, reviewed_sha256=digest,
+                         destination=recipient, attachment_sha256=prepared.attachment_sha256)
+    except SubmissionLedgerError as exc:
+        raise GmailDispatchError(exc.code) from None
     record = GmailDispatch(
         id=record_id, posting_id=posting.id, plan_id=plan_id, recipient=recipient, subject=prepared.subject,
         message_sha256=digest, body_sha256=sha256(prepared.body.encode()).hexdigest(),
@@ -248,13 +261,18 @@ def send_application_email(
         # Gmail holds its token mutex here. After refresh, retain the database
         # authorization locks until the one dispatch and its outcome settle.
         session.expire_all()
+        lock_submission_workspace(session)
         _, current = review_application_email(session, plan_id, recipient, dispatch_id=record_id)
         if current.digest != digest:
+            raise GmailDispatchError("GMAIL_MESSAGE_CHANGED")
+        deadline = issue_permit(session, reference, reviewed_sha256=digest, seconds=20)
+        _, current = review_application_email(session, plan_id, recipient, dispatch_id=record_id)
+        if current.digest != digest or datetime.now(timezone.utc) + timedelta(seconds=10) > deadline:
             raise GmailDispatchError("GMAIL_MESSAGE_CHANGED")
 
     try:
         result = connection.send_prepared_message(prepared.mime, authorize_dispatch=authorize_dispatch)
-    except (GmailDispatchError, GmailConnectionError) as exc:
+    except (GmailDispatchError, GmailConnectionError, SubmissionLedgerError) as exc:
         session.rollback()
         outcome, details, message_id = "REJECTED", exc.code, None
     else:
@@ -263,6 +281,11 @@ def send_application_email(
 
     record = session.get(GmailDispatch, record_id)
     assert record is not None
+    ledger_status = settle_delivery(session, reference, {
+        "ACCEPTED": "TRANSPORT_ACCEPTED", "REJECTED": "PROVEN_NOT_SENT", "CONFIRMATION_UNKNOWN": "CONFIRMATION_UNKNOWN",
+    }[outcome], scope="GMAIL:local-account", external=message_id)
+    if outcome == "ACCEPTED" and ledger_status != "TRANSPORT_ACCEPTED":
+        outcome, details, message_id = "CONFIRMATION_UNKNOWN", "SUBMISSION_RECEIPT_CONFLICT", None
     record.status = outcome
     record.provider_message_id = message_id
     record.error_code = details

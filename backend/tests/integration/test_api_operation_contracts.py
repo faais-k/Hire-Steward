@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import importlib
 import re
+from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
@@ -23,6 +24,7 @@ from backend.app.domain.user_settings import UserSettingsError
 from backend.app.evidence_config import EvidenceSettings
 from backend.app import main
 from backend.app.services.background_worker import enqueue_task
+from backend.app.services.submission_orchestrator import issue_permit, reserve_delivery, settle_delivery
 from backend.app.services.vector_store import PersistentVectorStore, VectorSyncService
 from backend.tests.integration.conftest import upgrade
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
@@ -120,7 +122,7 @@ def assert_operation_access_guards(contract_app):
     }
     assert routes.keys() == contract.keys()
     assert Counter(method for method, _ in contract) == {
-        "GET": 47, "POST": 59, "PATCH": 8, "PUT": 2, "DELETE": 1,
+        "GET": 47, "POST": 60, "PATCH": 8, "PUT": 2, "DELETE": 1,
     }
     assert len({operation["operationId"] for operation in contract.values()}) == len(contract)
 
@@ -182,7 +184,7 @@ def assert_operation_input_validation(contract_app):
                     method, path, parameter["name"],
                 )
                 exercised["query"] += 1
-    assert exercised == {"body": 48, "query": 13}
+    assert exercised == {"body": 49, "query": 13}
 
 
 def test_validation_error_openapi_matches_the_redacted_wire_response(contract_app):
@@ -675,6 +677,11 @@ def exercise_jobs_and_applications(probe):
         "job_posting_id": other_id, "plan_id": second_plan["plan_id"],
     })
     assert second_simulation["dry_run"] is True
+    assert call("POST", "/applications/{application_id}/delivery/reconcile", 409, path_params=second_app, json={
+        "attempt_id": str(uuid4()),
+        "expected_version": call("GET", "/applications/{application_id}", path_params=second_app)["version"],
+        "applied_at": "2020-01-01T00:00:00Z",
+    })["detail"] == "SUBMISSION_RECONCILIATION_UNAVAILABLE"
 
     # The confirmation endpoint records a user assertion for this synthetic posting in the
     # in-memory database. It does not transmit an application.
@@ -682,6 +689,21 @@ def exercise_jobs_and_applications(probe):
     assert call("POST", confirmation, path_params=app, json=materials)["status"] == "APPLIED"
     assert call("POST", confirmation, 409, path_params=app, json=materials)["detail"]
     assert call("GET", "/applications/{application_id}", path_params=app)["status"] == "APPLIED"
+    factory = probe.client.app.state.session_factory
+    reference = f"contract:{uuid4()}"
+    with factory() as session:
+        attempt = reserve_delivery(session, second_plan["plan_id"], channel="GMAIL", source_ref=reference,
+                                   reviewed_sha256="a" * 64, destination="candidate-sandbox@example.test", attachment_sha256="b" * 64)
+        session.commit()
+        issue_permit(session, reference, reviewed_sha256="a" * 64, seconds=10)
+        settle_delivery(session, reference, "CONFIRMATION_UNKNOWN")
+        session.commit()
+    version = call("GET", "/applications/{application_id}", path_params=second_app)["version"]
+    reconciled = call("POST", "/applications/{application_id}/delivery/reconcile", path_params=second_app, json={
+        "attempt_id": attempt, "expected_version": version, "applied_at": "2020-01-01T00:00:00Z",
+    })
+    assert reconciled["status"] == "APPLIED"
+    assert {record["state"] for record in reconciled["delivery"]["attempts"]} >= {"ATTESTED", "CONFIRMATION_UNKNOWN"}
     other_app = {"application_id": second["id"]}
     assert call("POST", "/applications/{application_id}/archive", path_params=other_app)["status"] == "ARCHIVED"
     assert call("GET", "/applications/{application_id}", path_params=other_app)["status"] == "ARCHIVED"

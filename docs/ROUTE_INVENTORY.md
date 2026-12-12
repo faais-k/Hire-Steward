@@ -2,17 +2,19 @@
 
 ## Current mounted API inventory
 
-The application exposes 117 mounted OpenAPI operations, comprising 47 GET, 59 POST, eight PATCH, two PUT and one DELETE. All 70 modifying operations declare `require_local_same_origin`. Seven sensitive GET operations use the same guard.
+The application exposes 118 mounted OpenAPI operations, comprising 47 GET, 60 POST, eight PATCH, two PUT and one DELETE. All 71 modifying operations declare `require_local_same_origin`. Seven sensitive GET operations use the same guard.
 
 The checked-in workbench is compiled before serving. A missing build returns HTTP 503 at the workbench entry, leaving health probes available. Worker lifecycle controls return HTTP 503 when the current process has no running worker. The detailed 2026-11-16 listing below is historical.
 
-The current mounted contract tests exercise all 117 operations and the same-origin boundary. Separate tests verify that pause and resume update the live worker and its stored status. The lists below retain the historical inventory. [Stage 1 verification](codex-execution/STAGE_1_FINAL_ACCEPTANCE.md) · [Earlier API contract evidence](codex-execution/API-CONTRACTS.md).
+The current mounted contract tests exercise all 118 operations and the same-origin boundary. Separate tests verify that pause and resume update the live worker and its stored status. The lists below retain the historical inventory. [Stage 1 verification](codex-execution/STAGE_1_FINAL_ACCEPTANCE.md) · [Earlier API contract evidence](codex-execution/API-CONTRACTS.md).
 
 | Method | Route | Current contract |
 | --- | --- | --- |
 | GET | `/api/v1/sources`, `/api/v1/sources/{source_name}/subscriptions` | Project installed capabilities, effective read permissions and the reason an operation is unavailable. |
 | PATCH | `/api/v1/sources/{source_name}/subscriptions/{subscription_id}` | Existing same-origin board update. Optionally accepts `operation` plus `is_enabled` to manage one exact public read. |
 | GET | `/api/v1/jobs/{posting_id}` | Adds canonical identity evidence and channel explanations. A native ID that matches multiple observations returns `409 POSTING_ID_AMBIGUOUS`. |
+| GET | `/api/v1/applications/{application_id}` and `/handoff` | Include recent typed delivery and proof history, and indicate when an exact related posting already has a submission hold. |
+| POST | `/api/v1/applications/{application_id}/delivery/reconcile` | Records candidate attestation for an exact application attempt with an uncertain or transport-accepted outcome. Requires the current tracker version and observed submission date. |
 | POST | `/api/v1/preparation/plan/{plan_id}/review` | Records review of the supplied frozen `packet_sha256`. A stale hash returns 409 `PLAN_CHANGED`. Review leaves application authorization at `REVIEW_REQUIRED`. |
 | POST | `/api/v1/preparation/plan/{plan_id}/approve` and `/api/v1/applications/{application_id}/plans/{plan_id}/approve` | Authorizes a separately reviewed packet subject to current proof and policy. Missing packet review returns 422 `USER_REVIEW_REQUIRED`. |
 | GET | `/api/v1/profile/documents/{document_id}/versions/{version_id}/preview` | Reopens a saved extraction with provenance coordinates. Returns 404 for a mismatched document or missing version. Unavailable extraction or regenerated text differing from the saved artifact returns 409. The preview uses verified blobs and `Cache-Control: no-store`. |

@@ -453,6 +453,11 @@ def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPa
     if any(record.status != "REJECTED" for record in dispatches):
         return replace(packet, state="RECONCILE", reason_code="DISPATCH_NEEDS_RECONCILIATION")
 
+    from backend.app.services.submission_orchestrator import related_submission_hold
+
+    if application and related_submission_hold(session, candidate.posting_id, application.id):
+        return replace(packet, reason_code="SUBMISSION_ALREADY_RESERVED")
+
     if plan_id is None:
         try:
             get_candidate_draft(session, candidate.id)

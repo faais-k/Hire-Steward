@@ -8,19 +8,24 @@ from email.parser import BytesParser
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import secrets
 import sqlite3
-from threading import Thread
+from threading import Event, Thread
 from uuid import uuid4
 
+from alembic import command
+from alembic.config import Config
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.adapters.lever_application_submission import LeverSubmissionResult
 from backend.app.db.models import (
-    AuditEvent, BackgroundTask, BrowserDispatch, GmailDispatch, JobPosting, JobPostingSnapshot, LeverDispatch, SubmissionPlanModel, TrackedApplication,
+    AuditEvent, BackgroundTask, BrowserDispatch, DeliveryActionGrant, DeliveryAttempt, DeliveryReceipt,
+    GmailDispatch, JobIdentityAlias, JobPosting, JobPostingSnapshot,
+    LeverDispatch, SubmissionPlanModel, TrackedApplication,
 )
 from backend.app.domain.compensation_provenance import capture_lever_compensation
 from backend.app.domain.public_job_observation import public_job_digest
@@ -453,6 +458,7 @@ def test_lever_claim_precedes_io_and_replay_never_resends(controlled_lever_plan,
         with factory() as db:
             receipt = db.scalars(select(LeverDispatch)).one()
             assert receipt.status == "CLAIMED" and receipt.submission_sha256 == preview["submission_sha256"]
+            assert db.scalars(select(DeliveryAttempt)).one().state == "WRITE_INTENT"
             assert db.scalars(select(TrackedApplication)).one().status == "READY_FOR_REVIEW"
         assert sha256(application.resume_pdf).hexdigest() == preview["resume_pdf_sha256"]
         assert application.comments == preview["cover_letter"]
@@ -496,3 +502,151 @@ def test_contact_change_invalidates_exact_preview_before_claim(controlled_lever_
     assert response.status_code == 409 and response.json()["detail"] == "LEVER_SUBMISSION_CHANGED"
     with factory() as db:
         assert db.scalars(select(LeverDispatch)).first() is None
+
+
+def _track_second_observation(client, preview):
+    headers = local_headers()
+    created = client.post("/api/v1/jobs/intake", headers=headers, json={
+        "title": "Copied job title", "company": "A differently labeled source",
+        "description": "An independently recorded observation of the same exact provider posting.",
+        "url": f"https://jobs.lever.co/fixture-lever-board/{preview['posting_id']}",
+    })
+    assert created.status_code == 201, created.text
+    tracked = client.post("/api/v1/applications", headers=headers, json={"job_posting_id": created.json()["id"]})
+    assert tracked.status_code == 201, tracked.text
+    return tracked.json()["id"]
+
+
+@pytest.mark.parametrize("legacy_alias", [False, True])
+def test_manual_history_for_exact_posting_alias_blocks_a_second_channel(controlled_lever_plan, monkeypatch, legacy_alias):
+    client, factory, path, preview = controlled_lever_plan
+    headers = local_headers()
+    app_id = _track_second_observation(client, preview)
+    if legacy_alias:
+        with factory.begin() as db:
+            app = db.get(TrackedApplication, app_id)
+            alias = db.get(JobIdentityAlias, app.job_posting_id)
+            alias.state, alias.possible_key = "UNRESOLVED", None
+    history = client.post(f"/api/v1/applications/{app_id}/confirm-submission", headers=headers, json={
+        "record_without_materials": True,
+        "applied_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+    })
+    assert history.status_code == 200, history.text
+
+    calls = []
+
+    def submit(_adapter, application):
+        calls.append(application.posting_id)
+        return LeverSubmissionResult("uncertain", reason="synthetic_response_lost")
+
+    monkeypatch.setattr(lever_dispatch.LeverApplicationSubmissionAdapter, "submit", submit)
+    response = client.post(f"{path}/send", headers=headers, json={
+        "confirm_send": True, "submission_sha256": preview["submission_sha256"],
+    })
+    assert response.status_code == 409 and response.json()["detail"] == "SUBMISSION_ALREADY_RESERVED"
+    assert calls == []
+
+
+@pytest.mark.postgres
+def test_manual_and_provider_compete_under_the_same_fence(controlled_lever_plan, monkeypatch):
+    client, factory, path, preview = controlled_lever_plan
+    with factory() as db:
+        if db.get_bind().dialect.name != "postgresql":
+            pytest.skip("Competing writers require independent PostgreSQL connections")
+    app_id = _track_second_observation(client, preview)
+    headers = local_headers()
+    entered, release = Event(), Event()
+
+    def submit(*_):
+        entered.set()
+        assert release.wait(12)
+        return LeverSubmissionResult("uncertain", reason="synthetic_response_lost")
+
+    monkeypatch.setattr(lever_dispatch.LeverApplicationSubmissionAdapter, "submit", submit)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, f"{path}/send", headers=headers, json={
+            "confirm_send": True, "submission_sha256": preview["submission_sha256"],
+        })
+        try:
+            assert entered.wait(8)
+            blocked = client.post(f"/api/v1/applications/{app_id}/confirm-submission", headers=headers, json={
+                "record_without_materials": True, "applied_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+            })
+            assert blocked.status_code == 409 and blocked.json()["detail"] == "SUBMISSION_ALREADY_RESERVED"
+        finally:
+            release.set()
+        assert pending.result(12).json()["status"] == "CONFIRMATION_UNKNOWN"
+
+
+def test_uncertain_delivery_requires_the_exact_candidate_attestation(controlled_lever_plan, monkeypatch):
+    client, factory, path, preview = controlled_lever_plan
+    headers = local_headers()
+    monkeypatch.setattr(lever_dispatch.LeverApplicationSubmissionAdapter, "submit",
+                        lambda *_: LeverSubmissionResult("uncertain", reason="synthetic_response_lost"))
+    result = client.post(f"{path}/send", headers=headers, json={
+        "confirm_send": True, "submission_sha256": preview["submission_sha256"],
+    })
+    assert result.status_code == 200 and result.json()["status"] == "CONFIRMATION_UNKNOWN"
+    with factory() as db:
+        app = db.scalars(select(TrackedApplication)).one()
+        app_id, version = app.id, app.version
+    detail = client.get(f"/api/v1/applications/{app_id}", headers=headers).json()
+    attempt, = detail["delivery"]["attempts"]
+    assert attempt["can_attest"] and attempt["proof_kind"] is None
+    route = f"/api/v1/applications/{app_id}/delivery/reconcile"
+    body = {"attempt_id": attempt["id"], "expected_version": version,
+            "applied_at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()}
+    assert client.post(route, headers={**headers, "origin": "https://other.test"}, json=body).status_code == 403
+    assert client.post(route, headers=headers, json={**body, "attempt_id": str(uuid4())}).status_code == 409
+    assert client.post(route, headers=headers, json={**body, "expected_version": version + 1}).status_code == 409
+    attested = client.post(route, headers=headers, json=body)
+    assert attested.status_code == 200 and attested.json()["status"] == "APPLIED"
+    assert client.post(route, headers=headers, json=body).status_code == 409
+    with factory() as db:
+        assert set(db.scalars(select(DeliveryAttempt.state))) == {"CONFIRMATION_UNKNOWN", "ATTESTED"}
+        assert db.scalars(select(DeliveryReceipt)).one().proof_kind == "CANDIDATE_ATTESTED"
+
+
+def test_legacy_ledger_backfill_preserves_transport_proof_and_blocks_ambiguous_claims(controlled_lever_plan, tmp_path):
+    client, factory, path, preview = controlled_lever_plan
+    plan_id = path.rsplit("/", 1)[-1]
+    with factory() as db:
+        engine = db.get_bind()
+        posting_id = db.scalars(select(JobPosting.id)).one()
+        app_id = db.scalars(select(TrackedApplication.id)).one()
+    config = Config("backend/alembic.ini")
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0027_source_identity")
+    with factory.begin() as db:
+        db.add(LeverDispatch(id=str(uuid4()), plan_id=plan_id, posting_id=posting_id, status="CLAIMED",
+                             submission_sha256=preview["submission_sha256"], resume_pdf_sha256=preview["resume_pdf_sha256"]))
+        db.add(GmailDispatch(id=str(uuid4()), plan_id=plan_id, posting_id=posting_id, status="ACCEPTED",
+                             recipient="receiver@example.test", subject="Synthetic legacy transport receipt",
+                             message_sha256="a" * 64, attachment_sha256="b" * 64, body_sha256="c" * 64,
+                             provider_message_id="legacy-transport-proof"))
+    for _ in range(2):
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+    with factory() as db:
+        assert set(db.scalars(select(DeliveryAttempt.state))) == {"CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED"}
+        assert len(set(db.scalars(select(DeliveryAttempt.intent_id)))) == 1
+        proof = db.scalars(select(DeliveryReceipt)).one()
+        assert proof.proof_kind == "TRANSPORT_ACCEPTED"
+        assert proof.proof_sha256 == sha256(b"legacy-transport-proof").hexdigest()
+        assert db.scalar(select(DeliveryActionGrant.attempt_id)) is None
+        assert db.get(TrackedApplication, app_id).applied_at is None
+    handoff = client.get(f"/api/v1/applications/{app_id}/handoff", headers=local_headers())
+    assert handoff.status_code == 200 and handoff.json()["handoff_plan_id"] is None
+    if engine.dialect.name == "postgresql":
+        from backend.app.services.data_backup import create_workspace_backup, execute_restore_drill
+
+        with engine.connect() as connection:
+            schema = connection.scalar(text("SELECT current_schema()"))
+        password = secrets.token_urlsafe(32)
+        archive = create_workspace_backup(database_name="jobpilot_test", source_schema=schema,
+                                          evidence_dir=tmp_path / "evidence", backup_root=tmp_path / "backup", passphrase=password)
+        report = execute_restore_drill(archive, passphrase=password)
+        assert report["database_restored"] and report["row_content_hashes_verified"]
+        assert report["referential_integrity_verified"] and report["drill_schema_cleaned"]

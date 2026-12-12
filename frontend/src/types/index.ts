@@ -205,8 +205,23 @@ export interface TrackedApplication {
   job?: JobPosting;
 }
 
+export interface DeliveryHistory {
+  related_hold: boolean;
+  attempts: Array<{
+    id: string;
+    channel: 'LEVER' | 'GMAIL' | 'BROWSER' | 'MANUAL' | 'SIMULATION';
+    state: 'RESERVED' | 'WRITE_INTENT' | 'CONFIRMATION_UNKNOWN' | 'TRANSPORT_ACCEPTED' | 'CONFIRMED'
+      | 'ATTESTED' | 'PROVEN_NOT_SENT' | 'SIMULATED';
+    created_at: string;
+    proof_kind?: 'PROVIDER_CONFIRMED' | 'TRANSPORT_ACCEPTED' | 'CANDIDATE_ATTESTED' | 'SIMULATION' | null;
+    proof_sha256?: string | null;
+    can_attest: boolean;
+  }>;
+}
+
 export interface TrackedApplicationDetail extends TrackedApplication {
   status_history: ApplicationHistory[];
+  delivery?: DeliveryHistory;
   submitted_resume_snapshot?: string | null;
   submitted_cover_letter_snapshot?: string | null;
 }
@@ -624,6 +639,7 @@ export interface PracticeSessionRecord {
 
 export interface ManualHandoffPacket {
   application_id: string;
+  delivery?: DeliveryHistory;
   application_version: number;
   handoff_plan_id?: string | null;
   gmail_dispatch_plan_id?: string | null;

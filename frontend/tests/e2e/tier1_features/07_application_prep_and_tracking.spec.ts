@@ -875,6 +875,34 @@ test.describe('Tier 1: Feature 41 - Full-Lifecycle Application Tracker', () => {
     expect(application.status_history).toEqual(history);
   });
 
+  test('Pipeline restores candidate-attested delivery history after reload', async ({ page, request }) => {
+    const title = `Delivery history fixture ${randomUUID()}`;
+    const job = await request.post('/api/v1/jobs/intake', { headers: LOOPBACK_AUTH_HEADERS, data: {
+      title, description: 'A locally controlled example for a historical application record.',
+    } });
+    await expect(job).toBeOK();
+    const tracked = await request.post('/api/v1/applications/track', { headers: LOOPBACK_AUTH_HEADERS, data: {
+      job_posting_id: (await job.json()).id,
+    } });
+    await expect(tracked).toBeOK();
+    const { id, version } = await tracked.json();
+    const confirmed = await request.post(`/api/v1/applications/${id}/confirm-submission`, {
+      headers: LOOPBACK_AUTH_HEADERS,
+      data: { applied_at: '2020-01-01T00:00:00Z', record_without_materials: true, expected_version: version },
+    });
+    await expect(confirmed).toBeOK();
+    expect((await confirmed.json()).delivery.attempts[0].proof_kind).toBe('CANDIDATE_ATTESTED');
+
+    await page.goto('/workbench');
+    await page.reload();
+    await page.locator('#nav-pipeline-btn').click();
+    const pipeline = page.locator('#pipeline-view');
+    await pipeline.getByRole('row').filter({ hasText: title }).getByRole('button', { name: 'Schedule', exact: true }).click();
+    const delivery = pipeline.getByRole('region', { name: 'Delivery history' });
+    await expect(delivery.getByText('Candidate recorded submission.', { exact: true })).toBeVisible();
+    await expect(delivery.getByText('Provider confirmed delivery.', { exact: true })).toHaveCount(0);
+  });
+
   test('T1.41.4: Transition application to INTERVIEWING and OFFER_RECEIVED; verify valid path', () => {
     const out = runPython(`
 from backend.app.domain.application_tracking import ApplicationStatus, VALID_TRANSITIONS
