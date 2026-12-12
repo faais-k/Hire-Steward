@@ -13,12 +13,12 @@ from backend.app.db.models import (
     CandidateProfile,
     CompensationPreference,
     CompensationPreferenceAudit,
-    JobSource,
     UserSettingsModel,
 )
 from backend.app.domain.user_settings import UserSettings
 from backend.app.main import create_app
 from backend.app.services import user_settings as settings_service
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
 def local_headers() -> dict[str, str]:
@@ -98,12 +98,7 @@ def test_user_settings_service_and_api() -> None:
 
 
 def test_source_registry_endpoints() -> None:
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    JobSource.__table__.create(engine)
+    engine = create_migrated_sqlite_engine()
     session_factory = sessionmaker(bind=engine)
 
     app = create_app(session_factory=session_factory)
