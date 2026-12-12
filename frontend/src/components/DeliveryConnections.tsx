@@ -61,6 +61,7 @@ export function DeliveryConnections() {
           <div key={row.provider} style={{ marginBottom: '16px' }}>
             <h3>{name} {row.ownership === 'EMPLOYER' ? 'employer submission' : 'application email'}</h3>
             <p className="state-desc" role="status">{stateLabels[row.state]}</p>
+            {row.provider === 'LEVER' && <p className="state-desc">An employer-issued credential must cover the exact site and posting. Review that scope in the submission preview.</p>}
             {row.state !== 'NOT_CONFIGURED' && (
               <button type="button" className="btn-secondary" disabled={loading || Boolean(pending)}
                 onClick={() => setPending(row)}>

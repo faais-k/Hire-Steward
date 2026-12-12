@@ -35,6 +35,7 @@ dist/
 # Frontend dependencies and generated bundles.
 node_modules/
 /frontend/dist/
+/extension/dist/
 /frontend/test-results/
 /frontend/playwright-report/
 /test-results/

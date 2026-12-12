@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
+import os
 import re
 from typing import Any
 from uuid import uuid4
@@ -104,6 +105,12 @@ def _fixture_workspace(session: Session) -> bool:
     schema_prefix = "(jobpilot_e2e|hire_steward_e2e)" if url.database == "jobpilot_e2e" else "jobpilot_test"
     return database == url.database and bool(
         re.fullmatch(rf"{schema_prefix}_[a-f0-9]{{32}}", schema or "")
+    )
+
+
+def _controlled_fixture(subscription: EmployerSubscription) -> bool:
+    return subscription.source_name == "lever" and subscription.employer_handle == os.getenv(
+        "HIRE_STEWARD_MANUAL_CONTROLLED_BOARD"
     )
 
 
@@ -215,7 +222,7 @@ def list_job_postings(
         if not include_filtered and targeting.get("targeting_status") == "FILTERED_OUT":
             continue
 
-        is_fixture = (sub.source_name in {"synthetic_fixtures", "fixture_source"} or "fixture" in (sub.source_name or "").lower()) if sub else False
+        is_fixture = bool(sub and ("fixture" in sub.source_name.lower() or _controlled_fixture(sub)))
         is_user_entered = (sub.source_name in {"manual_intake", "user_import"} or "manual" in (sub.source_name or "").lower()) if sub else False
         if is_fixture:
             has_fixtures = True
@@ -370,7 +377,8 @@ def get_job_detail(
         else {}
     )
     assessment = evaluate_job_posting_match(session, posting.id)
-    is_fixture = (sub.source_name in {"synthetic_fixtures", "fixture_source"} or "fixture" in (sub.source_name or "").lower()) if sub else False
+    is_fixture = bool(sub and ("fixture" in sub.source_name.lower() or _controlled_fixture(sub)))
+    controlled = bool(sub and _controlled_fixture(sub))
     is_user_entered = (sub.source_name in {"manual_intake", "user_import"} or "manual" in (sub.source_name or "").lower()) if sub else False
     if not sub:
         source_verification_status = "UNKNOWN"
@@ -420,8 +428,8 @@ def get_job_detail(
             "workplace_type": snapshot.workplace_type,
             "published_at": pub_iso,
             "publication_date_status": snapshot.publication_date_status,
-            "canonical_url": _visible_reference(snapshot.canonical_url),
-            "apply_url": _visible_reference(snapshot.apply_url),
+            "canonical_url": None if controlled else _visible_reference(snapshot.canonical_url),
+            "apply_url": None if controlled else _visible_reference(snapshot.apply_url),
             "is_reference_url_only": bool(snapshot.canonical_url and is_user_entered),
             "description_plain": snapshot.description_plain,
             "lists_json": snapshot.lists_json,

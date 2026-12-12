@@ -101,6 +101,28 @@ def test_default_off_and_once_per_local_day(factory):
         )) == 2
 
 
+@pytest.mark.parametrize("live", ["false", "true"])
+def test_stop_then_resume_can_queue_fresh_work_on_the_same_day(factory, monkeypatch, live):
+    from backend.app.services import local_campaign as campaign
+
+    monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", live)
+    with factory.begin() as session:
+        campaign.configure_campaign(session, expected_revision=1, enabled=True)
+        original, created = campaign.enqueue_campaign_scan(session)
+        assert created
+        campaign.configure_campaign(session, expected_revision=2, enabled=False)
+        campaign.configure_campaign(session, expected_revision=3, enabled=True)
+        resumed, created = campaign.enqueue_campaign_scan(session)
+        assert created and resumed.id != original.id
+        duplicate, created = campaign.enqueue_campaign_scan(session)
+        assert not created and duplicate.id == resumed.id
+        day = datetime.now(campaign.CAMPAIGN_TIMEZONE).date()
+        stored = campaign.enqueue_discovered_campaign_scan(session, 4, day)
+        assert stored is not None
+        assert campaign.enqueue_discovered_campaign_scan(session, 2, day) is None
+        assert campaign.enqueue_discovered_campaign_scan(session, 4, day).id == stored.id
+
+
 def test_live_campaign_polls_then_queues_the_local_scan(factory, monkeypatch):
     from backend.app.db.models import CampaignCandidate
     from backend.app.services import local_campaign as campaign

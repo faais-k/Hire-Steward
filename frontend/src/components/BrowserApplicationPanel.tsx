@@ -1,6 +1,7 @@
 import { useId, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { BrowserDelivery, BrowserReview } from '../types';
+import { ControlledExtensionHandoff } from './ControlledExtensionHandoff';
 
 export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled, onConfirmed }: {
   planId: string;
@@ -95,6 +96,7 @@ export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled
         <p>Cover letter PDF <code>{review.cover_letter_sha256}</code></p>
       </details>
       <p>{review.disclosure}</p>
+      <ControlledExtensionHandoff planId={planId} preview={review} />
       <label><input type="checkbox" checked={approved} onChange={event => setApproved(event.target.checked)} /> I approve submitting this form with the reviewed packet.</label>
       <button className="btn-primary" type="button" disabled={!approved || disabled || busy} onClick={() => void run('send')}>Send to employer test form</button>
     </div>}

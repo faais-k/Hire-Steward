@@ -538,6 +538,7 @@ export interface BrowserDelivery extends Omit<LeverDelivery, 'status'> {
 export type BrowserReview = { status: 'ACTION_NEEDED'; reason: string; action_url?: string } | {
   status: 'PREVIEW';
   review_token: string;
+  form_sha256: string;
   destination: string;
   employer: string;
   posting_id: string;

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api } from '../api/client';
 import type { CampaignCandidate, CampaignDraft, CampaignStatus } from '../types';
-import { GmailConnectionPanel } from '../components/GmailConnectionPanel';
 import { ManualHandoffModal } from '../components/ManualHandoffModal';
 
 type PacketValidation = NonNullable<CampaignStatus['packet_validation']>;
@@ -72,10 +71,12 @@ function dispatchStatus({ channel, status }: PacketValidation['dispatches'][numb
   }
 }
 
-export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onApplicationChanged }: {
+export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onOpenSources, onOpenSettings, onApplicationChanged }: {
   active: boolean;
   onOpenPreparation: (draft: CampaignDraft) => void;
   onOpenPipeline?: () => void;
+  onOpenSources?: () => void;
+  onOpenSettings?: () => void;
   onApplicationChanged?: () => void;
 }) {
   const [campaign, setCampaign] = useState<CampaignStatus>();
@@ -194,7 +195,10 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onApp
         {campaign?.automatic_packet_freeze && <p>Eligible new applications can arrive with a frozen packet ready for your review.</p>}
         {error && <p role="alert">{error}</p>}
         {notice && <p role="status">{notice}</p>}
+        {!campaign && busy && <p role="status">Loading local campaign…</p>}
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          {onOpenSources && <button type="button" className="btn-secondary" onClick={onOpenSources}>Configure sources</button>}
+          {onOpenSettings && <button type="button" className="btn-secondary" onClick={onOpenSettings}>Policy and delivery settings</button>}
           <button ref={refreshButton} type="button" className="btn-secondary" disabled={busy} onClick={() => { void perform(load); }}>Refresh results</button>
           {campaign && <>
             <button type="button" className="btn-primary" disabled={busy} onClick={toggle}>
@@ -302,7 +306,7 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onApp
         onDispatchSettled={refreshHandoffOutcome}
         onSubmissionConfirmed={refreshHandoffOutcome}
       />}
-      <GmailConnectionPanel active={active} />
+
     </main>
   );
 }

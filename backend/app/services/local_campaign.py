@@ -129,18 +129,28 @@ def enqueue_campaign_scan(
     if not campaign.enabled:
         raise CampaignError("CAMPAIGN_DISABLED")
     day = local_date or datetime.now(CAMPAIGN_TIMEZONE).date()
+    scan_key = _scan_key(session, day, campaign.revision)
     if is_live_discovery_enabled():
         return enqueue_task(
             session, "DISCOVERY_POLL", {"campaign_revision": campaign.revision, "campaign_day": day.isoformat()},
-            priority=80, idempotency_key=f"{SCAN_KEY_PREFIX}{day.isoformat()}", revive_existing=False,
+            priority=80, idempotency_key=scan_key, revive_existing=False,
         )
     return enqueue_task(
         session, TASK_TYPE,
         {"step": "DISCOVER", "revision": campaign.revision},
         priority=80,
-        idempotency_key=f"{SCAN_KEY_PREFIX}{day.isoformat()}",
+        idempotency_key=scan_key,
         revive_existing=False,
     )
+
+
+def _scan_key(session: Session, day: date, revision: int, *, stored: bool = False) -> str:
+    """Keep old work deduplicated while allowing a stopped revision to be replaced."""
+    legacy_key = f"{SCAN_KEY_PREFIX}{day.isoformat()}" + (":stored" if stored else "")
+    payload = session.scalar(select(BackgroundTask.payload_json).where(BackgroundTask.idempotency_key == legacy_key))
+    if payload is not None and payload.get("campaign_revision", payload.get("revision")) == revision:
+        return legacy_key
+    return f"{legacy_key}:r{revision}"
 
 
 def campaign_poll_is_current(session: Session, revision: object) -> bool:
@@ -161,7 +171,7 @@ def enqueue_discovered_campaign_scan(session: Session, revision: int, local_day:
         return None
     task, _ = enqueue_task(
         session, TASK_TYPE, {"step": "DISCOVER", "revision": revision}, priority=80,
-        idempotency_key=f"{SCAN_KEY_PREFIX}{local_day.isoformat()}:stored", revive_existing=False,
+        idempotency_key=_scan_key(session, local_day, revision, stored=True), revive_existing=False,
     )
     return task
 

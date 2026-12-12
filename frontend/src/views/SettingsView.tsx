@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { api } from '../api/client';
 import type { UserSettings } from '../types';
 import { DeliveryConnections } from '../components/DeliveryConnections';
+import { GmailConnectionPanel } from '../components/GmailConnectionPanel';
 
 const CANONICAL_ROLES = [
   'AI Engineer',
@@ -10,7 +11,7 @@ const CANONICAL_ROLES = [
   'Forward Deployed Engineer',
 ];
 
-export const SettingsView: React.FC = () => {
+export const SettingsView: React.FC<{ active?: boolean }> = ({ active = false }) => {
   // Existing 3 fields
   const [cooldownDays, setCooldownDays] = useState<number>(14);
   const [dailyCap, setDailyCap] = useState<number | null>(null);
@@ -643,6 +644,7 @@ export const SettingsView: React.FC = () => {
           </div>
         </form>}
         <DeliveryConnections />
+        {active && <GmailConnectionPanel active />}
       </div>
     </main>
   );

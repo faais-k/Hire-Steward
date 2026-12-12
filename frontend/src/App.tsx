@@ -325,7 +325,8 @@ export const App: React.FC = () => {
           }} onOpenPipeline={() => {
             setCurrentView('pipeline');
             void loadApplications();
-          }} onApplicationChanged={loadApplications} />
+          }} onOpenSources={() => setCurrentView('sources')} onOpenSettings={() => setCurrentView('settings')}
+            onApplicationChanged={loadApplications} />
         </WorkspaceView>
 
         <WorkspaceView active={currentView === 'profile'}>
@@ -354,7 +355,7 @@ export const App: React.FC = () => {
 
         {/* View 10: Settings & Policy */}
         <WorkspaceView active={currentView === 'settings'}>
-          <SettingsView />
+          <SettingsView active={currentView === 'settings'} />
         </WorkspaceView>
 
         {/* View 11: Export & Import */}

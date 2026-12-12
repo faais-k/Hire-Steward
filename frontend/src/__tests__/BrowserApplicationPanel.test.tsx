@@ -12,7 +12,7 @@ it('requires exact form approval and distinguishes a queued request from a recei
   const queued = { id: 'claim', plan_id: 'packet', task_id: 'task', status: 'QUEUED' as const,
     provider_application_id: null, receipt_sha256: null, error_code: null };
   vi.mocked(api.getBrowserDelivery).mockResolvedValueOnce({ configured: true, delivery: null });
-  vi.mocked(api.reviewBrowserApplication).mockResolvedValue({ status: 'PREVIEW', review_token: 'exact-review',
+  vi.mocked(api.reviewBrowserApplication).mockResolvedValue({ status: 'PREVIEW', review_token: 'exact-review', form_sha256: 'a'.repeat(64),
     destination: 'http://127.0.0.1:51234/apply', employer: 'Test employer', posting_id: 'posting', disclosure: 'Synthetic test use.',
     fields: [{ name: 'name', label: 'Applicant', source: 'Candidate profile' }],
     name: 'Synthetic Applicant', email: 'applicant@example.test', resume_sha256: '1'.repeat(64), cover_letter_sha256: '2'.repeat(64) });
@@ -47,7 +47,7 @@ it('opens only the supplied assistance link and requires a new form approval aft
   expect(link).toHaveAttribute('href', 'http://127.0.0.1:51234/apply?step=assistance');
   expect(link).toHaveAttribute('rel', 'noopener noreferrer');
   expect(screen.queryByRole('button', { name: 'Send to employer test form' })).not.toBeInTheDocument();
-  vi.mocked(api.reviewBrowserApplication).mockResolvedValueOnce({ status: 'PREVIEW', review_token: 'fresh-review',
+  vi.mocked(api.reviewBrowserApplication).mockResolvedValueOnce({ status: 'PREVIEW', review_token: 'fresh-review', form_sha256: 'b'.repeat(64),
     destination: 'http://127.0.0.1:51234/apply', employer: 'Test employer', posting_id: 'posting', disclosure: 'Updated test use.',
     fields: [], name: 'Synthetic Applicant', email: 'applicant@example.test', resume_sha256: '1'.repeat(64), cover_letter_sha256: '2'.repeat(64) });
   fireEvent.click(screen.getByRole('button', { name: 'Reinspect employer draft' }));

@@ -62,6 +62,7 @@ export function GmailConnectionPanel({ active }: { active: boolean }) {
         ? 'Application email requires a verified recipient and a separate message confirmation.'
         : 'Google consent connects the local app. The operator can enable application email separately.'}</p>
       <p role="status">{connection ? LABELS[connection.state] : 'Checking connection status…'}</p>
+      {connection?.state === 'not_configured' && <p className="state-desc">Configure a Google OAuth desktop client in the operator’s private settings, then restart the workspace. Review and approve an exact recipient and message before sending.</p>}
       {error && <p role="alert">{error}</p>}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => { void perform(refresh); }}>Refresh Gmail status</button>
