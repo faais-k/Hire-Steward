@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.orm import Session
 
@@ -39,6 +39,31 @@ class BrowserActionNeeded(BaseModel):
     status: Literal["ACTION_NEEDED"]
     reason: str
     action_url: str | None = None
+
+
+class ChromePreviewAnswer(BaseModel):
+    question: str
+    answer: str
+    category: str
+
+
+class ChromePreview(BaseModel):
+    status: Literal["CHROME_PREVIEW"]
+    destination: str
+    employer: str
+    posting_id: str
+    name: str
+    email: str
+    packet_fingerprint: str
+    expires_at_ms: int
+    resume_sha256: str
+    cover_letter_sha256: str
+    approved_answers: list[ChromePreviewAnswer] = Field(default_factory=list)
+
+
+class ChromeAssistanceRequest(StrictRequest):
+    confirm_disclosure: ExplicitConfirmation
+    include_approved_answers: StrictBool = False
 
 
 class BrowserConfirm(StrictRequest):
@@ -92,10 +117,20 @@ _ERRORS = {
 }
 
 
-@router.post("/{plan_id}/review", response_model=BrowserReview | BrowserActionNeeded, response_model_exclude_none=True, responses=_ERRORS)
-def review(plan_id: str, response: Response, session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin)):
+@router.post("/{plan_id}/review", response_model=BrowserReview | BrowserActionNeeded | ChromePreview,
+             response_model_exclude_none=True, responses=_ERRORS)
+def review(plan_id: str, response: Response, payload: ChromeAssistanceRequest | None = Body(default=None),
+           session: Session = Depends(get_session),
+           _guard: None = Depends(require_local_same_origin), mode: Literal["managed", "chrome"] = "managed"):
     response.headers["Cache-Control"] = "no-store"
     try:
+        if mode == "chrome":
+            if payload is None:
+                raise service.BrowserDispatchError("CHROME_CONTACT_DISCLOSURE_REQUIRED", 422)
+            return service.review_chrome_assistance(
+                session, plan_id, confirm_disclosure=payload.confirm_disclosure,
+                include_approved_answers=payload.include_approved_answers,
+            )
         return service.review(session, plan_id)
     except service.BrowserDispatchError as exc:
         raise HTTPException(status_code=exc.http_status, detail=exc.code) from None

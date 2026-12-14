@@ -1,0 +1,214 @@
+# Candidate-first application channels — continuation acceptance
+
+**Date:** 2026-12-13
+**Verdict:** **NOT READY — SPECIFIC FUNCTIONAL GAPS** for daily real-world automatic application. Candidate-controlled official-site handoff remains available.
+**Branch / HEAD:** `codex/real-world-primary` / `ec21563a334e4c6d949f5361045a55a3ca61c52b`
+**Latest source fingerprint:** `2d77e981571b918d35dba7938933a193fb757858971d423dcac45193ef13920b` (725 runtime, test and build paths; excludes documentation). Manifest: `test-results/autonomy-source.sha256`.
+**Git state:** candidate work was uncommitted when the initial report was written; this continuation is staged locally for exact review. No publication or external action occurred.
+
+## Preservation
+
+The pre-change working-tree snapshot is `test-results/candidate-execution-checkpoint-20261213-182300/`. Its recorded status, HEAD, worktree inventory, and SHA-256 file manifest remain present. The 116 copied source/document files were hash-checked during this continuation. No database migration was added; the inspected Alembic head is `0035_greenhouse_question_reviews`. No owner database, evidence store, Fieldwork installation, private credential, or personal browser profile was intentionally changed. Candidate Chrome experiments used uniquely named ignored test profiles; the exact test Chrome process was closed and its CDP port was observed closed. No external job page, mailbox, or application destination was accessed.
+
+## What changed in this continuation
+
+1. Candidate extension review now requires an explicit disclosure confirmation in the backend request. Missing or false confirmation is rejected; the audit event records only released field names and non-PII scope metadata.
+2. Candidate extension pairing and its UI now use the Manual workspace's actual default origin, `http://127.0.0.1:8797/` (the Controlled test workspace remains on 8796).
+3. Rebuilt the unpacked extension package after the origin update. A command-line Chrome extension-load attempt did not register an extension worker, so actual installation through `chrome://extensions` remains unverified.
+
+These changes do not authorize a submission, provide a general ATS adapter, or add a standing authorization UI.
+
+## December 14 recovery delta — dynamic workbench origin
+
+The earlier pairing path hardcoded the default Manual and Controlled ports, so a valid launcher configured with `-Port 18797` could not pair. Pairing now derives the origin from the active tab when the user opens the extension popup, accepts only HTTP `127.0.0.1` workbench URLs on configured nonprivileged ports, and binds the one-time nonce to that exact origin. The worker rejects another local port, a remote destination, a subframe, invalid path/query, expired nonce, or origin mismatch. The workbench accepts loopback origins using the same port range and still relies on the backend same-origin guard. This fixes custom-port pairing without broadening destination permissions or adding external host access.
+
+Changed since `test-results/candidate-origin-checkpoint-20261214/`:
+
+```text
+extension/worker.js
+extension/popup.js
+frontend/src/components/ControlledExtensionHandoff.tsx
+frontend/tests/chrome-contact.node.mjs
+docs/codex-execution/OWNER_MANUAL_E2E_PLAYBOOK.md
+docs/codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md
+docs/memory.md
+```
+
+Focused Node/Playwright extension contracts: **4 passed**, including custom port `18797`, rejection of the old `8797` origin when not paired, non-loopback rejection, one-use pairing, form drift, and no network POST. TypeScript passed. Frontend production build passed (71 modules). The unpacked extension rebuilt and its six files matched the source. No actual Chrome extension UI installation was completed; no external site was visited.
+
+## Channel acceptance
+
+| Channel | Status | Observed behavior and limit |
+|---|---|---|
+| Managed browser | `IMPLEMENTED_BUT_NOT_LIVE_VERIFIED` | The actual Playwright executor and local synthetic employer path remain tested. Candidate external execution is constrained to an operator-configured, exact, expiring `hosted-static-v1` form contract; it is a fixed HTML contract, not general Greenhouse/Lever/Ashby support. Campaign inspection is read-only. No live employer form was authorized or exercised. |
+| Chrome extension | `IMPLEMENTED_BUT_NOT_LIVE_VERIFIED` | The candidate-assisted contract is limited to an exact permitted Lever application URL and name/email fields. It checks the form identity/fingerprint, binds pairing to the current exact loopback workbench origin (including configured ports), previews before filling, and does not attach documents or submit. Attachments and final submission remain user actions. JS contract tests pass; package installation in Chrome's extension UI was not verified. |
+| Gmail drafts | `IMPLEMENTED_BUT_NOT_LIVE_VERIFIED` | Existing draft logic and UI/contract regressions passed. No Gmail OAuth session or mailbox was accessed, no hosted draft was created, and live attachment integrity/provider ID recovery was not exercised. Candidate Manual mode keeps credentialed sends disabled. |
+| Campaign | `IMPLEMENTED_BUT_NOT_LIVE_VERIFIED` | Durable campaign work can queue read-only form inspection after exact packet review. It does not autonomously submit through managed browser or Chrome and has no unified standing grant across these channels. |
+
+The channel router displays a reasoned candidate route and will use manual handoff when the exact channel contract is unavailable. A matching score or model tool request does not grant external permission. Exact packet review, source identity, consent and current policy checks remain in the route. The consent API correction specifically prevents a same-origin caller from retrieving reviewed contact fields through the Chrome path without the explicit confirmation.
+
+## Verification recorded for this candidate
+
+All checks below ran locally against the uncommitted candidate. They are focused checks, not a full regression or hosted CI claim.
+
+| Command / check | Result |
+|---|---|
+| `uv run --offline --locked --no-env-file pytest -m 'not postgres' -q backend/tests/integration/test_lever_dispatch_workflow.py` | 41 passed, 47 deselected; run preceded the final consent delta. |
+| Focused `test_candidate_first_routes_require_witness` | 1 passed; verifies missing/false consent denial and true confirmation acceptance. |
+| Focused `test_campaign_form_inspection_is_durable_and_cannot_submit` | 1 passed; read-only durable inspection contract. |
+| Backend Gmail, campaign, preparation and API contract modules | 166 passed, 1 deselected. |
+| `node --test --test-concurrency=1 tests/browser-executor.node.mjs tests/chrome-contact.node.mjs` | 4 passed. This includes the isolated local synthetic receiver and extension script contract; not live employer compatibility. |
+| `npm run typecheck` | Passed. |
+| `npm test` | 24 test files, 125 tests passed. |
+| `npm run build` | Passed; Vite built 71 modules. |
+| Python `compileall` for `backend/app backend/migrations` | Passed. |
+| `uv lock --check` | Passed. |
+| Alembic head inspection | `0035_greenhouse_question_reviews`. No migration was applied. |
+| `node scripts/build-extension.mjs` | Passed; unpacked package rebuilt. |
+| `git diff --check` | Passed; line-ending warnings only. |
+
+The hidden Chrome command-line load did not produce an extension target or service worker. Its exact disposable process was closed. This does not establish successful manual extension installation. Full Python regression, PostgreSQL, Redis, hosted CI, Gmail OAuth and external form tests were not run on this candidate.
+
+## Exact continuation file delta
+
+The following 37 application, test, guide and build files were changed since the continuation checkpoint; this report and the appended memory entry bring the continuation delta to 39 paths. Earlier uncommitted candidate work remains preserved and is not represented as newly changed here.
+
+```text
+backend/app/adapters/candidate_handoff.py
+backend/app/api/routes/application_tracking.py
+backend/app/api/routes/browser_dispatch.py
+backend/app/api/routes/local_campaign.py
+backend/app/services/application_form_permissions.py
+backend/app/services/application_router.py
+backend/app/services/background_worker.py
+backend/app/services/browser_dispatch.py
+backend/app/services/gmail_dispatch.py
+backend/app/services/job_discovery.py
+backend/app/services/local_campaign.py
+backend/app/services/simulation_service.py
+backend/app/services/standing_lever.py
+backend/manual_e2e/__main__.py
+backend/tests/integration/test_lever_dispatch_workflow.py
+docs/codex-execution/CANDIDATE_INTELLIGENCE_ACCEPTANCE.md
+docs/codex-execution/LIVE_AUTONOMY_ACCEPTANCE.md
+docs/codex-execution/LIVE_PRODUCT_ACCEPTANCE.md
+docs/codex-execution/OWNER_MANUAL_E2E_PLAYBOOK.md
+docs/codex-execution/STANDING_AUTONOMY_ACCEPTANCE.md
+extension/lever-contact.js
+extension/manifest.json
+extension/popup.html
+extension/popup.js
+extension/worker.js
+frontend/server/browser-executor.mjs
+frontend/src/api/client.ts
+frontend/src/components/ApplicationChannel.tsx
+frontend/src/components/BrowserApplicationPanel.tsx
+frontend/src/components/ControlledExtensionHandoff.tsx
+frontend/src/components/GmailDraftPanel.tsx
+frontend/src/components/ManualHandoffModal.tsx
+frontend/src/types/index.ts
+frontend/src/views/AutopilotView.tsx
+frontend/tests/chrome-contact.node.mjs
+scripts/build-extension.mjs
+start-manual-e2e.ps1
+```
+
+Additionally created this acceptance report and appended the corresponding milestone note to `docs/memory.md`. `extension/dist/` is an ignored generated build output, not a tracked publication candidate. No files were staged or committed.
+
+## Blockers and next use
+
+Daily autonomous real applications are not ready because (1) there is no authorized, live employer form contract tested here; (2) managed browser is limited to a fixed static form; (3) the extension only fills two contact fields and cannot attach or submit; (4) browser form permission is operator-supplied short-lived environment configuration, not a user-facing durable grant; (5) campaign browser work is read-only; and (6) Gmail OAuth and a real draft remain unverified. These are functional and external-authorization gaps, not passing gates.
+
+Normal isolated candidate workspace launch (from the primary checkout; not executed during this acceptance):
+
+```powershell
+./start-manual-e2e.ps1 -Mode Manual -Workspace owner-candidate-primary
+```
+
+For first use, open `http://127.0.0.1:8797/`, verify candidate profile facts and resume evidence, set accurate job preferences, enable only reviewed public job boards, find a real posting, inspect its provenance and match blockers, prepare and review the exact packet, then use the official employer page for candidate-controlled completion. The extension can assist only on an exactly permitted Lever form and only with name/email; select documents and submit yourself. Record the actual outcome in Applications as candidate attestation when appropriate. Gmail drafting requires the separately configured OAuth client and owner approval before mailbox access. Do not interpret a draft, filled field, click, or local synthetic receipt as employer confirmation.
+
+**No full live acceptance claim:** no real employer application, Gmail operation, paid inference, or hosted CI run occurred. No commit or push occurred.
+
+## Final recovery verification — December 14, 2026
+
+This addendum supersedes the earlier verification summary where the tree has since changed. The candidate remains uncommitted on `codex/real-world-primary` at `ec21563a334e4c6d949f5361045a55a3ca61c52b`. The latest runtime/test source fingerprint is `bda5b63efd5cfc212b7ef8063298c9d8dbb2274d546c465c226d03fca928d231` over 726 included files; the hash is recorded at `test-results/candidate-first-channel-source.sha256`. The actual Alembic head is `0036_unicode_job_lexemes`.
+
+### Defect found and corrected
+
+The disposable PostgreSQL 18 integration run exposed one real defect under a `C` locale: the job-lexeme function stripped the Unicode `ß` in `Straße`, causing a case-insensitive employer search to miss the stored employer. The forward-only `0036_unicode_job_lexemes` migration now delegates tokenization to PostgreSQL's `simple` text-search configuration after lowercasing, and rebuilds both function-backed indexes. Downgrade restores the prior function and rebuilds those indexes. The exact `STRAßE` regression case passed after upgrade; the full PostgreSQL suite then passed. No historical migration was rewritten, and no owner database was migrated.
+
+### Final local checks
+
+| Check | Result |
+|---|---|
+| Full offline Windows Python selection: `uv run --offline --locked --no-env-file pytest -m 'not postgres' -q -rs --durations=20` | **1,792 passed, 3 skipped, 151 PostgreSQL tests deselected, 0 failures; 239.68 seconds.** Skips are the two real-Redis cases without `JOBPILOT_TEST_REDIS_URL` and one POSIX permission-bit test. |
+| Full PostgreSQL selection: `uv run --offline --locked --no-env-file pytest -m postgres -q -rs --durations=20` | **143 passed, 8 skipped, 1,795 non-PostgreSQL tests deselected, 0 failures; 888.15 seconds.** The skips require Redis or independent native PostgreSQL connection/schema support unavailable to this run. |
+| PostgreSQL Unicode search regression | **Passed** on the isolated PostgreSQL 18 cluster after migration 0036. |
+| Full Chromium run before correcting a stale UI assertion | **576 passed, 1 failed.** The failure expected internal enum `OFFLINE_MOCK`, while the UI intentionally displays “Deterministic local drafting.” |
+| Affected Chromium spec after aligning the assertion with the candidate-facing label | **6 passed.** This verifies the corrected dashboard assertion and its five surrounding AI/budget cases. The entire Chromium suite was not rerun after this test-only correction, so the full Chromium gate is not represented as a post-correction pass. |
+| Vitest | **24 files, 125 tests passed.** |
+| TypeScript check and production build | **Passed; Vite built 71 modules.** |
+| Browser-executor and Chrome-assistance Node contracts | **6 passed**, including local synthetic receipt, multi-step synthetic flow, custom-port pairing, origin rejection, and disclosure/form-drift checks. |
+| Unpacked extension build | **Passed; all six generated files hash-match their inputs.** |
+| Python compilation, `uv lock --check`, Alembic graph | **Passed; head is `0036_unicode_job_lexemes`.** |
+
+One unprivileged attempt to repeat the offline suite failed because Windows denied access to an isolated `%TEMP%` test directory (`WinError 5`); the suite passed when rerun with permission to use its disposable temp area. A similarly sandbox-restricted frontend invocation failed to spawn esbuild; the authorized local Vitest and production build completed successfully after allowing the local subprocess. These were execution-environment restrictions, not test failures in the accepted run.
+
+### Remaining gates and verdict
+
+The acceptance candidate is **not ready for daily autonomous real-world applications**. Managed browser support remains an operator-configured static form contract, not a live employer adapter. The extension remains limited to the explicitly supported contact-field form contract; document attachment and final submission are manual, and installation through Chrome's extension UI is unverified. Browser permission is not yet a candidate-facing durable grant UI. Campaign browser inspection is read-only and does not autonomously submit. Gmail code/contracts are locally tested, but no OAuth mailbox was accessed and no hosted draft was created. No permitted real employer form was inspected or submitted. Redis recovery remains unverified because Docker Desktop's Linux engine was unavailable and WSL enumeration returned access denied; Redis-dependent tests remain honestly skipped. No hosted CI run, paid inference, mailbox action, external page access, or employer-facing action occurred.
+
+No commit, push, merge, release, or deployment occurred. The checkpoints and pre-change file hashes remain preserved. The most direct next work is to finish the candidate-facing permission and per-job intervention workflows, then verify Chrome installation and form assistance against an explicitly permitted employer test destination; Gmail live acceptance separately requires owner-approved OAuth and a test mailbox. Until then, use manual handoff and do not interpret the synthetic employer receipt as a real application.
+
+## Candidate-first channel continuation — December 14, 2026
+
+This continuation supersedes the earlier extension-installation and Chrome-assistance statements where they conflict. It records a local Chrome UI installation and the latest source/test results. It does not claim external employer compatibility.
+
+### Chrome extension installation and behavior
+
+The unpacked extension was installed and enabled through Chrome's `chrome://extensions` UI in the explicitly isolated profile `test-results/chrome-extension-ui-dc24e6a97aca429896d9c420c8cc8ab6` (Chrome 159.0.8154.59). The displayed extension was Hire-Steward Assistant 0.2.0, ID `pcpfoodbdliofifmjekaejalffmhmomo`. The owner profile was not used. This verifies local package loading only; no employer page was opened.
+
+The exact Lever apply-page helper was corrected to derive labels without contaminating them with select option text and to distinguish an unselected control's default value from a user-entered value. It inspects the form, proposes approved exact-label answers, rejects sensitive disclosure, identifies unanswered required/file fields, and detects schema/value drift. It does not navigate, upload, submit, or persist unknown fields as Needs Action. Resume and cover-letter selection remains a candidate action.
+
+### Latest focused and regression evidence
+
+These checks ran against the current local source tree at `ec21563a334e4c6d949f5361045a55a3ca61c52b` plus candidate changes. The source fingerprint was computed over the sorted SHA-256 manifest for tracked and non-ignored files under `backend`, `frontend`, `extension`, plus `scripts/build-extension.mjs`, `pyproject.toml`, `uv.lock`, and `start-manual-e2e.ps1`; documentation is excluded. The manifest has 725 paths and SHA-256 `2d77e981571b918d35dba7938933a193fb757858971d423dcac45193ef13920b`. It is not a commit SHA; the subsequent commit tree is the final source identity.
+
+| Check | Result |
+|---|---|
+| `node.exe --test --test-concurrency=1 tests/browser-executor.node.mjs tests/chrome-contact.node.mjs` from `frontend/` | **6 passed, 0 failed.** Includes synthetic browser protocol and extension DOM-contract cases; not a real employer test. |
+| `uv run --offline --locked --no-env-file pytest backend/tests/integration/test_lever_dispatch_workflow.py -k 'chrome_assistance_releases or candidate_first_routes' -q` | **2 passed, 1 PostgreSQL parameter skipped** without the test database URL. |
+| Focused PostgreSQL candidate route test with isolated `jobpilot_test` on loopback port 55768 | **1 passed, 88 deselected.** |
+| `uv run --offline --locked --no-env-file pytest -m 'not postgres' -q -rs --durations=20` | **1,793 passed, 3 skipped, 151 PostgreSQL deselected, 0 failed; 229.92 seconds.** Skips: 2 Redis integration tests without `JOBPILOT_TEST_REDIS_URL`, 1 POSIX-only permission test. |
+| `npm run typecheck` | Passed. |
+| `npm test -- --run` | **24 test files, 125 tests passed.** |
+| `npm run build` | Passed; Vite built 71 modules. |
+| Full `npm run test:e2e` using the disposable PostgreSQL E2E database on loopback port 55768 | **577 passed, 0 failed.** Migrations through `0036_unicode_job_lexemes`. |
+| `node.exe scripts/build-extension.mjs` | Passed; unpacked extension built. |
+| Python compile, `uv lock --check`, `git diff --check` | Passed. `git diff --check` emitted line-ending normalization warnings only. |
+
+The isolated PostgreSQL cluster was stopped cleanly after verification. No owner database was used or changed. Redis was not run because no safe Redis test endpoint was available. The full PostgreSQL pytest matrix was not rerun after the latest local extension changes; only the focused PostgreSQL case above was run.
+
+### Channel acceptance matrix
+
+| Journey | Implemented behavior | Automated evidence | External/live evidence | Status |
+|---|---|---|---|---|
+| Chrome assistance | Exact Lever apply URL inspection, current form preview, safe candidate-invoked text/control filling, approved-answer filtering, drift detection, manual attachment and final action | Node DOM-contract tests; extension build; Chrome UI install in isolated profile | No permitted employer form was opened; no external data disclosed | **IMPLEMENTED_BUT_NOT_LIVE_VERIFIED** |
+| Managed browser | Existing `hosted-static-v1` synthetic browser flow; durable backend authorization and packet checks remain in place | Browser Node tests and full Chromium suite | No real employer adapter or authorized hosted form tested | **SIMULATED_ONLY** for form compatibility |
+| Gmail | OAuth and Gmail-hosted draft implementation/contracts remain wired for reviewed packet and Needs Action | Gmail contract/unit/Vitest coverage in local regression results | No mailbox OAuth, hosted draft, or recipient was authorized/accessed | **BLOCKED_BY_CREDENTIALS_OR_EXTERNAL_POLICY** for live operation |
+| Auto Apply | Existing durable campaign, matching, packet preparation and channel-selection code remains available; this continuation adds candidate Chrome preview/disclosure | Full offline Python, Vitest, and Chromium regressions above | Campaign did not perform external submission; browser action still requires operator environment permission and exact-packet gates | **IMPLEMENTED_BUT_NOT_LIVE_VERIFIED**; unattended external application is not ready |
+
+### Remaining user-flow gaps
+
+1. The extension supports only the exact Lever apply URL contract, not a verified live employer family. No Greenhouse/Ashby or generic employer compatibility is claimed.
+2. Unknown questions are displayed as unresolved by the extension but are not yet durably written into the shared Needs Action queue from that path.
+3. Extension attachment is a manual file-selection handoff; the extension does not claim upload completion.
+4. The managed Playwright executor remains limited to `hosted-static-v1`, a controlled static form. A reusable runtime employer adapter, multi-step upload flow, and hosted compatibility are not implemented.
+5. Candidate-facing persistent browser permissions are not complete. The backend still requires exact operator environment permission configuration; extension disclosure requires candidate confirmation but does not grant submission authority.
+6. The campaign does not automatically submit through managed browser or extension. It must continue to use safe handoff/Needs Action.
+7. Gmail live acceptance needs an owner-approved OAuth client, a designated test mailbox and recipient, and explicit authorization to create one draft with the reviewed resume/cover letter. Sending remains disabled.
+8. Redis recovery remains not run in this environment.
+
+**Verdict: NOT READY — SPECIFIC FUNCTIONAL GAPS.** Chrome packaging and isolated-profile installation are verified. Genuine employer form compatibility, managed-browser external integration, Gmail-hosted draft, durable unresolved-question resume, and campaign-to-authorized-submission journeys are not demonstrated. Do not use this candidate for unattended applications; use official-site manual completion and record candidate attestation accurately.
+
+No external job site was opened, no employer application was submitted, no email was drafted or sent, and no paid inference occurred.

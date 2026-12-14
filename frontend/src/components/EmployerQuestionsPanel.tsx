@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { api } from '../api/client';
 import type { EmployerApplicationQuestions } from '../types';
 
@@ -15,7 +15,16 @@ export function EmployerQuestionsPanel({ postingId }: { postingId: string }) {
   const [result, setResult] = useState<EmployerApplicationQuestions>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [pending, setPending] = useState<Record<string, string>>({});
   const headingId = useId();
+
+  useEffect(() => {
+    let active = true;
+    void api.getGreenhouseQuestionReview(postingId).then(saved => {
+      if (active) setResult(previous => previous ?? saved);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [postingId]);
 
   const load = async () => {
     setBusy(true);
@@ -23,6 +32,7 @@ export function EmployerQuestionsPanel({ postingId }: { postingId: string }) {
     setResult(undefined);
     try {
       setResult(await api.loadGreenhouseApplicationQuestions(postingId));
+      setPending({});
     } catch (failure) {
       const code = failure instanceof Error ? failure.message : '';
       setError(SOURCE_ERRORS[code] ?? 'Could not verify the employer’s current form. Review it during manual handoff.');
@@ -30,6 +40,22 @@ export function EmployerQuestionsPanel({ postingId }: { postingId: string }) {
       setBusy(false);
     }
   };
+
+  async function save(index: number) {
+    if (!result?.form_sha256 || !result.revision) return;
+    setBusy(true);
+    setError('');
+    try {
+      setResult(await api.saveGreenhouseQuestion(postingId, {
+        form_sha256: result.form_sha256, revision: result.revision, index,
+        answer: pending[index] ?? result.answers?.[index] ?? '',
+      }));
+    } catch {
+      setError('That answer could not be saved. Load the current employer form before resuming review.');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
     <section aria-labelledby={headingId} style={{ marginTop: '16px' }}>
@@ -42,6 +68,9 @@ export function EmployerQuestionsPanel({ postingId }: { postingId: string }) {
       {result && (
         <div>
           <p role="status">Observed {new Date(result.observed_at).toLocaleString()}. {result.review_required ? 'Review required.' : 'No questions flagged for review.'}</p>
+          {result.status === 'STALE' && <p role="status">Load the current employer form to resume saved question review.</p>}
+          {result.status === 'NEEDS_ACTION' && <p role="status">Needs Action · Check the remaining questions and employer terms.</p>}
+          {result.status === 'READY_FOR_HANDOFF' && <p role="status">Ready to review on the official site. Submit there yourself.</p>}
           {result.data_consent_review_required && <p>Review the employer’s data consent terms separately.</p>}
           {result.questions.length === 0 && <p>The employer returned no application questions.</p>}
           <ul>
@@ -50,6 +79,20 @@ export function EmployerQuestionsPanel({ postingId }: { postingId: string }) {
                 <strong>{question.label}</strong>{question.required ? ' · Required' : ' · Optional'}
                 {question.review_required && ' · Review before sharing'}
                 {question.fields.map(field => field.options.length > 0 && <p key={field.name}>{field.options.join(', ')}</p>)}
+                {result.writable_questions?.includes(index) && (
+                  <div>
+                    <label htmlFor={`${headingId}-${index}`}>Your answer for this posting</label>
+                    <textarea
+                      id={`${headingId}-${index}`} className="form-input" maxLength={2000} disabled={busy}
+                      value={pending[index] ?? result.answers?.[index] ?? ''}
+                      onChange={event => setPending(previous => ({ ...previous, [index]: event.target.value }))}
+                    />
+                    <button type="button" className="btn-secondary" disabled={busy} onClick={() => void save(index)}>
+                      Save answer locally
+                    </button>
+                    {result.answers?.[index] && <span> · Saved for this posting</span>}
+                  </div>
+                )}
               </li>
             ))}
           </ul>

@@ -5,11 +5,13 @@ import { DocumentFactForm } from '../components/DocumentFactForm';
 import { BulkEvidenceReview } from '../components/BulkEvidenceReview';
 import { GitHubEvidencePanel, GitHubSourceLink } from '../components/GitHubEvidencePanel';
 import { EvidenceImportPanel, evidenceSourceLabels } from '../components/EvidenceImportPanel';
+import { EvidenceSourcesPanel } from '../components/EvidenceSourcesPanel';
 import type { EvidenceVersionReference } from '../components/EvidenceImportPanel';
 import './EvidenceView.css';
 
 interface EvidenceViewProps {
   onFactsUpdated: (count: number, verifiedCount: number) => void;
+  active?: boolean;
 }
 
 function factText(fact: CandidateFact): string {
@@ -17,10 +19,12 @@ function factText(fact: CandidateFact): string {
   return typeof value === 'string' && value.trim() ? value : JSON.stringify(fact.value);
 }
 
-export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) => {
+export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated, active = false }) => {
   const [facts, setFacts] = useState<CandidateFact[]>([]);
   const [documents, setDocuments] = useState<EvidenceDocument[]>([]);
   const [documentsLoading, setDocumentsLoading] = useState(true);
+  const [knowledgeBusy, setKnowledgeBusy] = useState(false);
+  const [knowledgeResult, setKnowledgeResult] = useState<{ message: string; failed: boolean }>();
   const [documentsError, setDocumentsError] = useState('');
   const [versions, setVersions] = useState<EvidenceDocumentVersion[]>([]);
   const [selectedVersion, setSelectedVersion] = useState('');
@@ -37,6 +41,29 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
   const [busy, setBusy] = useState<string | null>(null);
   const activeVersion = versions.find((item) => item.document_version_id === selectedVersion);
   const original = activeVersion ?? preview;
+
+  const downloadKnowledge = async () => {
+    setKnowledgeBusy(true);
+    setKnowledgeResult(undefined);
+    try {
+      const snapshot = await api.getCandidateKnowledge();
+      const data = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `candidate-knowledge-${snapshot.version_sha256.slice(0, 12)}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      setKnowledgeResult({
+        message: `Exported ${snapshot.verified_facts.length} verified facts. ${snapshot.facts_to_review.length} items need review.`,
+        failed: false,
+      });
+    } catch {
+      setKnowledgeResult({ message: 'Could not rebuild the knowledge file. Try again when the workspace is ready.', failed: true });
+    } finally {
+      setKnowledgeBusy(false);
+    }
+  };
 
   const loadFacts = async () => {
     setLoading(true);
@@ -162,11 +189,19 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
           <div>
             <h2 className="section-title">Evidence Library &amp; Document Ingestion</h2>
             <div className="state-desc">
-              Open a saved document or upload a PDF, DOCX, Markdown, text, CSV, or XLSX file. Select a passage to add a fact for review.
+              Upload a PDF, DOCX, LaTeX, Markdown, text, CSV, or XLSX file. Select a saved passage to add a fact for review.
             </div>
           </div>
         </div>
 
+        <section className="evidence-import-review" aria-label="Candidate knowledge">
+          <button className="btn-secondary" type="button" disabled={knowledgeBusy} onClick={() => { void downloadKnowledge(); }}>
+            {knowledgeBusy ? 'Building knowledge file…' : 'Download current knowledge'}
+          </button>
+          <p className="state-desc">The JSON file contains verified facts and consented answers. Keep it private.</p>
+          {knowledgeResult && <p role={knowledgeResult.failed ? 'alert' : 'status'}>{knowledgeResult.message}</p>}
+        </section>
+        <EvidenceSourcesPanel active={active} onEvidenceChanged={() => { void loadDocuments(); void loadFacts(); }} />
         <EvidenceImportPanel disabled={previewBusy || githubBusy} onBusyChange={setIsUploading}
           onImported={showImportedDocument} onReview={reviewImportedSource} />
         <GitHubEvidencePanel disabled={previewBusy || isUploading} onBusyChange={setGitHubBusy} onImported={showImportedDocument} />
@@ -211,6 +246,14 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated }) =>
               {!uploadStatus && <p className="evidence-preview-name">{preview.filename}</p>}
               {preview.metadata?.declared_source_classification && <p className="state-desc">
                 Declared source · {evidenceSourceLabels[preview.metadata.declared_source_classification]}
+              </p>}
+              {preview.metadata?.registered_source && <p className="state-desc">
+                {preview.metadata.registered_source.label} · {preview.metadata.registered_source.relative_path}
+                {preview.metadata.registered_source.revision && <> · {preview.metadata.registered_source.kind === 'LOCAL_GIT'
+                  ? 'Local HEAD at scan' : 'Pinned commit'} <code>{preview.metadata.registered_source.revision}</code></>}
+              </p>}
+              {!!preview.metadata?.declared_dependencies?.length && <p className="state-desc">
+                Declared dependencies · {preview.metadata.declared_dependencies.join(', ')}
               </p>}
               {preview.metadata?.github_source && <GitHubSourceLink source={preview.metadata.github_source}
                 label={`${preview.metadata.github_source.repository} · ${preview.metadata.github_source.path}`} />}

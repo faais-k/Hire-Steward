@@ -24,10 +24,11 @@ from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, error_response
 from backend.app.db.models import (
     CandidateDocument, CandidateDocumentBlob, CandidateDocumentVersion, CandidateFact, CandidateFactEvidence,
+    RegisteredEvidenceObservation, RegisteredEvidenceSource,
 )
 from backend.app.domain.candidate_evidence import (
     CandidateEvidenceError, DeclaredEvidenceSource, DocumentState, FactType, FactVerificationState, GitHubEvidenceSource,
-    is_quarantined_evidence_name,
+    infer_suggested_fact_type, is_quarantined_evidence_name,
 )
 from backend.app.domain.candidate_profile import (
     CompletenessReport, ProfileEditError, ProfileUpdateRequest, calculate_profile_completeness, normalized_profile_fields,
@@ -35,6 +36,7 @@ from backend.app.domain.candidate_profile import (
 from backend.app.evidence_config import EvidenceSettings
 from backend.app.services import candidate_evidence
 from backend.app.services import candidate_profile as profile_service
+from backend.app.services.candidate_knowledge import CandidateKnowledge, build_candidate_knowledge
 from backend.app.services.document_parser import (
     ALLOWED_MEDIA_TYPES,
     DOCUMENT_EXTRACTOR_V1,
@@ -223,6 +225,16 @@ def _profile_to_dict(profile: Any, completeness_score: float) -> ProfileView:
     }
 
 
+@router.get("/knowledge", response_model=CandidateKnowledge, responses={403: error_response("Local same-origin request required")})
+def get_candidate_knowledge(
+    response: Response,
+    session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> CandidateKnowledge:
+    response.headers["Cache-Control"] = "no-store"
+    return build_candidate_knowledge(session)
+
+
 @router.get("", responses={503: DATABASE_UNAVAILABLE_RESPONSE})
 def get_profile(
     session: Session = Depends(get_session),
@@ -281,21 +293,6 @@ class MapFactRequest(BaseModel):
     excerpt: str | None = None
 
 
-def infer_suggested_fact_type(heading: str | None, text: str) -> str | None:
-    target = f"{heading or ''} {text}".lower()
-    if any(k in target for k in ["certificat", "license", "credential"]):
-        return FactType.CERTIFICATION.value
-    if any(k in target for k in ["project", "portfolio"]):
-        return FactType.PROJECT.value
-    if any(k in target for k in ["education", "degree", "university", "college", "bachelor", "master", "phd", "academic"]):
-        return FactType.EDUCATION.value
-    if any(k in target for k in ["experience", "employment", "work history", "job history", "company", "role", "title", "employer", "position"]):
-        return FactType.EMPLOYMENT.value
-    if any(k in target for k in ["skill", "technolog", "proficienc", "programming", "languages", "tool"]):
-        return FactType.SKILL.value
-    return None
-
-
 @router.post(
     "/parse-document",
     responses={
@@ -335,7 +332,7 @@ async def parse_uploaded_resume(
     session: Session = Depends(get_session),
     _guard: None = Depends(require_local_same_origin),
 ) -> ParsedDocumentView:
-    """Parse raw text, markdown, docx, pdf, csv, or xlsx bytes and return extracted sections."""
+    """Parse an uploaded evidence document and return its extracted sections."""
     requested_filename = _upload_filename(request)
     declared_source = _declared_upload_source(request, requested_filename)
     filename = sanitize_filename_safe(normalize("NFC", requested_filename))
@@ -693,10 +690,19 @@ def get_saved_document_preview(
     version = _saved_document_version(session, document_id, version_id)
     parsed = _verify_saved_extraction(session, request, version)
     response.headers["Cache-Control"] = "no-store"
-    return _parsed_document_view(
+    view = _parsed_document_view(
         parsed, version.blob_hash, document_id, version_id, candidate_evidence.declared_evidence_source(session, version_id),
         candidate_evidence.github_evidence_source(session, version_id),
     )
+    observation = session.get(RegisteredEvidenceObservation, version_id)
+    if observation is not None:
+        source = session.get(RegisteredEvidenceSource, observation.source_id)
+        if source is not None and observation.content_hash == version.blob_hash:
+            view["metadata"]["registered_source"] = {
+                "label": source.label, "kind": source.kind, "relative_path": observation.relative_path,
+                "revision": observation.provider_revision, "cloud_processing": "DENIED",
+            }
+    return view
 
 
 class EvidenceSelection(BaseModel):

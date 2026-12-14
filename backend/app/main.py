@@ -18,6 +18,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from backend.app.adapters.storage import EvidenceStorage
 from backend.app.api.routes.application_tracking import router as application_tracking_router
 from backend.app.api.routes.candidate_evidence import router as candidate_evidence_router
+from backend.app.api.routes.evidence_sources import router as evidence_sources_router
 from backend.app.api.routes.candidate_profile import router as candidate_profile_router
 from backend.app.api.routes.answer_bank import router as answer_bank_router
 from backend.app.api.routes.compensation import router as compensation_router
@@ -248,6 +249,11 @@ async def lifespan(app: FastAPI):
                 dispatch_queue=queue,
                 on_queue_changed=invalidate_queue_counts,
             )
+            from backend.app.services.evidence_source_sync import SYNC_TASK, sync_source
+
+            storage, settings = app.state.evidence_storage, app.state.evidence_settings
+            if storage is not None and settings is not None:
+                worker.register_handler(SYNC_TASK, lambda payload, session: sync_source(payload, session, storage, settings))
             app.state.background_worker = worker
             worker.start()
 
@@ -334,6 +340,7 @@ def create_app(
     app.include_router(system_router)
     app.include_router(compensation_router)
     app.include_router(candidate_evidence_router)
+    app.include_router(evidence_sources_router)
     app.include_router(candidate_profile_router)
     app.include_router(answer_bank_router)
     app.include_router(job_discovery_router)
@@ -347,7 +354,10 @@ def create_app(
     app.include_router(data_portability_router)
     app.include_router(interview_router)
     app.include_router(local_campaign_router)
+    from backend.app.api.routes.gmail_drafts import router as gmail_drafts_router
+
     app.include_router(gmail_connection_router)
+    app.include_router(gmail_drafts_router)
     app.include_router(integration_connections_router)
     app.include_router(lever_dispatch_router)
     app.include_router(browser_dispatch_router)

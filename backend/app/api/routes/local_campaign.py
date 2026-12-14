@@ -10,9 +10,11 @@ from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import DATABASE_UNAVAILABLE_RESPONSE, StrictRequest, error_response
-from backend.app.db.models import BackgroundTask, CampaignCandidate, JobPostingSnapshot, LocalCampaign
+from backend.app.db.models import BackgroundTask, CampaignCandidate, JobPosting, JobPostingSnapshot, LocalCampaign
+from backend.app.domain.job_posting import InvalidJobIntakeError, validate_reference_url
 from backend.app.domain.local_campaign import CampaignDeliveryState, CampaignPacketValidation, CampaignStage
 from backend.app.services import local_campaign as service
+from backend.app.services.application_router import ApplicationRoute, recommend_channel
 
 router = APIRouter(prefix="/api/v1/campaign", tags=["Local campaign"], responses={503: DATABASE_UNAVAILABLE_RESPONSE})
 
@@ -20,6 +22,8 @@ router = APIRouter(prefix="/api/v1/campaign", tags=["Local campaign"], responses
 class CampaignSettings(BaseModel):
     enabled: bool
     scheduled: bool
+    paused: bool = False
+    schedule_hour: int = 23
     revision: int
     candidate_limit: int
     updated_at: datetime
@@ -40,6 +44,7 @@ class CampaignCandidateSummary(BaseModel):
     task_status: str | None
     updated_at: datetime
     delivery_state: CampaignDeliveryState | None
+    application_route: ApplicationRoute | None = None
 
 
 class CampaignRunSummary(BaseModel):
@@ -59,6 +64,8 @@ class UpdateCampaign(StrictRequest):
     expected_revision: int = Field(ge=1, strict=True)
     enabled: StrictBool | None = None
     scheduled: StrictBool | None = None
+    paused: StrictBool | None = None
+    schedule_hour: int | None = Field(default=None, ge=0, le=23, strict=True)
     candidate_limit: int | None = Field(default=None, ge=1, le=100, strict=True)
 
 
@@ -118,13 +125,26 @@ def get_campaign_status(
                      value=CampaignCandidate.stage)
     task_key = literal(service.TASK_KEY_PREFIX) + CampaignCandidate.id + literal(":") + next_step
     candidates = session.execute(
-        select(CampaignCandidate, JobPostingSnapshot.title, BackgroundTask.id, BackgroundTask.status)
+        select(CampaignCandidate, JobPostingSnapshot.title, BackgroundTask.id, BackgroundTask.status, JobPostingSnapshot.canonical_url)
         .join(JobPostingSnapshot, JobPostingSnapshot.id == CampaignCandidate.snapshot_id)
         .outerjoin(BackgroundTask, BackgroundTask.idempotency_key == task_key)
         .order_by(CampaignCandidate.updated_at.desc(), CampaignCandidate.id)
         .offset(offset).limit(limit)
     ).all()
     delivery_states = service.campaign_delivery_states(session, {row[0].posting_id for row in candidates})
+    route_candidates = {
+        candidate.posting_id: url for candidate, _, _, _, url in candidates
+        if candidate.stage == CampaignStage.READY_FOR_REVIEW and candidate.posting_id not in delivery_states
+        and settings.enabled and not settings.paused and candidate.campaign_revision == settings.revision
+    }
+    routes = {}
+    if route_candidates:
+        for posting in session.scalars(select(JobPosting).where(JobPosting.id.in_(route_candidates))):
+            try:
+                destination = validate_reference_url(route_candidates[posting.id])
+            except InvalidJobIntakeError:
+                destination = None
+            routes[posting.id] = recommend_channel(session, posting, destination=destination)
     latest = session.scalar(
         select(BackgroundTask)
         .where(BackgroundTask.task_type.in_((service.TASK_TYPE, "DISCOVERY_POLL")),
@@ -139,14 +159,15 @@ def get_campaign_status(
                 job_title=title, campaign_revision=candidate.campaign_revision, stage=candidate.stage,
                 reason_code=candidate.reason_code, fit_tier=candidate.fit_tier, fit_score=candidate.fit_score,
                 task_id=task_id, task_status=task_status, updated_at=candidate.updated_at,
+                application_route=routes.get(candidate.posting_id),
                 delivery_state=(
                     "STOPPED" if candidate.stage == CampaignStage.READY_FOR_REVIEW
-                    and (not settings.enabled or settings.revision != candidate.campaign_revision)
+                    and (not settings.enabled or settings.paused or settings.revision != candidate.campaign_revision)
                     and delivery_states.get(candidate.posting_id) not in {"EXECUTING", "RECONCILE", "TRACKING"}
                     else delivery_states.get(candidate.posting_id)
                 ),
             )
-            for candidate, title, task_id, task_status in candidates
+            for candidate, title, task_id, task_status, _ in candidates
         ],
         latest_run=CampaignRunSummary(
             task_id=latest.id, status=latest.status, outcome=(latest.result_json or {}).get("status"),

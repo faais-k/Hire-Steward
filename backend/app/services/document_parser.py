@@ -24,15 +24,19 @@ import re
 import subprocess
 import sys
 from threading import BoundedSemaphore
+import tomllib
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from dataclasses import dataclass
 from typing import Any
 
+from backend.app.services.latex_evidence import LatexEvidenceError, extract_latex_markdown
+
 DOCUMENT_EXTRACTOR_V1 = "hire-steward-doc-parser-v1"
 DOCUMENT_EXTRACTOR_V2 = "hire-steward-doc-parser-v2"
 DOCUMENT_EXTRACTOR_V3 = "hire-steward-doc-parser-v3"
+DOCUMENT_EXTRACTOR_REPOSITORY = "hire-steward-repository-source-v1"
 _PDF_SLOT = BoundedSemaphore(1)
 MAX_DOCUMENT_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_FILE_BYTES = MAX_DOCUMENT_SIZE_BYTES  # Specification alias
@@ -48,10 +52,12 @@ MAX_XLSX_SHEETS = 10
 MAX_XLSX_ROWS = 10_000
 MAX_XLSX_COLUMNS = 100
 
-ALLOWED_EXTENSIONS = {".txt", ".md", ".docx", ".pdf", ".csv", ".xlsx"}
+ALLOWED_EXTENSIONS = {".txt", ".md", ".docx", ".pdf", ".csv", ".xlsx", ".tex"}
 ALLOWED_MEDIA_TYPES = {
     "text/plain",
     "text/markdown",
+    "text/x-tex",
+    "application/x-tex",
     "text/csv",
     "application/csv",
     "application/pdf",
@@ -1116,6 +1122,63 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
     )
 
 
+_CODE_DECLARATION = re.compile(
+    r"^(?:(?:export|public|private|async)\s+)*(?:def|class|function|interface|type|struct|func)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def _declared_dependencies(filename: str, raw: str) -> list[str]:
+    try:
+        if filename.casefold() == "pyproject.toml":
+            manifest = tomllib.loads(raw)
+            project = manifest.get("project", {})
+            names = {
+                match[0] for value in project.get("dependencies", [])
+                if isinstance(value, str) and (match := re.match(r"[A-Za-z][A-Za-z0-9_.-]*", value))
+            } if isinstance(project, dict) and isinstance(project.get("dependencies"), list) else set()
+        elif filename.casefold() == "package.json":
+            manifest = json.loads(raw)
+            names = set()
+            if isinstance(manifest, dict):
+                for group in ("dependencies", "devDependencies"):
+                    entries = manifest.get(group)
+                    if isinstance(entries, dict):
+                        names.update(name for name in entries if re.fullmatch(r"(?:@[a-zA-Z0-9_.-]+/)?[a-zA-Z0-9_.-]+", name))
+        else:
+            return []
+    except (ValueError, RecursionError):
+        return []
+    return sorted(names)[:40]
+
+
+def parse_repository_source(filename: str, content: bytes) -> ParsedDocumentResult:
+    """Build review passages from UTF-8 source without executing or importing it."""
+    if not 0 < len(content) <= 256 * 1024:
+        raise DocumentParserError("Repository source is too large.", "REPOSITORY_SOURCE_SIZE")
+    try:
+        raw = content.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:
+        raise DocumentParserError("Repository source must use UTF-8.", "REPOSITORY_SOURCE_ENCODING") from None
+    if any(ord(char) < 32 and char not in "\n\t" for char in raw):
+        raise DocumentParserError("Repository file is binary.", "REPOSITORY_SOURCE_BINARY")
+    lines = raw.splitlines(keepends=True)
+    sections: list[ExtractedSection] = []
+    declarations = {index: match[1] for index, line in enumerate(lines) if (match := _CODE_DECLARATION.match(line))}
+    boundaries = sorted(set(range(0, len(lines), 24)) | set(declarations) | {len(lines)})
+    offset = byte_offset = 0
+    for index, stop in zip(boundaries, boundaries[1:]):
+        text = "".join(lines[index:stop])
+        end, byte_end = offset + len(text), byte_offset + len(text.encode())
+        if text.strip():
+            heading = f"Lines {index + 1}–{stop}"
+            if index in declarations:
+                heading = f"{declarations[index]} · {heading}"
+            sections.append(ExtractedSection(heading, "paragraph", text, offset, end, byte_offset, byte_end))
+        offset, byte_offset = end, byte_end
+    metadata = {"format": "repository_code", "declared_dependencies": _declared_dependencies(filename, raw)}
+    return ParsedDocumentResult(sanitize_filename_safe(filename), "text/plain", raw, sections, metadata, len(raw))
+
+
 def parse_document_file(
     filename: str,
     content_bytes: bytes,
@@ -1124,6 +1187,8 @@ def parse_document_file(
     extractor_version: str = DOCUMENT_EXTRACTOR_V1,
 ) -> ParsedDocumentResult:
     """Parse a document using the requested extraction version."""
+    if extractor_version == DOCUMENT_EXTRACTOR_REPOSITORY:
+        return parse_repository_source(filename, content_bytes)
     if extractor_version not in {DOCUMENT_EXTRACTOR_V1, DOCUMENT_EXTRACTOR_V2, DOCUMENT_EXTRACTOR_V3}:
         raise DocumentParserError("Unsupported document extractor version", code="UNSUPPORTED_EXTRACTOR_VERSION")
 
@@ -1150,6 +1215,21 @@ def parse_document_file(
         if ext == ".md":
             return parse_markdown(text, filename=clean_name)
         return parse_plain_text(text, filename=clean_name)
+
+    if ext == ".tex":
+        try:
+            markdown = extract_latex_markdown(content_bytes)
+        except LatexEvidenceError as exc:
+            raise DocumentParserError(str(exc), code="UNSUPPORTED_LATEX") from None
+        parsed = parse_markdown(markdown, filename=clean_name)
+        return ParsedDocumentResult(
+            filename=parsed.filename,
+            media_type="text/x-tex",
+            raw_text=parsed.raw_text,
+            sections=parsed.sections,
+            metadata={"format": "latex"},
+            char_count=parsed.char_count,
+        )
 
     if ext == ".docx":
         return parse_docx(content_bytes, filename=clean_name)

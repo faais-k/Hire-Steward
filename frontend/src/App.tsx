@@ -26,6 +26,7 @@ import { AutopilotView } from './views/AutopilotView';
 
 const candidateTitles: Record<string, string> = {
   overview: 'Home', opportunities: 'Find Jobs', autopilot: 'My Job Agent', pipeline: 'Applications', profile: 'My Profile',
+  preparation: 'Manual Tools',
 };
 
 const pageTitles: Record<string, string> = {
@@ -357,7 +358,7 @@ export const App: React.FC = () => {
 
         {/* View 5: Candidate Profile */}
         <WorkspaceView active={currentView === 'autopilot'}>
-          <AutopilotView active={currentView === 'autopilot'} onOpenPreparation={(draft) => {
+          <AutopilotView active={currentView === 'autopilot'} candidateMode={candidateMode} onOpenPreparation={(draft) => {
             setPendingCampaignDraft(draft);
             setCurrentView('preparation');
           }} onOpenPipeline={() => {
@@ -373,7 +374,7 @@ export const App: React.FC = () => {
 
         {/* View 6: Evidence Library */}
         <WorkspaceView active={currentView === 'evidence'}>
-          <EvidenceView onFactsUpdated={updateFactCounts} />
+          <EvidenceView active={currentView === 'evidence'} onFactsUpdated={updateFactCounts} />
         </WorkspaceView>
 
         {/* View 7: Answer Bank */}

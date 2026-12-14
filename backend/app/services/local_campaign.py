@@ -17,7 +17,7 @@ from backend.app.db.models import (
     DeliveryAttempt, JobPosting, JobPostingSnapshot, LeverDispatch, LocalCampaign, SubmissionPlanModel,
     TrackedApplication, UserSettingsModel,
 )
-from backend.app.domain.application_preparation import build_application_draft
+from backend.app.domain.application_preparation import ApplicationPreparationError, build_application_draft
 from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.domain.job_matching import CandidateEvidenceItem, FitTier
 from backend.app.domain.job_posting import JobDiscoveryError
@@ -26,7 +26,7 @@ from backend.app.domain.local_campaign import (
     targeting_issue,
 )
 from backend.app.domain.user_settings import UserSettings
-from backend.app.services.application_preparation import freeze_submission_packet
+from backend.app.services.application_preparation import freeze_submission_packet, prepare_local_draft_inputs
 from backend.app.services.audit import record_audit_event
 from backend.app.services.background_worker import enqueue_task
 from backend.app.services.candidate_evidence import facts_with_active_sources
@@ -45,7 +45,6 @@ TASK_TYPE = "LOCAL_CAMPAIGN"
 TASK_KEY_PREFIX = "hire-steward:local-campaign:"
 SCAN_KEY_PREFIX = f"{TASK_KEY_PREFIX}scan:"
 CAMPAIGN_TIMEZONE = ZoneInfo("Asia/Kolkata")
-CAMPAIGN_SCHEDULE_HOUR = 23
 VERIFIED_STATES = (FactVerificationState.USER_VERIFIED.value, FactVerificationState.DOCUMENT_SUPPORTED.value)
 PENDING_STAGES = (CampaignStage.DISCOVERED, CampaignStage.MATCHED, CampaignStage.POLICY_CHECKED)
 STAGE_FOR_TASK = {"MATCH": CampaignStage.DISCOVERED, "POLICY": CampaignStage.MATCHED, "PREPARE": CampaignStage.POLICY_CHECKED}
@@ -73,6 +72,8 @@ def configure_campaign(
     enabled: bool | None = None,
     scheduled: bool | None = None,
     candidate_limit: int | None = None,
+    paused: bool | None = None,
+    schedule_hour: int | None = None,
 ) -> LocalCampaign:
     campaign = get_campaign(session, lock="exclusive")
     if campaign.revision != expected_revision:
@@ -84,7 +85,15 @@ def configure_campaign(
     if scheduled is True and not next_enabled:
         raise CampaignError("CAMPAIGN_DISABLED")
     next_limit = campaign.candidate_limit if candidate_limit is None else candidate_limit
-    if (next_enabled, next_scheduled, next_limit) == (campaign.enabled, campaign.scheduled, campaign.candidate_limit):
+    next_paused = (campaign.paused if paused is None else paused) if next_enabled else False
+    next_hour = campaign.schedule_hour if schedule_hour is None else schedule_hour
+    if not 0 <= next_hour <= 23:
+        raise CampaignError("CAMPAIGN_SCHEDULE_HOUR_INVALID")
+    if paused is True and not next_enabled:
+        raise CampaignError("CAMPAIGN_DISABLED")
+    if (next_enabled, next_scheduled, next_limit, next_paused, next_hour) == (
+        campaign.enabled, campaign.scheduled, campaign.candidate_limit, campaign.paused, campaign.schedule_hour,
+    ):
         return campaign
 
     session.execute(
@@ -98,10 +107,14 @@ def configure_campaign(
     campaign.enabled = next_enabled
     campaign.scheduled = next_scheduled
     campaign.candidate_limit = next_limit
+    campaign.paused = next_paused
+    campaign.schedule_hour = next_hour
     campaign.revision += 1
     record_audit_event(session, "LOCAL_CAMPAIGN_CONFIGURED", "LOCAL_CAMPAIGN", campaign.id, {
         "enabled": campaign.enabled,
         "scheduled": campaign.scheduled,
+        "paused": campaign.paused,
+        "schedule_hour": campaign.schedule_hour,
         "candidate_limit": campaign.candidate_limit,
         "revision": campaign.revision,
     })
@@ -124,10 +137,12 @@ def enqueue_campaign_scan(
     session: Session, *, local_date: date | None = None, scheduled: bool = False,
 ) -> tuple[BackgroundTask, bool] | None:
     campaign = get_campaign(session, lock="exclusive")
-    if scheduled and not campaign.scheduled:
+    if scheduled and (not campaign.scheduled or campaign.paused):
         return None
     if not campaign.enabled:
         raise CampaignError("CAMPAIGN_DISABLED")
+    if campaign.paused:
+        raise CampaignError("CAMPAIGN_PAUSED")
     day = local_date or datetime.now(CAMPAIGN_TIMEZONE).date()
     scan_key = _scan_key(session, day, campaign.revision)
     if is_live_discovery_enabled():
@@ -153,21 +168,32 @@ def _scan_key(session: Session, day: date, revision: int, *, stored: bool = Fals
     return f"{legacy_key}:r{revision}"
 
 
+def enqueue_due_campaign_scan(session: Session, now: datetime) -> tuple[BackgroundTask, bool] | None:
+    local = now.astimezone(CAMPAIGN_TIMEZONE)
+    campaign = get_campaign(session)
+    if not campaign.enabled or not campaign.scheduled or campaign.paused or local.hour < campaign.schedule_hour:
+        return None
+    campaign = get_campaign(session, lock="exclusive")
+    if not campaign.enabled or local.hour < campaign.schedule_hour:
+        return None
+    return enqueue_campaign_scan(session, local_date=local.date(), scheduled=True)
+
+
 def campaign_poll_is_current(session: Session, revision: object) -> bool:
     campaign = get_campaign(session)
-    return campaign.enabled and type(revision) is int and campaign.revision == revision
+    return campaign.enabled and not campaign.paused and type(revision) is int and campaign.revision == revision
 
 
 def validate_campaign_discovery_request(session: Session, *, revision: int) -> None:
     campaign = get_campaign(session, lock="shared")
-    if not campaign.enabled or campaign.revision != revision:
+    if not campaign.enabled or campaign.paused or campaign.revision != revision:
         raise JobDiscoveryError("Campaign permission changed before discovery.", "CAMPAIGN_SETTINGS_CHANGED")
 
 
 def enqueue_discovered_campaign_scan(session: Session, revision: int, local_day: date) -> BackgroundTask | None:
     """Bind the follow-on scan to this campaign revision and the worker settlement."""
     campaign = get_campaign(session, lock="shared")
-    if not campaign.enabled or campaign.revision != revision:
+    if not campaign.enabled or campaign.paused or campaign.revision != revision:
         return None
     task, _ = enqueue_task(
         session, TASK_TYPE, {"step": "DISCOVER", "revision": revision}, priority=80,
@@ -349,11 +375,19 @@ def _advance(
     if subscription is None:
         candidate.stage, candidate.reason_code = CampaignStage.REVIEW_REQUIRED, "EMPLOYER_IDENTITY_UNKNOWN"
         return
+    ranked_requirements = None
+    if settings.ai_provider_mode == "OLLAMA":
+        try:
+            evidence, ranked_requirements = prepare_local_draft_inputs(session, snapshot, evidence)
+        except ApplicationPreparationError as error:
+            candidate.stage, candidate.reason_code = CampaignStage.REVIEW_REQUIRED, error.code
+            return
     draft = build_application_draft(
         job_posting_id=posting.id, job_title=snapshot.title,
         employer_handle=subscription.display_name or subscription.employer_handle,
         lists_json=snapshot.lists_json, description_plain=snapshot.description_plain,
         workplace_type=snapshot.workplace_type, location=snapshot.location, candidate_evidence=evidence,
+        ranked_requirement_ids=ranked_requirements,
     )
     if not draft.resume_markdown or not draft.cover_letter_markdown or not draft.fact_hashes:
         candidate.stage, candidate.reason_code = CampaignStage.REVIEW_REQUIRED, "VERIFIED_DRAFT_EVIDENCE_REQUIRED"
@@ -374,9 +408,13 @@ def run_campaign_task(payload: dict[str, Any], session: Session) -> dict[str, An
     revision = payload.get("revision")
     if not isinstance(step, str) or type(revision) is not int:
         return {"status": "SKIPPED", "reason": "CAMPAIGN_TASK_INVALID"}
+    if step == "DISCOVER" and campaign_poll_is_current(session, revision):
+        from backend.app.services.evidence_source_sync import await_campaign_evidence
+
+        await_campaign_evidence(session)
     # Hold permissions through task settlement. Revocation must wait, but distinct candidate stages may overlap.
     campaign = get_campaign(session, lock="exclusive" if step == "DISCOVER" else "shared")
-    if not campaign.enabled or revision != campaign.revision:
+    if not campaign.enabled or campaign.paused or revision != campaign.revision:
         return {"status": "SKIPPED", "reason": "CAMPAIGN_SETTINGS_CHANGED"}
     if step == "DISCOVER":
         return _discover(session, campaign)
@@ -461,6 +499,15 @@ def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPa
     )
     if application is not None and application.applied_at is not None:
         return replace(packet, state="TRACKING")
+    if application is not None:
+        draft = session.scalar(select(DeliveryAttempt).where(
+            DeliveryAttempt.application_id == application.id, DeliveryAttempt.channel == "GMAIL_DRAFT",
+            DeliveryAttempt.state != "PROVEN_NOT_SENT",
+        ).limit(1))
+        if draft is not None:
+            if visible_state(draft) in {"RESERVED", "WRITE_INTENT"}:
+                return replace(packet, state="EXECUTING")
+            return replace(packet, state="RECONCILE", reason_code="GMAIL_DRAFT_NEEDS_ACTION")
     if any(record.status == "QUEUED" for record in dispatches):
         return replace(packet, state="EXECUTING")
     if any(record.status != "REJECTED" for record in dispatches):
@@ -485,6 +532,21 @@ def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPa
     evidence = plan.review_evidence or {}
     if evidence.get("campaign_candidate_id") != candidate.id or _current_snapshot(session, candidate) is None:
         return replace(packet, reason_code="CAMPAIGN_DRAFT_STALE")
+    from backend.app.services.browser_dispatch import INSPECT_TASK_PREFIX
+    from backend.app.services.standing_lever import TASK_PREFIX
+
+    queued = session.scalar(select(BackgroundTask).where(BackgroundTask.idempotency_key == f"{TASK_PREFIX}{plan.id}"))
+    if queued and queued.status in {"PENDING", "RUNNING"}:
+        return replace(packet, state="EXECUTING", reason_code="STANDING_LEVER_QUEUED")
+    if queued and queued.status in {"COMPLETED", "FAILED", "PAUSED", "CANCELLED"}:
+        reason = (queued.result_json or {}).get("reason") or "STANDING_LEVER_REVIEW_NEEDED"
+        return replace(packet, reason_code=reason)
+    inspection = session.scalar(select(BackgroundTask).where(BackgroundTask.idempotency_key == f"{INSPECT_TASK_PREFIX}{plan.id}"))
+    if inspection and inspection.status in {"PENDING", "RUNNING"}:
+        return replace(packet, state="EXECUTING", reason_code="CANDIDATE_FORM_INSPECTION_QUEUED")
+    if inspection:
+        return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256,
+                       reason_code=(inspection.result_json or {}).get("reason") or "BROWSER_FORM_REVIEW_REQUIRED")
     return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256)
 
 
@@ -503,13 +565,18 @@ def campaign_delivery_states(
         outcome: CampaignDeliveryState
         if state in {"RESERVED", "WRITE_INTENT"}:
             outcome = "EXECUTING"
-        elif state == "PROVEN_NOT_SENT":
+        elif state in {"PROVEN_NOT_SENT", "DRAFT_READY"}:
             outcome = "ACTION_NEEDED"
         else:
             outcome = "RECONCILE"
         previous = states.get(attempt.posting_id)
         if previous is None or precedence[outcome] > precedence[previous]:
             states[attempt.posting_id] = outcome
+    from backend.app.services.standing_lever import tasks_for_postings
+
+    for posting_id, task in tasks_for_postings(session, posting_ids).items():
+        if task.status not in {"PENDING", "RUNNING"}:
+            states.setdefault(posting_id, "ACTION_NEEDED")
     for posting_id in session.scalars(select(TrackedApplication.job_posting_id).where(
         TrackedApplication.job_posting_id.in_(posting_ids), TrackedApplication.applied_at.is_not(None),
     )):

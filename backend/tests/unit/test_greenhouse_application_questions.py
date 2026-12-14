@@ -68,6 +68,52 @@ def test_preview_reads_only_the_exact_current_greenhouse_form(greenhouse_posting
     assert location["category"] == "LOCATION" and location["review_required"]
 
 
+def test_saved_question_review_resumes_locally_and_clears_answers_after_form_drift(greenhouse_posting, monkeypatch):
+    app, client, factory, posting_id = greenhouse_posting
+    current = {"id": 206, "questions": [
+        {"required": True, "label": "Describe your Python experience", "fields": [
+            {"name": "question_1", "type": "textarea"},
+        ]},
+        {"required": True, "label": "I accept arbitration", "fields": [
+            {"name": "question_2", "type": "input_text"},
+        ]},
+    ]}
+    network = []
+
+    def fetch(request):
+        network.append(request.method)
+        return httpx.Response(200, json=current)
+
+    app.state.discovery_transport = httpx.MockTransport(fetch)
+    base = f"/api/v1/sources/greenhouse/postings/{posting_id}"
+    review = base + "/question-review"
+    assert client.get(review, headers=HEADERS).status_code == 404
+    form = client.post(base + "/application-questions", headers=HEADERS).json()
+    assert form["status"] == "NEEDS_ACTION" and form["writable_questions"] == [0]
+    payload = {"form_sha256": form["form_sha256"], "revision": form["revision"], "index": 0,
+               "answer": "I maintained a Python API."}
+    legal = client.put(review, headers=HEADERS, json={**payload, "index": 1})
+    assert legal.status_code == 422 and legal.json()["detail"] == "QUESTION_REQUIRES_MANUAL_HANDOFF"
+    response = client.put(review, headers=HEADERS, json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "NEEDS_ACTION"
+    assert client.put(review, headers=HEADERS, json=payload).status_code == 409
+    assert client.get(review, headers=HEADERS).json()["answers"] == {"0": payload["answer"]}
+    assert network == ["GET"]
+    unchanged = client.post(base + "/application-questions", headers=HEADERS).json()
+    assert unchanged["answers"] == {"0": payload["answer"]}
+    current["questions"][0]["label"] = "Describe a production data migration"
+    changed = client.post(base + "/application-questions", headers=HEADERS).json()
+    assert changed["form_sha256"] != form["form_sha256"]
+    assert changed["answers"] == {}
+    assert network == ["GET", "GET", "GET"]
+    monkeypatch.delenv("LIVE_DISCOVERY_ENABLED")
+    assert client.get(review, headers=HEADERS).json()["status"] == "STALE"
+    from backend.app.db.models import AnswerBankItem
+    with factory() as session:
+        assert session.scalars(select(AnswerBankItem)).all() == []
+
+
 @pytest.mark.parametrize(("block", "code"), [
     ("offline", "LIVE_DISCOVERY_DISABLED"),
     ("board_not_allowed", "SOURCE_BOARD_NOT_ALLOWED"),

@@ -1001,6 +1001,9 @@ def _require_connection_reauthorization(connection: Connection, schema: str) -> 
     if not inspect(connection).has_table("integration_connections", schema=schema):
         return False
     metadata = MetaData()
+    if inspect(connection).has_table("registered_evidence_sources", schema=schema):
+        sources = Table("registered_evidence_sources", metadata, schema=schema, autoload_with=connection)
+        connection.execute(sources.update().values(active=False, task_id=None))
     connections = Table("integration_connections", metadata, schema=schema, autoload_with=connection)
     workspaces = Table("workspace_identity", metadata, schema=schema, autoload_with=connection)
     workspace_id = connection.execute(select(workspaces.c.id).where(workspaces.c.singleton == 1)).scalar_one()

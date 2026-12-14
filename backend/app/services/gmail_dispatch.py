@@ -16,7 +16,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import (
-    BrowserDispatch, CompensationPreference, EmployerSubscription, GmailDispatch, JobPosting, JobSource, LeverDispatch, SubmissionPlanModel,
+    BrowserDispatch, CompensationPreference, EmployerSubscription, GmailDispatch, JobPosting, JobPostingSnapshot, JobSource,
+    LeverDispatch, SubmissionPlanModel,
 )
 from backend.app.services.audit import record_audit_event
 from backend.app.services.gmail_connection import GmailConnection, GmailConnectionError
@@ -65,13 +66,29 @@ def normalize_recipient(value: str) -> str:
 
 
 def explicit_email_channel(description: str, recipient: str) -> bool:
+    return recipient in explicit_application_addresses(description)
+
+
+def explicit_application_addresses(description: str) -> set[str]:
     if _WEB_ONLY.search(description):
-        return False
+        return set()
+    addresses = set()
     for match in _APPLICATION_EMAIL.finditer(description):
-        local, domain = match[1].rsplit("@", 1)
-        if f"{local}@{domain.lower()}" == recipient:
-            return True
-    return False
+        try:
+            addresses.add(normalize_recipient(match[1]))
+        except GmailDispatchError:
+            continue
+    return addresses
+
+
+def witnessed_application_addresses(snapshot: JobPostingSnapshot) -> set[str]:
+    sections = [snapshot.description_plain, snapshot.additional_plain or ""]
+    for section in snapshot.lists_json:
+        if not isinstance(section, dict) or not isinstance(section.get("items"), list):
+            return set()
+        sections.append(str(section.get("title", "")))
+        sections.extend(str(item) for item in section["items"])
+    return explicit_application_addresses("\n".join(sections))
 
 
 @dataclass(frozen=True)
@@ -116,7 +133,8 @@ def build_message(*, recipient: str, title: str, packet_hash: str, resume: str, 
 
 
 def dispatch_enabled() -> bool:
-    return os.environ.get("HIRE_STEWARD_ENABLE_GMAIL_SEND", "").strip().lower() == "true"
+    return (os.environ.get("HIRE_STEWARD_CANDIDATE_WORKSPACE", "").strip().lower() != "true"
+            and os.environ.get("HIRE_STEWARD_ENABLE_GMAIL_SEND", "").strip().lower() == "true")
 
 
 def _allowed_recipient(recipient: str) -> str:
@@ -138,8 +156,19 @@ def _allowed_recipient(recipient: str) -> str:
 def review_application_email(
     session: Session, plan_id: str, recipient: str, *, dispatch_id: str | None = None,
 ) -> tuple[JobPosting, PreparedMessage]:
-    recipient = _allowed_recipient(recipient)
-    if dispatch_id is not None:
+    plan, posting, title = review_packet_recipient(
+        session, plan_id, _allowed_recipient(recipient), dispatch_id=dispatch_id, lock=dispatch_id is not None,
+    )
+    return posting, build_message(
+        recipient=normalize_recipient(recipient), title=title, packet_hash=plan.packet_sha256,
+        resume=plan.resume_markdown, cover_letter=plan.cover_letter_markdown,
+    )
+
+
+def review_packet_recipient(
+    session: Session, plan_id: str, recipient: str, *, dispatch_id: str | None = None, lock: bool = False,
+) -> tuple[SubmissionPlanModel, JobPosting, str]:
+    if lock:
         # The discovery writer locks the subscription before it updates the posting.
         session.scalar(
             select(EmployerSubscription.id)
@@ -155,23 +184,14 @@ def review_application_email(
         raise GmailDispatchError(exc.code, 404) from None
     except SimulationError as exc:
         raise GmailDispatchError(exc.code) from None
-    observation = get_recent_public_observation(session, posting, lock_witness=dispatch_id is not None)
+    observation = get_recent_public_observation(session, posting, lock_witness=lock)
     if observation is None:
         raise GmailDispatchError("GMAIL_POSTING_NOT_VERIFIED")
     snapshot, _, _ = observation
-    sections = [snapshot.description_plain, snapshot.additional_plain or ""]
-    for section in snapshot.lists_json:
-        if not isinstance(section, dict) or not isinstance(section.get("items"), list):
-            raise GmailDispatchError("GMAIL_POSTING_NOT_VERIFIED")
-        sections.append(str(section.get("title", "")))
-        sections.extend(str(item) for item in section["items"])
-    if not explicit_email_channel("\n".join(sections), recipient):
+    if recipient not in witnessed_application_addresses(snapshot):
         raise GmailDispatchError("GMAIL_EMAIL_CHANNEL_NOT_VERIFIED")
     assert plan.resume_markdown is not None and plan.cover_letter_markdown is not None
-    return posting, build_message(
-        recipient=recipient, title=snapshot.title, packet_hash=plan.packet_sha256,
-        resume=plan.resume_markdown, cover_letter=plan.cover_letter_markdown,
-    )
+    return plan, posting, snapshot.title
 
 
 def find_application_email(session: Session, plan_id: str) -> GmailDispatch | None:

@@ -1,9 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { api, ApiError, type JobDetail } from '../api/client';
-import type { AiSpendApprovalResponse, CampaignDraft, JobPosting, TrackedApplication } from '../types';
+import type { AiSpendApprovalResponse, CampaignDraft, HostedRankingProvider, JobPosting, TrackedApplication } from '../types';
 import { ManualHandoffModal } from '../components/ManualHandoffModal';
 import { PostingChannelDetails } from '../components/PostingChannelDetails';
 import { EmployerQuestionsPanel } from '../components/EmployerQuestionsPanel';
+
+const hostedProviders = {
+  groq: { name: 'Groq', policy: 'https://console.groq.com/docs/your-data' },
+  gemini: { name: 'Gemini', policy: 'https://ai.google.dev/gemini-api/terms' },
+  openai: { name: 'OpenAI', policy: 'https://platform.openai.com/docs/guides/your-data' },
+  anthropic: { name: 'Anthropic', policy: 'https://platform.claude.com/docs/en/build-with-claude/zero-data-retention' },
+};
 
 interface PreparationViewProps {
   jobs: JobPosting[];
@@ -165,7 +172,10 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   const [planHash, setPlanHash] = useState<string>('');
   const [workflowStage, setWorkflowStage] = useState<WorkflowStage>('DRAFT');
   const [isGenerating, setIsGenerating] = useState(false);
-  const [hostedConsentVersion, setHostedConsentVersion] = useState<string>();
+  const [hostedConsents, setHostedConsents] = useState<Partial<Record<HostedRankingProvider, string>>>({});
+  const [hostedProvider, setHostedProvider] = useState<HostedRankingProvider>('groq');
+  const hostedConsentVersion = hostedConsents[hostedProvider];
+  const hostedName = hostedProviders[hostedProvider].name;
   const [hostedQuote, setHostedQuote] = useState<AiSpendApprovalResponse>();
   const [isReviewingHostedQuote, setIsReviewingHostedQuote] = useState(false);
   const [isPlanning, setIsPlanning] = useState(false);
@@ -173,7 +183,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
   const [isApproving, setIsApproving] = useState(false);
   const [isReviewing, setIsReviewing] = useState(false);
   const [isExportingMaterial, setIsExportingMaterial] = useState(false);
-  const [materialFormat, setMaterialFormat] = useState<'docx' | 'pdf'>('docx');
+  const [materialFormat, setMaterialFormat] = useState<'docx' | 'pdf' | 'tex'>('docx');
   const [frozenAnswers, setFrozenAnswers] = useState<Array<{ question: string; answer: string; category: string }>>([]);
   const jobRevision = useRef(0);
   const packetBusy = isPlanning || isReviewing || isApproving;
@@ -236,7 +246,10 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     let active = true;
     void api.getAiStatus().then(status => {
       if (active && status.hosted_drafting_available) {
-        setHostedConsentVersion(status.hosted_draft_consent_version);
+        const consents = status.hosted_provider_consents ?? { groq: status.hosted_draft_consent_version };
+        setHostedConsents(consents);
+        const firstProvider = (Object.keys(hostedProviders) as HostedRankingProvider[]).find(provider => consents[provider]);
+        if (firstProvider) setHostedProvider(firstProvider);
       }
     }).catch(() => { /* Local preparation remains available. */ });
     return () => { active = false; };
@@ -289,10 +302,11 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     setIsReviewingHostedQuote(true);
     setCurrentError(null);
     try {
-      const quote = await api.approveHostedDraft(currentJobId, hostedConsentVersion);
+      const quote = hostedProvider === 'groq' ? await api.approveHostedDraft(currentJobId, hostedConsentVersion)
+        : await api.approveHostedDraft(currentJobId, hostedConsentVersion, hostedProvider);
       if (revision !== jobRevision.current) return;
       if (!quote.approved || !quote.reservation_token || typeof quote.estimated_cost_usd !== 'number') {
-        throw new ApiError(409, 'Groq spend approval could not be reserved. Check AI & Usage.');
+        throw new ApiError(409, 'Spend approval could not be reserved. Check AI & Usage.');
       }
       setHostedQuote(quote);
     } catch (err) {
@@ -312,7 +326,8 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
     setSuccessNotice('');
     try {
       const res = hostedToken
-        ? await api.generateTailoredDraft(currentJobId, hostedToken)
+        ? await (hostedProvider === 'groq' ? api.generateTailoredDraft(currentJobId, hostedToken)
+          : api.generateTailoredDraft(currentJobId, hostedToken, hostedProvider))
         : await api.generateTailoredDraft(currentJobId);
       if (revision !== jobRevision.current) return;
       if (res.has_sufficient_evidence === false) {
@@ -333,8 +348,12 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
       setCreatedPlanId('');
       setPlanHash('');
       setSimulationReceipt('');
-      if (res.generation_mode === 'GROQ_PUBLIC_RANKING') {
-        setSuccessNotice('Groq ranked public job requirements. Hire-Steward generated the draft locally from verified evidence. Review both documents before approval.');
+      if (res.generation_mode === 'HOSTED_NATIVE_PUBLIC_RANKING') {
+        setSuccessNotice(`${hostedName} used native tools to rank public job requirements. Hire-Steward generated both drafts locally from verified evidence.`);
+      } else if (res.generation_mode === 'GROQ_PUBLIC_RANKING' || res.generation_mode === 'HOSTED_PUBLIC_RANKING') {
+        setSuccessNotice(`${hostedName} ranked public job requirements. Hire-Steward generated the draft locally from verified evidence. Review both documents before approval.`);
+      } else if (res.generation_mode === 'OLLAMA_NATIVE_TOOLS') {
+        setSuccessNotice('Ollama searched verified evidence and ranked the requirements for this draft. Review both documents before approval.');
       } else if (res.generation_mode === 'OLLAMA') {
         setSuccessNotice('Ollama selected verified evidence for this draft. Review both documents before approval.');
       } else if (res.unreviewed_claims?.length) {
@@ -672,7 +691,7 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
           </div>
         </div>
 
-        {currentJobId && <PostingChannelDetails key={currentJobId} postingId={currentJobId} />}
+        {currentJobId && <PostingChannelDetails key={`channels:${currentJobId}`} postingId={currentJobId} />}
 
         {/* Workflow Stage Bar */}
         <div
@@ -783,6 +802,8 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
           >
             {isApproving ? 'Approving...' : workflowStage === 'APPROVED' ? '✓ Plan Approved' : 'Approve Reviewed Packet'}
           </button>
+          {candidateMode && workflowStage === 'REVIEWED' &&
+            <p className="state-desc">An active standing Lever authorization can queue delivery when you approve a matching campaign packet.</p>}
 
           <button
             type="button"
@@ -832,9 +853,13 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
           <div style={{ marginTop: '16px', display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
             <label htmlFor="prep-export-format">Download format</label>
             <select className="form-input" id="prep-export-format" style={{ width: 'auto' }} value={materialFormat}
-              onChange={event => setMaterialFormat(event.target.value === 'pdf' ? 'pdf' : 'docx')}>
+              onChange={event => {
+                const selected = event.target.value;
+                if (selected === 'pdf' || selected === 'docx' || selected === 'tex') setMaterialFormat(selected);
+              }}>
               <option value="docx">Word (.docx)</option>
               <option value="pdf">PDF (.pdf)</option>
+              <option value="tex">LaTeX source (.tex)</option>
             </select>
             <button type="button" className="btn-secondary" disabled={isExportingMaterial || packetBusy}
               onClick={() => { void downloadReviewedMaterial('resume'); }}>Download reviewed resume</button>
@@ -844,33 +869,42 @@ export const PreparationView: React.FC<PreparationViewProps> = ({
         )}
 
         {jobs.find(job => job.id === currentJobId)?.source_name === 'greenhouse' && (
-          <EmployerQuestionsPanel key={currentJobId} postingId={currentJobId} />
+          <EmployerQuestionsPanel key={`questions:${currentJobId}`} postingId={currentJobId} />
         )}
 
         {hostedConsentVersion && currentJobId && (
           <section aria-labelledby="prep-hosted-heading" style={{ marginTop: '16px' }}>
-            <h3 id="prep-hosted-heading">Optional Groq ranking</h3>
+            <h3 id="prep-hosted-heading">Optional {hostedName} ranking</h3>
+            <label htmlFor="public-ranking-provider">Ranking provider</label>
+            <select id="public-ranking-provider" className="form-input" value={hostedProvider}
+              disabled={isGenerating || isReviewingHostedQuote} onChange={event => {
+                setHostedProvider(event.target.value as HostedRankingProvider);
+                setHostedQuote(undefined);
+              }}>
+              {(Object.keys(hostedProviders) as HostedRankingProvider[]).filter(provider => hostedConsents[provider]).map(provider =>
+                <option value={provider} key={provider}>{hostedProviders[provider].name}</option>)}
+            </select>
             <p className="state-desc">
-              Groq receives public role and qualification keywords, requirement categories and numbered positions.
+              {hostedName} receives public role and qualification keywords, requirement categories and numbered positions.
               Your profile, evidence and drafts stay on this device. Review the{' '}
-              <a href="https://console.groq.com/docs/legal/services-agreement" target="_blank" rel="noopener noreferrer">Groq terms</a>{' '}
-              and <a href="https://console.groq.com/docs/your-data" target="_blank" rel="noopener noreferrer">data policy</a>.
+              <a href={hostedProviders[hostedProvider].policy} target="_blank" rel="noopener noreferrer">provider data policy</a>.
             </p>
             {hostedQuote ? (
               <div>
-                <p role="status">Estimated cost limit ${hostedQuote.estimated_cost_usd?.toFixed(6)} USD for one request.</p>
+                <p role="status">Estimated cost limit ${hostedQuote.estimated_cost_usd?.toFixed(6)} USD for {hostedConsents[hostedProvider] === 'hosted-native-public-v1'
+                  ? 'up to three native ranking requests.' : 'one request.'}</p>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
                   <button type="button" className="btn-secondary" disabled={isGenerating || packetBusy}
                     onClick={() => { void handleGenerate(hostedQuote.reservation_token); }}>
-                    Send one Groq request
+                    {hostedConsents[hostedProvider] === 'hosted-native-public-v1' ? `Run ${hostedName} native ranking` : `Send one ${hostedName} request`}
                   </button>
-                  <button type="button" className="btn-secondary" onClick={() => setHostedQuote(undefined)}>Cancel Groq request</button>
+                  <button type="button" className="btn-secondary" onClick={() => setHostedQuote(undefined)}>Cancel {hostedName} request</button>
                 </div>
               </div>
             ) : (
               <button type="button" className="btn-secondary" disabled={isGenerating || packetBusy || isReviewingHostedQuote}
                 onClick={() => { void reviewHostedRequest(); }}>
-                {isReviewingHostedQuote ? 'Checking estimated cost…' : 'Review Groq request'}
+                {isReviewingHostedQuote ? 'Checking estimated cost…' : `Review ${hostedName} request`}
               </button>
             )}
           </section>

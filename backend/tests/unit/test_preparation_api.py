@@ -190,6 +190,86 @@ def prep_client():
     shutil.rmtree(storage_root, ignore_errors=True)
 
 
+@pytest.mark.parametrize(("selected", "archived", "expected"), [
+    ("e1", False, 200),
+    ("e0", False, 502),
+    ("e1", True, 409),
+])
+def test_native_preparation_binds_retrieved_references_and_persists_safe_audit(
+    prep_client, monkeypatch, tmp_path, selected, archived, expected,
+):
+    from backend.app.db.models import AuditEvent
+    from backend.app.services import native_preparation
+    from backend.app.services.rag_retrieval import CandidateTruthRAG
+    from backend.app.services.vector_store import PersistentVectorStore
+
+    store = PersistentVectorStore(tmp_path / "vectors")
+    monkeypatch.setattr(native_preparation, "rag_service", CandidateTruthRAG(store))
+    with prep_client.app.state.session_factory.begin() as session:
+        blob_hash = hashlib.sha256(b"Python").hexdigest()
+        session.add(CandidateDocument(id="native-doc", display_name="Python evidence"))
+        session.add(CandidateDocumentBlob(
+            content_hash=blob_hash, storage_key=blob_hash, media_type="text/plain", byte_size=6,
+        ))
+        session.flush()
+        session.add(CandidateDocumentVersion(
+            id="native-version", document_id="native-doc", version_number=1,
+            blob_hash=blob_hash, original_filename="python.txt",
+        ))
+        session.flush()
+        session.add(CandidateFactEvidence(
+            id="native-provenance", fact_id="fact_py_01", document_version_id="native-version",
+            byte_start=0, byte_end=6, evidence_hash=blob_hash, method="SERVER_DERIVED_V1",
+        ))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
+        payload = json.loads(request.content)
+        message = {"role": "assistant", "content": ""}
+        if "tools" in payload:
+            message["tool_calls"] = [
+                {"function": {"name": "retrieve_evidence", "arguments": {"query": "zoological ornithology"}}},
+            ]
+        else:
+            assert payload["format"]["properties"]["fact_ids"]["items"]["enum"] == ["e1"]
+            evidence = json.loads(payload["messages"][-1]["content"])["evidence"]
+            assert [item["id"] for item in evidence] == ["e1"]
+            assert evidence[0]["source_count"] == 1
+            if archived:
+                with prep_client.app.state.session_factory.begin() as session:
+                    session.get(CandidateDocument, "native-doc").state = "RETIRED"
+            message["content"] = json.dumps({"fact_ids": [selected], "ranked_requirement_ids": ["r1"]})
+        return httpx.Response(200, json={"done": True, "model": "qwen3:1.7b", "message": message})
+
+    from backend.app.evaluation.ollama_adapter import OllamaAdapterConfig
+
+    adapter = OllamaProviderAdapter(OllamaAdapterConfig(model_alias="qwen3:1.7b"), httpx.MockTransport(respond))
+    monkeypatch.setenv("HIRE_STEWARD_LOCAL_NATIVE_TOOLS", "true")
+    monkeypatch.setenv("HIRE_STEWARD_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setattr(application_preparation, "OllamaProviderAdapter", lambda: adapter)
+    settings = prep_client.patch("/api/v1/settings", json={"ai_provider_mode": "OLLAMA"}, headers=local_headers())
+    assert settings.status_code == 200
+    try:
+        result = prep_client.post(
+            "/api/v1/preparation/tailor", json={"job_posting_id": "post_test_01"}, headers=local_headers(),
+        )
+        assert result.status_code == expected, result.text
+        if expected == 200:
+            assert result.json()["generation_mode"] == "OLLAMA_NATIVE_TOOLS"
+            assert "Python" in result.json()["tailored_resume"]
+            assert "Python" in result.json()["tailored_cover_letter"]
+        with prep_client.app.state.session_factory() as session:
+            audit = session.scalar(select(AuditEvent).where(AuditEvent.event_type == "LOCAL_NATIVE_PREPARATION"))
+            assert audit.payload_json["tools"] == [{
+                "tool": "retrieve_evidence", "result": "OK", "basis": "MATCHED_JOB_REQUIREMENT", "coverage": "GROUNDED",
+            }]
+            assert audit.payload_json["outcome"] == ("OK" if expected == 200 else result.json()["detail"])
+            assert "Python" not in str(audit.payload_json)
+    finally:
+        store.close()
+
+
 def test_preparation_tailor_flow(prep_client: TestClient) -> None:
     resp = prep_client.post(
         "/api/v1/preparation/tailor",
@@ -451,6 +531,138 @@ def test_hosted_draft_uses_durable_approval_and_sends_only_public_vocabulary(
         record = session.scalar(select(AiSpendApproval))
         assert (record.settled_micros is not None) is usage
         assert approval["reservation_token"] not in record.token_digest
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini", "anthropic", "groq"])
+def test_hosted_native_wire_round_trip_has_public_scope_and_one_budget_reservation(
+    prep_client, monkeypatch, witnessed_public_posting, provider,
+):
+    from backend.app.db.models import AuditEvent
+    from backend.app.domain import hosted_drafting
+    from backend.app.evaluation.anthropic_adapter import AnthropicProviderAdapter
+    from backend.app.evaluation.gemini_adapter import GeminiProviderAdapter
+    from backend.app.evaluation.openai_adapter import OpenAIProviderAdapter
+
+    monkeypatch.setenv("HIRE_STEWARD_ENABLE_HOSTED_NATIVE_TOOLS", "true")
+    calls = []
+    answer = '{"ranked_indices":[2,1,0]}'
+
+    def respond(request):
+        body = json.loads(request.content)
+        with prep_client.app.state.session_factory() as session:
+            row = session.scalar(select(AiSpendApproval).where(AiSpendApproval.reserved_micros.is_not(None)))
+            assert row is not None and row.reserved_micros > 0 and row.settled_micros is None
+        assert all(value not in str(body) for value in (
+            "alex@example.com", "private-posting@example.test", "fact_py_01", "CloudTech", "acme-corp",
+        ))
+        calls.append(body)
+        first = len(calls) == 1
+        if first:
+            assert "get_public_requirements" in str(body["tools"])
+        else:
+            assert "postgresql" in str(body) and "fastapi" in str(body)
+        if provider == "gemini":
+            assert request.url.host == "generativelanguage.googleapis.com"
+            if not first:
+                assert body["contents"][-2]["parts"][0]["thoughtSignature"] == "fixture-signature"
+                assert body["contents"][-1]["parts"][0]["functionResponse"]["id"] == "gemini-call"
+            part = {"functionCall": {"name": "get_public_requirements", "args": {}, "id": "gemini-call"},
+                    "thoughtSignature": "fixture-signature"} if first else {"text": answer}
+            return httpx.Response(200, json={
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [part]}}],
+                "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 19},
+            })
+        if provider == "anthropic":
+            assert request.url.host == "api.anthropic.com"
+            if not first:
+                assert body["messages"][-1]["content"][0]["tool_use_id"] == "anthropic-call"
+            part = {"type": "tool_use", "id": "anthropic-call", "name": "get_public_requirements", "input": {}} if first else {
+                "type": "text", "text": answer,
+            }
+            return httpx.Response(200, json={"content": [part], "stop_reason": "tool_use" if first else "end_turn",
+                                             "usage": {"input_tokens": 90, "output_tokens": 19}})
+        expected_host = "api.openai.com" if provider == "openai" else "api.groq.com"
+        assert request.url.host == expected_host
+        if not first:
+            assert body["messages"][-1]["tool_call_id"] == "call_123"
+        message = {"tool_calls": [{"id": "call_123", "type": "function", "function": {
+            "name": "get_public_requirements", "arguments": "{}",
+        }}]} if first else {"content": answer}
+        return httpx.Response(200, json={
+            "choices": [{"message": message, "finish_reason": "tool_calls" if first else "stop"}],
+            "usage": {"prompt_tokens": 90, "completion_tokens": 19},
+        })
+
+    gateways = {
+        "openai": OpenAIProviderAdapter, "gemini": GeminiProviderAdapter,
+        "anthropic": AnthropicProviderAdapter, "groq": GroqProviderAdapter,
+    }
+    gateway = AIGatewayService()
+    gateway.set_adapter(provider, gateways[provider](api_key="fixture-key", transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(ai_router, "ai_service", gateway)
+    monkeypatch.setattr(application_preparation, "ai_service", gateway)
+    approval = prep_client.post(HOSTED_APPROVAL_URL, headers=local_headers(), json={
+        **HOSTED_APPROVAL_BODY, "provider": provider, "consent_version": hosted_drafting.NATIVE_CONSENT_VERSION,
+    })
+    assert approval.status_code == 200, approval.text
+    args = {"job_posting_id": "post_test_01", "hosted_provider": provider,
+            "hosted_approval_token": approval.json()["reservation_token"]}
+    response = prep_client.post("/api/v1/preparation/tailor", headers=local_headers(), json=args)
+    assert response.status_code == 200, response.text
+    assert response.json()["generation_mode"] == "HOSTED_NATIVE_PUBLIC_RANKING"
+    assert "Python" in response.json()["tailored_resume"]
+    assert response.json()["cost_usd"] > 0
+    assert prep_client.post("/api/v1/preparation/tailor", headers=local_headers(), json=args).status_code == 403
+    assert len(calls) == 2
+    with prep_client.app.state.session_factory() as session:
+        row = session.scalar(select(AiSpendApproval))
+        assert 0 < row.settled_micros <= row.reserved_micros
+        audit = session.scalar(select(AuditEvent).where(AuditEvent.event_type == "HOSTED_NATIVE_RANKING"))
+        assert audit.payload_json["outcome"] == "OK"
+        assert audit.payload_json["tools"] == [{"tool": "get_public_requirements", "result": "OK"}]
+
+
+def test_hosted_spend_approval_is_bound_to_the_selected_provider(prep_client, monkeypatch, witnessed_public_posting):
+    from backend.app.domain import hosted_drafting
+    from backend.app.evaluation.openai_adapter import OpenAIAdapterConfig, OpenAIProviderAdapter
+
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url == "https://api.openai.com/v1/chat/completions"
+        call = json.loads(request.content)
+        assert call["model"] == "gpt-6.1-sol" and call["max_completion_tokens"] == 512
+        assert call["store"] is False and "tools" not in call
+        assert "fact_py_01" not in str(call) and "alex@example.com" not in str(call)
+        calls.append(call)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": '{"ranked_indices":[2,1,0]}'}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+        })
+
+    gateway = AIGatewayService()
+    gateway.set_adapter("openai", OpenAIProviderAdapter(
+        config=OpenAIAdapterConfig(max_tokens=512), api_key="synthetic", transport=httpx.MockTransport(respond),
+    ))
+    gateway.set_adapter("groq", GroqProviderAdapter(
+        config=GroqAdapterConfig(resolved_checkpoint_id="openai/gpt-oss-20b", max_tokens=512),
+        api_key="synthetic", transport=httpx.MockTransport(lambda _: pytest.fail("Incorrect provider contacted")),
+    ))
+    monkeypatch.setattr(ai_router, "ai_service", gateway)
+    monkeypatch.setattr(application_preparation, "ai_service", gateway)
+    headers = local_headers()
+    approved = prep_client.post(HOSTED_APPROVAL_URL, headers=headers, json={
+        "job_posting_id": "post_test_01", "provider": "openai",
+        "consent_version": hosted_drafting.MULTI_PROVIDER_CONSENT_VERSION,
+    })
+    assert approved.status_code == 200, approved.text
+    endpoint = "/api/v1/preparation/tailor"
+    payload = {"job_posting_id": "post_test_01", "hosted_approval_token": approved.json()["reservation_token"]}
+    denied = prep_client.post(endpoint, headers=headers, json={**payload, "hosted_provider": "groq"})
+    assert denied.status_code == 403 and not calls
+    draft = prep_client.post(endpoint, headers=headers, json={**payload, "hosted_provider": "openai"})
+    assert draft.status_code == 200, draft.text
+    assert draft.json()["generation_mode"] == "HOSTED_PUBLIC_RANKING" and len(calls) == 1
 
 
 def test_hosted_draft_requires_server_observation_even_with_opt_in(prep_client, monkeypatch):

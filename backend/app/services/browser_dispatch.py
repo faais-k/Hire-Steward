@@ -28,6 +28,7 @@ from backend.app.db.models import (
     LeverDispatch, SubmissionPlanModel, TrackedApplication,
 )
 from backend.app.domain.application_tracking import SubmissionConfirmRequest
+from backend.app.services.application_form_permissions import FormChannel, permitted_form
 from backend.app.services.application_tracking import confirm_application_submission
 from backend.app.services.audit import record_audit_event
 from backend.app.services.background_worker import _get_db_wall_clock, _lease_is_current, enqueue_task
@@ -37,7 +38,8 @@ from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import SimulationError, SimulationNotFoundError, load_authorized_packet
 from backend.app.services.submission_orchestrator import (
-    SubmissionLedgerError, close_unstarted_browser_claim, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery,
+    SubmissionLedgerError, close_unstarted_browser_claim, delivery_history, issue_permit, lock_submission_workspace,
+    reserve_delivery, settle_delivery,
 )
 
 
@@ -67,7 +69,17 @@ _REVIEW_AGAIN_REASONS = _ASSISTANCE_REASONS | {
     "BROWSER_EXECUTOR_UNAVAILABLE", "BROWSER_FORM_TIMEOUT", "BROWSER_WORKER_INTERRUPTED_BEFORE_POST",
     "SUBMISSION_PERMIT_UNAVAILABLE",
 }
+_CHROME_ANSWER_CATEGORIES = frozenset({"general", "situational", "behavioral", "technical", "experience", "skills", "projects", "project"})
+_CHROME_SENSITIVE_QUESTION = re.compile(
+    r"citizenship|work authori[sz]ation|authori[sz]ed to work|visa|sponsor|disabilit|gender|race|ethnic|veteran|"
+    r"date of birth|\bage\b|criminal|conviction|background check|legal|terms|agreement|"
+    r"salary history|social security|\bssn\b|national id|marital|medical|religion|"
+    r"agree to|consent to|certify that|legally",
+    re.IGNORECASE,
+)
 TASK_TYPE = "BROWSER_APPLICATION_DISPATCH"
+INSPECT_TASK_TYPE = "CANDIDATE_FORM_INSPECTION"
+INSPECT_TASK_PREFIX = "hire-steward:candidate-form:"
 
 
 class BrowserDispatchError(Exception):
@@ -89,6 +101,10 @@ def configured_target(session: Session) -> str | None:
     return target if match and 1024 <= int(match[1]) <= 65535 else None
 
 
+def controlled_posting_matches(posting: JobPosting) -> bool:
+    return os.getenv("HIRE_STEWARD_BROWSER_TEST_POSTING") == f"{posting.posting_id}:{posting.current_raw_hash}"
+
+
 @dataclass(frozen=True)
 class BrowserPacket:
     posting_id: str
@@ -99,11 +115,14 @@ class BrowserPacket:
     resume: str = field(repr=False)
     cover_letter: str = field(repr=False)
     inputs: dict[str, str] = field(repr=False)
+    permission_deadline_ms: int | None = None
 
 
-def _prepare(session: Session, plan_id: str, *, claim_id: str | None = None) -> BrowserPacket:
-    target = configured_target(session)
-    if target is None:
+def _prepare(
+    session: Session, plan_id: str, *, claim_id: str | None = None, channel: FormChannel = "MANAGED_BROWSER",
+) -> BrowserPacket:
+    target = configured_target(session) if channel == "MANAGED_BROWSER" else None
+    if target is None and not os.getenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS"):
         raise BrowserDispatchError("BROWSER_SUBMISSION_DISABLED", 403)
     if claim_id:
         session.scalar(select(EmployerSubscription.id)
@@ -118,13 +137,19 @@ def _prepare(session: Session, plan_id: str, *, claim_id: str | None = None) -> 
         raise BrowserDispatchError(exc.code, 404) from None
     except SimulationError as exc:
         raise BrowserDispatchError(exc.code) from None
-    if os.getenv("HIRE_STEWARD_BROWSER_TEST_POSTING") != f"{posting.posting_id}:{posting.current_raw_hash}":
+    if target is not None and not controlled_posting_matches(posting):
         raise BrowserDispatchError("BROWSER_POSTING_NOT_AUTHORIZED", 403)
     observation = get_recent_public_observation(session, posting, lock_witness=claim_id is not None)
     if observation is None:
         raise BrowserDispatchError("BROWSER_POSTING_NOT_VERIFIED")
-    _, subscription, witness = observation
-    if plan.answers_json:
+    snapshot, subscription, witness = observation
+    contract = None
+    if target is None:
+        contract = permitted_form(channel, posting, snapshot, subscription)
+        if contract is None or contract.expires_at.timestamp() <= time.time() + _POST_BUDGET:
+            raise BrowserDispatchError("BROWSER_POSTING_NOT_AUTHORIZED", 403)
+        target = contract.url
+    if plan.answers_json and channel != "CHROME_ASSISTED":
         raise BrowserDispatchError("BROWSER_QUESTIONS_REQUIRE_HANDOFF")
     for model in (GmailDispatch, LeverDispatch):
         if session.scalar(select(model.id).where(model.posting_id == posting.id, model.status != "REJECTED")):
@@ -138,14 +163,20 @@ def _prepare(session: Session, plan_id: str, *, claim_id: str | None = None) -> 
         resume, cover = render_packet_pdf(plan.resume_markdown), render_packet_pdf(plan.cover_letter_markdown)
     except PacketPdfError:
         raise BrowserDispatchError("BROWSER_ATTACHMENT_INVALID", 422) from None
-    fingerprint = sha256(json.dumps([
+    binding = [
         plan.id, plan.packet_sha256, tracked.id, tracked.version, witness, subscription.id, subscription.employer_handle,
         posting.posting_id, target, profile.revision, profile.name, email, sha256(resume).hexdigest(), sha256(cover).hexdigest(),
-    ]).encode()).hexdigest()
+    ]
+    transport = {}
+    if contract is not None:
+        binding.append(contract.model_dump(mode="json"))
+        transport = {"contract": "hosted-static-v1"} if channel == "MANAGED_BROWSER" else {}
+    fingerprint = sha256(json.dumps(binding).encode()).hexdigest()
     return BrowserPacket(
         posting.id, tracked.id, tracked.version, target, fingerprint, plan.resume_markdown, plan.cover_letter_markdown,
         {"url": target, "employer": subscription.employer_handle, "posting": posting.posting_id, "name": profile.name,
-         "email": email, "resume": b64encode(resume).decode(), "cover_letter": b64encode(cover).decode()},
+         "email": email, "resume": b64encode(resume).decode(), "cover_letter": b64encode(cover).decode(), **transport},
+        int(contract.expires_at.timestamp() * 1000) if contract else None,
     )
 
 
@@ -348,6 +379,104 @@ def review(session: Session, plan_id: str) -> dict:
             "review_token": _token(binding, form, str(int(time.time()) + _REVIEW_TTL))}
 
 
+def _chrome_approved_answers(answers: object, *, include: bool) -> list[dict[str, str]]:
+    """Select only exact-packet, consented, non-sensitive answers for an explicit form review."""
+    if not include or not isinstance(answers, list):
+        return []
+    selected: list[dict[str, str]] = []
+    for item in answers:
+        if not isinstance(item, dict) or item.get("reuse_consent") is not True:
+            continue
+        question, answer = item.get("question"), item.get("answer")
+        category = item.get("category")
+        if (not isinstance(question, str) or not question.strip() or len(question) > 500
+                or not isinstance(answer, str) or not answer.strip() or len(answer) > 4000
+                or not isinstance(category, str) or category.casefold() not in _CHROME_ANSWER_CATEGORIES
+                or _CHROME_SENSITIVE_QUESTION.search(question)):
+            continue
+        selected.append({"question": question, "answer": answer, "category": category.casefold()})
+        if len(selected) >= 20 or sum(len(row["question"]) + len(row["answer"]) for row in selected) > 12_000:
+            selected.pop()
+            break
+    return selected
+
+
+def review_chrome_assistance(
+    session: Session, plan_id: str, *, confirm_disclosure: bool, include_approved_answers: bool = False,
+) -> dict[str, object]:
+    """Release reviewed contact and optionally consented answers to a one-use extension preview."""
+    if confirm_disclosure is not True:
+        raise BrowserDispatchError("CHROME_CONTACT_DISCLOSURE_REQUIRED", 422)
+    if type(include_approved_answers) is not bool:
+        raise BrowserDispatchError("CHROME_ANSWER_DISCLOSURE_INVALID", 422)
+    try:
+        lock_submission_workspace(session)
+    except SubmissionLedgerError as error:
+        raise BrowserDispatchError(error.code) from None
+    packet = _prepare(session, plan_id, channel="CHROME_ASSISTED")
+    approved_answers = _chrome_approved_answers(
+        session.get(SubmissionPlanModel, plan_id).answers_json, include=include_approved_answers,
+    )
+    application = session.get(TrackedApplication, packet.application_id)
+    assert application is not None
+    delivery = delivery_history(session, application)
+    if delivery.related_hold or any(row.channel != "SIMULATION" and row.state != "PROVEN_NOT_SENT" for row in delivery.attempts):
+        raise BrowserDispatchError("SUBMISSION_ALREADY_RESERVED")
+    assert packet.permission_deadline_ms is not None
+    record_audit_event(session, "CHROME_CONTACT_REVIEWED", "SUBMISSION_PLAN", plan_id, {
+        "posting_id": packet.posting_id,
+        "released_fields": ["name", "email", *( ["approved_answers"] if approved_answers else [])],
+        "approved_answer_count": len(approved_answers),
+        "destination": packet.target, "expires_at_ms": packet.permission_deadline_ms,
+    })
+    session.commit()
+    return {
+        "status": "CHROME_PREVIEW", "destination": packet.target,
+        "employer": packet.inputs["employer"], "posting_id": packet.inputs["posting"],
+        "name": packet.inputs["name"], "email": packet.inputs["email"],
+        "packet_fingerprint": packet.fingerprint,
+        "expires_at_ms": min(packet.permission_deadline_ms, int(time.time() * 1000) + 120_000),
+        "resume_sha256": sha256(b64decode(packet.inputs["resume"])).hexdigest(),
+        "cover_letter_sha256": sha256(b64decode(packet.inputs["cover_letter"])).hexdigest(),
+        "approved_answers": approved_answers,
+    }
+
+
+def schedule_candidate_inspection(session: Session, plan: SubmissionPlanModel, posting: JobPosting) -> bool:
+    if (not os.getenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS")
+            or (plan.review_evidence or {}).get("prepared_by_campaign") is not True or plan.answers_json):
+        return False
+    observation = get_recent_public_observation(session, posting)
+    if observation is None or permitted_form("MANAGED_BROWSER", posting, observation[0], observation[1]) is None:
+        return False
+    enqueue_task(session, INSPECT_TASK_TYPE, {"plan_id": plan.id, "packet_sha256": plan.packet_sha256},
+                 idempotency_key=f"{INSPECT_TASK_PREFIX}{plan.id}", priority=105, max_attempts=1, revive_existing=False)
+    return True
+
+
+def run_candidate_inspection(payload: dict, session: Session) -> dict[str, str]:
+    plan_id = payload.get("plan_id")
+    plan = session.get(SubmissionPlanModel, plan_id) if isinstance(plan_id, str) else None
+    if (plan is None or plan.packet_sha256 != payload.get("packet_sha256")
+            or (plan.review_evidence or {}).get("prepared_by_campaign") is not True):
+        return {"status": "ACTION_NEEDED", "reason": "CAMPAIGN_DRAFT_STALE"}
+    try:
+        packet = _prepare(session, plan.id)
+    except BrowserDispatchError as error:
+        session.rollback()
+        return {"status": "ACTION_NEEDED", "reason": error.code}
+    if packet.inputs.get("contract") != "hosted-static-v1":
+        return {"status": "ACTION_NEEDED", "reason": "BROWSER_POSTING_NOT_AUTHORIZED"}
+    session.rollback()
+    # Never supply a send digest or a write permit to the executor for an inspection.
+    result = _run(packet)
+    if result.get("status") == "PREVIEW" and _DIGEST.fullmatch(str(result.get("form_sha256", ""))):
+        return {"status": "PREVIEW_READY", "reason": "CANDIDATE_FORM_REVIEW_REQUIRED"}
+    reason = result.get("reason")
+    return {"status": "ACTION_NEEDED",
+            "reason": reason if isinstance(reason, str) and reason in _REVIEW_AGAIN_REASONS else "BROWSER_FORM_REVIEW_REQUIRED"}
+
+
 def _lock_dispatch_policy(session: Session) -> None:
     if session.get_bind().dialect.name == "sqlite":
         session.execute(update(CompensationPreference).where(CompensationPreference.id == 1).values(version=CompensationPreference.version))
@@ -370,6 +499,8 @@ def send(session: Session, plan_id: str, token: str, *, background: bool = False
         if not can_reinspect(existing, plan_id):
             raise BrowserDispatchError("BROWSER_POSTING_ALREADY_CLAIMED")
     packet = _prepare(session, plan_id)
+    if packet.permission_deadline_ms is not None and not background:
+        raise BrowserDispatchError("BROWSER_HOSTED_WORKER_REQUIRED", 403)
     expiry, form, _ = token.split(".")
     binding = packet.fingerprint if existing is None else f"{packet.fingerprint}:{existing.approval_sha256}"
     if int(expiry) <= time.time() or not hmac.compare_digest(_token(binding, form, expiry), token):

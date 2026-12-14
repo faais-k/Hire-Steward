@@ -166,6 +166,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   const now = new Date();
 
   const filteredApps = applications.filter((app) => {
+    if (filterStage === 'NEEDS_ACTION') return Boolean(app.action_required) || app.status === 'READY_FOR_REVIEW';
     if (filterStage === 'PREPARATION_ACTION') return app.status === 'READY_FOR_REVIEW' || app.status === 'PREPARING';
     if (filterStage && app.status !== filterStage) return false;
     return true;
@@ -210,6 +211,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
               aria-label="Filter applications by stage"
             >
               <option value="">All Stages ({applications.length})</option>
+              {candidateMode && <option value="NEEDS_ACTION">Needs Action</option>}
               {candidateMode && <option value="PREPARATION_ACTION">Needs preparation or review</option>}
               {STAGES.map((s) => (
                 <option key={s} value={s}>
@@ -266,7 +268,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                       </td>
                       <td style={{ padding: '12px 14px' }}>
                         <span className={`badge badge-status badge-${app.status.toLowerCase()}`}>
-                          {app.status.replace(/_/g, ' ')}
+                          {app.action_required ? 'Needs Action' : app.status.replace(/_/g, ' ')}
                         </span>
                       </td>
                       <td style={{ padding: '12px 14px', fontSize: '13px', color: 'var(--jp-text-muted)' }}>

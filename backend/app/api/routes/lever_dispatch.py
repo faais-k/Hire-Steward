@@ -1,15 +1,19 @@
 """Controlled Lever form preview and explicit dispatch for a verified packet."""
 
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import ExplicitConfirmation, StrictRequest, error_response
-from backend.app.db.models import LeverDispatch
+from backend.app.db.models import LeverDispatch, StandingLeverAuthority, WorkspaceIdentity
 from backend.app.services import lever_dispatch as service
+from backend.app.services import standing_lever
+from backend.app.services.submission_orchestrator import SubmissionLedgerError
 
 router = APIRouter(prefix="/api/v1/integrations/lever", tags=["Lever submission"])
 
@@ -56,6 +60,88 @@ _ERRORS = {
     409: error_response("Review, source, policy or dispatch conflict"),
     503: error_response("Lever configuration or database unavailable"),
 }
+
+
+class StandingLeverSettings(StrictRequest):
+    site: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,127}$")
+    expected_revision: int = Field(strict=True, ge=0)
+    daily_cap: int = Field(default=5, strict=True, ge=1, le=25)
+    minimum_fit: float = Field(default=0.8, strict=True, ge=0, le=1, allow_inf_nan=False)
+    days: int = Field(default=7, strict=True, ge=1, le=30)
+    confirm_disclosures: ExplicitConfirmation
+
+
+class StandingLeverState(StrictRequest):
+    expected_revision: int = Field(strict=True, ge=1)
+    state: Literal["ACTIVE", "PAUSED", "REVOKED"]
+
+
+class StandingLeverView(BaseModel):
+    id: str
+    site: str
+    revision: int
+    state: str
+    daily_cap: int
+    minimum_fit: float
+    expires_at: datetime
+    used_today: int
+
+
+class StandingLeverList(BaseModel):
+    enabled: bool
+    configured: bool
+    authorities: list[StandingLeverView]
+
+
+def _standing_view(session: Session, row: StandingLeverAuthority) -> StandingLeverView:
+    return StandingLeverView(
+        id=row.id, site=row.site, revision=row.revision, state=row.state, daily_cap=row.daily_cap,
+        minimum_fit=row.minimum_fit, expires_at=row.expires_at,
+        used_today=standing_lever.used_today(session, row.id),
+    )
+
+
+@router.get("/standing", response_model=StandingLeverList)
+def list_standing_lever(
+    response: Response, session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin),
+) -> StandingLeverList:
+    response.headers["Cache-Control"] = "no-store"
+    workspace = session.get(WorkspaceIdentity, 1)
+    rows = session.scalars(select(StandingLeverAuthority).where(
+        StandingLeverAuthority.workspace_id == workspace.id,
+    ).order_by(StandingLeverAuthority.site)) if workspace else []
+    return StandingLeverList(enabled=standing_lever.enabled(), configured=service.lever_configured(),
+                             authorities=[_standing_view(session, row) for row in rows])
+
+
+@router.put("/standing", response_model=StandingLeverView, responses=_ERRORS)
+def configure_standing_lever(
+    payload: StandingLeverSettings, response: Response,
+    session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin),
+) -> StandingLeverView:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        row = standing_lever.configure(session, **payload.model_dump(exclude={"confirm_disclosures"}))
+        result = _standing_view(session, row)
+        session.commit()
+        return result
+    except (standing_lever.StandingLeverError, SubmissionLedgerError) as error:
+        raise HTTPException(403 if str(error) == "STANDING_LEVER_DISABLED" else 409, str(error)) from None
+
+
+@router.post("/standing/{authority_id}/state", response_model=StandingLeverView, responses=_ERRORS)
+def change_standing_lever(
+    authority_id: str, payload: StandingLeverState, response: Response,
+    session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin),
+) -> StandingLeverView:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        row = standing_lever.change_state(session, authority_id, payload.expected_revision, payload.state)
+        result = _standing_view(session, row)
+        session.commit()
+        return result
+    except (standing_lever.StandingLeverError, SubmissionLedgerError) as error:
+        raise HTTPException(404 if str(error) == "STANDING_LEVER_NOT_FOUND" else 409, str(error)) from None
 
 
 @router.post("/plans/{plan_id}/review", response_model=LeverReview, responses=_ERRORS)

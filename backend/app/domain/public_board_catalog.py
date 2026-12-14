@@ -20,4 +20,5 @@ _GREENHOUSE_DOCS = "https://docs.greenhouse.io/job-board.html"
 PUBLIC_BOARDS = (
     PublicBoard("greenhouse", "greenhouse", "Greenhouse", "https://www.greenhouse.com/careers/opportunities", _GREENHOUSE_DOCS),
     PublicBoard("greenhouse", "automatticcareers", "Automattic", "https://automattic.com/work-with-us/", _GREENHOUSE_DOCS),
+    PublicBoard("lever", "wealthfront", "Wealthfront", "https://www.wealthfront.com/careers/", "https://github.com/lever/postings-api"),
 )

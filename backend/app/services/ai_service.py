@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import json
 from math import isfinite
@@ -24,7 +25,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from backend.app.domain.ai_gateway import (
@@ -52,14 +53,21 @@ from backend.app.evaluation.budget import (
 from backend.app.evaluation.credentials import get_ollama_model, load_provider_credentials
 from backend.app.evaluation.gemini_adapter import GeminiAdapterConfig, GeminiProviderAdapter
 from backend.app.evaluation.groq_adapter import GroqAdapterConfig, GroqProviderAdapter
+from backend.app.evaluation.hosted_native_adapter import HostedNativeAdapter, MAX_REQUEST_BYTES
+from backend.app.evaluation.native_tools import NativeToolError, Tool, run_native_tools
 from backend.app.evaluation.ollama_adapter import OllamaProviderAdapter
 from backend.app.evaluation.openai_adapter import OpenAIAdapterConfig, OpenAIProviderAdapter
 from backend.app.services import ai_spend
+from backend.app.services.audit import record_audit_event
 from backend.app.services.user_settings import get_user_settings
 from backend.app.services.vector_store import DEFAULT_EMBEDDING_MODEL, generate_deterministic_embedding
 
 MAX_PAID_INPUT_BYTES = 16_384
 REQUEST_FRAMING_TOKENS = 256
+
+
+class PublicRequirementToolInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
 class SpendApproval(BaseModel):
@@ -229,9 +237,13 @@ class AIGatewayService:
             "live_inference_authorized": False,
             "hosted_drafting_available": (
                 mode != "DISABLED" and budget_summary.remaining_budget_usd > 0
-                and self.hosted_ranking_available()
+                and any(self.hosted_ranking_available(provider) for provider in hosted_drafting.MODELS)
             ),
-            "hosted_draft_consent_version": hosted_drafting.CONSENT_VERSION,
+            "hosted_provider_consents": {
+                provider: hosted_drafting.consent_version(provider) for provider in hosted_drafting.MODELS
+                if mode != "DISABLED" and budget_summary.remaining_budget_usd > 0 and self.hosted_ranking_available(provider)
+            },
+            "hosted_draft_consent_version": hosted_drafting.consent_version("groq"),
             "provider_configuration_error": creds.configuration_error,
             "has_anthropic_key": creds.has_anthropic,
             "has_openai_key": creds.has_openai,
@@ -247,15 +259,114 @@ class AIGatewayService:
             "supported_models": list(self._model_ids().values()),
         }
 
-    def hosted_ranking_available(self) -> bool:
-        return (
-            hosted_drafting.runtime_enabled()
-            and (self._groq_adapter is not None or load_provider_credentials().has_groq)
-            and self.circuit_breaker.is_available(hosted_drafting.PROVIDER)
+    def hosted_ranking_available(self, provider: hosted_drafting.HostedProvider = "groq") -> bool:
+        if not hosted_drafting.runtime_enabled() or not self.circuit_breaker.is_available(provider):
+            return False
+        creds = load_provider_credentials()
+        configured = {
+            "groq": creds.has_groq or self._groq_adapter is not None,
+            "gemini": creds.has_gemini or self._gemini_adapter is not None,
+            "openai": creds.has_openai or self._openai_adapter is not None,
+            "anthropic": creds.has_anthropic or self._anthropic_adapter is not None,
+        }
+        return configured[provider]
+
+    def hosted_ranking_cost(self, payload: TaskPayload, provider: hosted_drafting.HostedProvider = "groq") -> float:
+        if hosted_drafting.native_runtime_enabled():
+            return float(3 * Decimal(str(self._native_turn_cost(provider))))
+        return self._paid_cost(payload, hosted_drafting.MODELS[provider], hosted_drafting.MAX_COMPLETION_TOKENS)
+
+    def _native_turn_cost(self, provider: hosted_drafting.HostedProvider) -> float:
+        return estimate_call_cost(
+            hosted_drafting.MODELS[provider], estimated_input_tokens=MAX_REQUEST_BYTES + REQUEST_FRAMING_TOKENS,
+            max_output_tokens=hosted_drafting.MAX_COMPLETION_TOKENS, pricing_table=self.budget_tracker.pricing_table,
         )
 
-    def hosted_ranking_cost(self, payload: TaskPayload) -> float:
-        return self._paid_cost(payload, hosted_drafting.MODEL, hosted_drafting.MAX_COMPLETION_TOKENS)
+    def execute_hosted_native_ranking(
+        self, session: Session, payload: TaskPayload, *, provider: hosted_drafting.HostedProvider,
+        reservation_token: str, authorize_hosted_dispatch: Callable[[], bool],
+    ) -> AIGatewayResponse:
+        """Reserve the whole bounded conversation before executing a public-only native tool."""
+        model = hosted_drafting.MODELS[provider]
+        pricing = self.budget_tracker.pricing_table
+        trace: list[dict[str, str]] = []
+
+        def failure(code: str) -> AIGatewayResponse:
+            return AIGatewayResponse(success=False, provider_id=provider, model_alias=model,
+                                     error_type=code, error_message="Hosted native ranking did not complete.")
+
+        if (not hosted_drafting.native_runtime_enabled() or not self.hosted_ranking_available(provider)
+                or not hosted_drafting.is_public_ranking_payload(payload) or model not in pricing):
+            return failure("NOT_AUTHORIZED")
+        injected = {
+            "openai": self._openai_adapter, "gemini": self._gemini_adapter,
+            "anthropic": self._anthropic_adapter, "groq": self._groq_adapter,
+        }[provider]
+        key = injected.api_key if injected is not None else getattr(load_provider_credentials(), f"{provider}_api_key")
+        if key is None or not key.get_secret_value():
+            return failure("AI_HOSTED_NATIVE_PROVIDER_UNAVAILABLE")
+        estimate = self.hosted_ranking_cost(payload, provider)
+        try:
+            if not ai_spend.reserve(session, reservation_token, provider, payload.task_name, estimate):
+                return failure("NOT_AUTHORIZED")
+        except BudgetExceededError:
+            return failure("BUDGET_EXCEEDED")
+
+        billed: list[Decimal] = []
+        turn_cap = self._native_turn_cost(provider)
+
+        def account(input_tokens: int, output_tokens: int) -> None:
+            cost = calculate_actual_cost(model, input_tokens, output_tokens, pricing)
+            billed.append(Decimal(str(cost)))
+            if cost > turn_cap:
+                raise NativeToolError("AI_HOSTED_NATIVE_USAGE_EXCEEDED")
+
+        def current() -> bool:
+            if not hosted_drafting.native_runtime_enabled():
+                return False
+            try:
+                return authorize_hosted_dispatch()
+            except Exception:
+                return False
+
+        adapter = HostedNativeAdapter(provider, key.get_secret_value(), account, injected.transport if injected else None)
+        outcome = "AI_HOSTED_NATIVE_PROVIDER_FAILED"
+        started = time.monotonic()
+        try:
+            # The closure exposes the existing verified, vocabulary-reduced public JSON only.
+            public_data = json.loads(payload.prompt)
+            raw = run_native_tools(
+                adapter, {"get_public_requirements": Tool(
+                    "Read the verified public role and requirement indices for the current posting.",
+                    PublicRequirementToolInput, "READ_ONLY", lambda _: {"status": "GROUNDED", **public_data},
+                )},
+                instruction="Call get_public_requirements first. " + hosted_drafting.SYSTEM_INSTRUCTION,
+                job_data="Rank the current public posting's requirements. Return JSON after the tool result.",
+                trace=trace, is_current=current,
+            )
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise NativeToolError("AI_HOSTED_INVALID_RANKING")
+            self.circuit_breaker.record_success(provider)
+            outcome = "OK"
+            return AIGatewayResponse(success=True, provider_id=provider, model_alias=model,
+                                     structured_output=parsed, actual_cost_usd=float(sum(billed)), estimated_cost_usd=estimate)
+        except (NativeToolError, ValueError) as error:
+            outcome = str(error) if isinstance(error, NativeToolError) else "AI_HOSTED_INVALID_RANKING"
+            if outcome == "AI_NATIVE_TOOLS_INTERRUPTED":
+                return failure("HOSTED_AUTHORIZATION_CHANGED")
+            if adapter.requests_started:
+                self.circuit_breaker.record_failure(provider, "Native ranking failed.")
+            return failure(outcome)
+        finally:
+            if adapter.requests_started == len(billed):
+                ai_spend.reconcile(session, reservation_token, float(sum(billed)))
+            record_audit_event(session, "HOSTED_NATIVE_RANKING", "AI_TASK", payload.task_name, {
+                "provider": provider, "model": model, "outcome": outcome, "tools": trace,
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "requests": adapter.requests_started, "usage_complete": adapter.requests_started == len(billed),
+            }, actor_type="SYSTEM")
+            session.commit()
 
     def _paid_cost(self, payload: TaskPayload, model: str, max_tokens: int) -> float:
         input_bytes = len(payload.prompt.encode()) + len((payload.system_instruction or "").encode())
@@ -422,9 +533,10 @@ class AIGatewayService:
         """
         hosted_ranking = payload.task_name.startswith(hosted_drafting.TASK_PREFIX)
         if hosted_ranking and (
-            session is None or preferred_provider != hosted_drafting.PROVIDER or allow_fallback
+            hosted_drafting.native_runtime_enabled()
+            or session is None or preferred_provider not in hosted_drafting.MODELS or allow_fallback
             or authorize_hosted_dispatch is None
-            or not self.hosted_ranking_available() or not hosted_drafting.is_public_ranking_payload(payload)
+            or not self.hosted_ranking_available(preferred_provider) or not hosted_drafting.is_public_ranking_payload(payload)
         ):
             return AIGatewayResponse(
                 success=False, provider_id=hosted_drafting.PROVIDER, model_alias=hosted_drafting.MODEL,
@@ -547,11 +659,14 @@ class AIGatewayService:
                     else:
                         paid_adapter = self._groq_adapter or GroqProviderAdapter()
                 elif provider_id == "gemini":
-                    paid_adapter = self._gemini_adapter or GeminiProviderAdapter()
+                    config = GeminiAdapterConfig(max_tokens=hosted_drafting.MAX_COMPLETION_TOKENS) if hosted_ranking else None
+                    paid_adapter = self._gemini_adapter or GeminiProviderAdapter(config=config)
                 elif provider_id == "anthropic":
-                    paid_adapter = self._anthropic_adapter or AnthropicProviderAdapter()
+                    config = AnthropicAdapterConfig(max_tokens=hosted_drafting.MAX_COMPLETION_TOKENS) if hosted_ranking else None
+                    paid_adapter = self._anthropic_adapter or AnthropicProviderAdapter(config=config)
                 elif provider_id == "openai":
-                    paid_adapter = self._openai_adapter or OpenAIProviderAdapter()
+                    config = OpenAIAdapterConfig(max_tokens=hosted_drafting.MAX_COMPLETION_TOKENS) if hosted_ranking else None
+                    paid_adapter = self._openai_adapter or OpenAIProviderAdapter(config=config)
                 if paid_adapter is None:
                     continue
 
@@ -562,6 +677,8 @@ class AIGatewayService:
                 )
                 if (
                     checkpoint_id not in pricing
+                    or (hosted_ranking and (checkpoint_id != hosted_drafting.MODELS[provider_id]
+                        or paid_adapter.config.max_tokens != hosted_drafting.MAX_COMPLETION_TOKENS))
                     or input_bytes > MAX_PAID_INPUT_BYTES
                     or paid_adapter.config.max_tokens <= 0
                 ):

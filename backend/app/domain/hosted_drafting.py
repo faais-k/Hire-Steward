@@ -16,6 +16,19 @@ CONSENT_VERSION = "groq-public-requirements-v1"
 TASK_PREFIX = "public-rank-v1:"
 PROVIDER = "groq"
 MODEL = "openai/gpt-oss-20b"
+HostedProvider = Literal["groq", "gemini", "openai", "anthropic"]
+MODELS: dict[HostedProvider, str] = {
+    "groq": MODEL, "gemini": "gemini-3.6-flash", "openai": "gpt-6.1-sol", "anthropic": "claude-sonnet-5-5",
+}
+MULTI_PROVIDER_CONSENT_VERSION = "hosted-public-requirements-v2"
+NATIVE_CONSENT_VERSION = "hosted-native-public-v1"
+
+
+def consent_version(provider: HostedProvider) -> str:
+    if native_runtime_enabled():
+        return NATIVE_CONSENT_VERSION
+    return CONSENT_VERSION if provider == PROVIDER else MULTI_PROVIDER_CONSENT_VERSION
+
 ORIGIN = "https://api.groq.com/openai"
 MAX_COMPLETION_TOKENS = 512
 MAX_REQUIREMENTS = 12
@@ -54,6 +67,16 @@ ROLE_WORDS = SKILL_WORDS | frozenset("""
 
 def runtime_enabled() -> bool:
     return os.environ.get("HIRE_STEWARD_ENABLE_HOSTED_DRAFTS", "").strip().lower() == "true"
+
+
+def native_runtime_enabled() -> bool:
+    return runtime_enabled() and os.environ.get("HIRE_STEWARD_ENABLE_HOSTED_NATIVE_TOOLS", "").strip().lower() == "true"
+
+
+def generation_mode(provider: HostedProvider) -> Literal["GROQ_PUBLIC_RANKING", "HOSTED_PUBLIC_RANKING", "HOSTED_NATIVE_PUBLIC_RANKING"]:
+    if native_runtime_enabled():
+        return "HOSTED_NATIVE_PUBLIC_RANKING"
+    return "GROQ_PUBLIC_RANKING" if provider == PROVIDER else "HOSTED_PUBLIC_RANKING"
 
 
 def _vocabulary(text: str, permitted: frozenset[str]) -> list[str]:
@@ -109,8 +132,8 @@ def build_public_ranking_input(
     return requirement_ids, model.model_dump_json()
 
 
-def ranking_scope(posting_id: str, snapshot_digest: str, prompt: str) -> str:
-    target = sha256(f"{CONSENT_VERSION}:{MODEL}:{posting_id}:{snapshot_digest}".encode()).hexdigest()[:32]
+def ranking_scope(posting_id: str, snapshot_digest: str, prompt: str, provider: HostedProvider = "groq") -> str:
+    target = sha256(f"{consent_version(provider)}:{MODELS[provider]}:{posting_id}:{snapshot_digest}".encode()).hexdigest()[:32]
     body = sha256(prompt.encode()).hexdigest()
     return f"{TASK_PREFIX}{target}:{body}"
 

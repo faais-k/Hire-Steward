@@ -24,12 +24,14 @@ SECRET_PATTERNS = [
     re.compile(r"\b(?:gsk_|AIza)[a-zA-Z0-9_\-]{20,}", re.IGNORECASE),
     re.compile(r"""\b(?:postgres(?:ql)?(?:\+[a-z0-9_]+)?|rediss?)://[^\s'"<>]+""", re.IGNORECASE),
     re.compile(r"sk-[a-zA-Z0-9_\-]{20,}", re.IGNORECASE),
+    re.compile(r"\bgithub_pat_[a-zA-Z0-9_]{25,}\b"),
     re.compile(r"Bearer\s+[a-zA-Z0-9_\-\.]{20,}", re.IGNORECASE),
     re.compile(r"HIRE_STEWARD_[A-Z0-9_]+=[^\s]+", re.IGNORECASE),
     re.compile(r"x-api-key['\"]?:\s*['\"][^'\"]+['\"]", re.IGNORECASE),
 ]
 
 PII_PATTERNS = [
+    re.compile(r"https://api\.github\.com/repos/[^\s'\"<>]+", re.IGNORECASE),
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b"),
     re.compile(r"\b(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"),
 ]

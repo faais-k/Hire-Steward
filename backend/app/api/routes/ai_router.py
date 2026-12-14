@@ -12,24 +12,31 @@ Enforces:
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
+import os
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import ExplicitConfirmation, StrictRequest, error_response
+from backend.app.db.models import CandidateFact
 from backend.app.domain import hosted_drafting
+from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.domain.application_preparation import (
     ApplicationDraft,
     ApplicationPreparationError,
 )
 from backend.app.evaluation.budget import BudgetExceededError
-from backend.app.evaluation.credentials import load_provider_credentials
+from backend.app.domain.ai_gateway import AITaskType, ClassificationLevel, TaskPayload
+from backend.app.evaluation.credentials import is_local_ollama_model, load_provider_credentials, normalize_ollama_base_url
+from backend.app.evaluation.provider_vault import read_vault, update_vault
 from backend.app.evaluation.provider_connection import ConnectionStatus, ProviderName, check_provider_connection
 from backend.app.services import answer_bank as answer_service
 from backend.app.services import candidate_profile as profile_service
 from backend.app.services.ai_service import ai_service
+from backend.app.services.candidate_evidence import facts_with_active_sources
 from backend.app.services.application_preparation import (
     approve_hosted_draft, local_tailoring_error_status, prepare_application_draft, prepare_hosted_application_draft,
 )
@@ -44,13 +51,16 @@ class GenerateDraftRequest(BaseModel):
     job_posting_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
     fact_ids: list[str] | None = Field(default=None, description="Optional subset of facts to include")
     hosted_approval_token: str | None = Field(default=None, min_length=1, max_length=128)
+    hosted_provider: hosted_drafting.HostedProvider = "groq"
 
 
 class ApproveHostedDraftRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     job_posting_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
-    consent_version: Literal[hosted_drafting.CONSENT_VERSION]
+    consent_version: Literal[hosted_drafting.CONSENT_VERSION, hosted_drafting.MULTI_PROVIDER_CONSENT_VERSION,
+                             hosted_drafting.NATIVE_CONSENT_VERSION]
+    provider: hosted_drafting.HostedProvider = "groq"
 
 
 class AnswerQuestionRequest(BaseModel):
@@ -84,6 +94,7 @@ class GatewayStatus(BaseModel):
     live_inference_authorized: bool
     hosted_drafting_available: bool
     hosted_draft_consent_version: str
+    hosted_provider_consents: dict[hosted_drafting.HostedProvider, str]
     provider_configuration_error: str | None
     has_anthropic_key: bool
     has_openai_key: bool
@@ -134,7 +145,8 @@ class SpendApprovalResponse(BaseModel):
 
 
 class AiDraftResponse(ApplicationDraft):
-    generation_mode: Literal["OFFLINE_MOCK", "OLLAMA", "GROQ_PUBLIC_RANKING"]
+    generation_mode: Literal["OFFLINE_MOCK", "OLLAMA", "GROQ_PUBLIC_RANKING",
+                             "HOSTED_PUBLIC_RANKING", "HOSTED_NATIVE_PUBLIC_RANKING"]
     cost_usd: float
 
 
@@ -207,6 +219,84 @@ def verify_provider_connection(
     )
 
 
+class ProviderVaultUpdate(StrictRequest):
+    provider: ProviderName
+    api_key: SecretStr | None = None
+    remove_key: bool = False
+    base_url: str | None = Field(default=None, max_length=200)
+    model: str | None = Field(default=None, max_length=150)
+
+
+class ProviderVaultStatus(BaseModel):
+    available: bool
+
+
+class ProviderVaultSaved(BaseModel):
+    saved: bool
+
+
+class LocalInferenceOutcome(BaseModel):
+    status: Literal["VERIFIED"]
+    model: str
+
+
+@router.get("/providers/vault", response_model=ProviderVaultStatus)
+def provider_vault_status(response: Response, _guard: None = Depends(require_local_same_origin)) -> dict[str, bool]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return {"available": read_vault() is not None}
+    except (OSError, ValueError, RuntimeError):
+        return {"available": False}
+
+
+@router.put("/providers/vault", response_model=ProviderVaultSaved, responses={422: error_response("Invalid provider settings"), 503: error_response("Provider vault unavailable")})
+def save_provider_vault(payload: ProviderVaultUpdate, response: Response,
+                        _guard: None = Depends(require_local_same_origin)) -> dict[str, bool]:
+    response.headers["Cache-Control"] = "no-store"
+    if payload.provider == "ollama":
+        if payload.api_key is not None or payload.remove_key or not payload.model or not payload.base_url:
+            raise HTTPException(422, "AI_PROVIDER_SETTINGS_INVALID")
+        url = normalize_ollama_base_url(payload.base_url)
+        if url is None or not is_local_ollama_model(payload.model):
+            raise HTTPException(422, "AI_PROVIDER_SETTINGS_INVALID")
+        changes = {"HIRE_STEWARD_OLLAMA_BASE_URL": url, "HIRE_STEWARD_OLLAMA_MODEL": payload.model}
+    else:
+        key = payload.api_key.get_secret_value() if payload.api_key is not None else ""
+        if (payload.base_url is not None or payload.model is not None or (payload.remove_key and payload.api_key is not None)
+                or (not payload.remove_key and (not 8 <= len(key) <= 1024 or not key.isascii()
+                                                or not key.isprintable() or any(char.isspace() for char in key)))):
+            raise HTTPException(422, "AI_PROVIDER_SETTINGS_INVALID")
+        changes = {f"HIRE_STEWARD_{payload.provider.upper()}_API_KEY": key}
+    if any(name in os.environ for name in changes):
+        raise HTTPException(422, "AI_PROVIDER_SETTINGS_MANAGED_BY_LAUNCHER")
+    try:
+        update_vault(changes)
+    except (OSError, ValueError, RuntimeError):
+        raise HTTPException(503, "AI_VAULT_UNAVAILABLE") from None
+    return {"saved": True}
+
+
+class LocalInferenceCheck(StrictRequest):
+    confirm: ExplicitConfirmation
+
+
+@router.post("/providers/ollama/inference-check", response_model=LocalInferenceOutcome, responses={503: error_response("Local inference unavailable")})
+def check_ollama_inference(payload: LocalInferenceCheck, response: Response,
+                           _guard: None = Depends(require_local_same_origin)) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
+    result = ai_service.execute_task(
+        None, TaskPayload(task_name=AITaskType.APPLICATION_DRAFT.value,
+                          privacy_level=ClassificationLevel.PUBLIC_JOB_DATA,
+                          prompt='Return exactly this JSON object: {"ready":true}'),
+        preferred_provider="ollama", allow_fallback=False,
+    )
+    if (not result.success or result.provider_id != "ollama"
+            or not isinstance(result.structured_output, dict) or result.structured_output.get("ready") is not True
+            or set(result.structured_output) != {"ready"}):
+        raise HTTPException(503, "AI_LOCAL_INFERENCE_CHECK_FAILED")
+    return {"status": "VERIFIED", "model": result.model_alias}
+
+
 @router.post("/approve-spend", response_model=SpendApprovalResponse, responses={400: {"description": "Spend not permitted"}})
 def approve_ai_spend(
     payload: ApproveSpendRequest,
@@ -236,7 +326,7 @@ def approve_ai_spend(
     403: error_response("Hosted drafting disabled"), 404: error_response("Posting not found"),
     409: error_response("Posting provenance or budget unavailable"), 503: error_response("Groq unavailable"),
 })
-def approve_groq_draft(
+def approve_public_ranking(
     payload: ApproveHostedDraftRequest,
     response: Response,
     session: Session = Depends(get_session),
@@ -244,7 +334,9 @@ def approve_groq_draft(
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     try:
-        return approve_hosted_draft(session, payload.job_posting_id)
+        if payload.consent_version != hosted_drafting.consent_version(payload.provider):
+            raise HTTPException(422, "AI_HOSTED_CONSENT_VERSION_MISMATCH")
+        return approve_hosted_draft(session, payload.job_posting_id, payload.provider)
     except ApplicationPreparationError as exc:
         status_code = 404 if exc.code == "POSTING_NOT_FOUND" else local_tailoring_error_status(exc.code) or 422
         raise HTTPException(status_code=status_code, detail=exc.code) from None
@@ -276,8 +368,10 @@ def generate_application_draft(
 
     try:
         if payload.hosted_approval_token:
-            draft, cost = prepare_hosted_application_draft(session, payload.job_posting_id, payload.hosted_approval_token, payload.fact_ids)
-            mode = "GROQ_PUBLIC_RANKING"
+            draft, cost = prepare_hosted_application_draft(
+                session, payload.job_posting_id, payload.hosted_approval_token, payload.fact_ids, provider=payload.hosted_provider,
+            )
+            mode = hosted_drafting.generation_mode(payload.hosted_provider)
         else:
             draft = prepare_application_draft(
                 session, posting_id=payload.job_posting_id, fact_ids=payload.fact_ids, use_local_model=mode == "OLLAMA",
@@ -319,6 +413,16 @@ def answer_application_question(
     )
     for ans in answers:
         if ans.question.strip().casefold() == norm_q:
+            fact_ids = set(ans.fact_ids or [])
+            if fact_ids:
+                try:
+                    verified = set(session.scalars(select(CandidateFact.id).where(
+                        CandidateFact.id.in_(fact_ids), CandidateFact.verification_state == FactVerificationState.USER_VERIFIED,
+                    )))
+                    if fact_ids != verified or fact_ids != facts_with_active_sources(session, sorted(fact_ids)):
+                        continue
+                except SQLAlchemyError:
+                    raise HTTPException(status_code=503, detail="CANDIDATE_EVIDENCE_UNAVAILABLE") from None
             return {
                 "source": "ANSWER_BANK",
                 "answer_id": ans.id,

@@ -2,9 +2,12 @@ import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'reac
 import { api, ApiError } from '../api/client';
 import type { ManualHandoffPacket, TrackedApplicationDetail } from '../types';
 import { GmailApplicationPanel } from './GmailApplicationPanel';
+import { GmailDraftPanel } from './GmailDraftPanel';
 import { LeverApplicationPanel } from './LeverApplicationPanel';
 import { BrowserApplicationPanel } from './BrowserApplicationPanel';
 import { DeliveryHistory } from './DeliveryHistory';
+import { ApplicationChannel } from './ApplicationChannel';
+import { CandidateExtensionHandoff } from './ControlledExtensionHandoff';
 
 interface ManualHandoffModalProps {
   applicationId: string;
@@ -265,6 +268,9 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
         {/* Content Body */}
         <div style={{ padding: '20px', overflowY: 'auto', flex: 1 }}>
           {delivery && (delivery.attempts.length > 0 || delivery.related_hold) && <DeliveryHistory delivery={delivery} />}
+          {reconciliationOnly && delivery?.attempts.some(row => row.channel === 'GMAIL_DRAFT' && row.can_attest) && (
+            <p><a href="https://mail.google.com/mail/u/0/#drafts" target="_blank" rel="noreferrer">Open Gmail Drafts</a></p>
+          )}
           {isLoading && (
             <div role="status" style={{ textAlign: 'center', padding: '40px', color: '#64748b' }}>
               {reconciliationOnly ? 'Checking the current application version…' : 'Preparing application materials and checking eligibility…'}
@@ -343,6 +349,7 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
                 </div>
               )}
               {packet.instructions && <p>{packet.instructions}</p>}
+              {packet.application_route && <ApplicationChannel route={packet.application_route} />}
               {copyError && <p role="alert">{copyError}</p>}
 
               {/* Materials Tabs Header */}
@@ -504,6 +511,15 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
 
               </div>}
 
+              {!reconciliationOnly && !delivery?.related_hold && !confirmSuccess && packet.handoff_plan_id
+                && (packet.material_status === 'VERIFIED_APPROVED' || delivery?.attempts.some(row => row.channel === 'GMAIL_DRAFT')) && (
+                <GmailDraftPanel key={packet.handoff_plan_id} planId={packet.handoff_plan_id}
+                  publishedRecipient={packet.application_route?.recipient}
+                  disabled={isConfirming || Boolean(dispatchChannel)} onChanged={onDispatchSettled} />
+              )}
+              {!reconciliationOnly && !reconciliation && !confirmSuccess && packet.handoff_plan_id
+                && packet.application_route?.channel === 'CHROME_ASSISTED' &&
+                <CandidateExtensionHandoff planId={packet.handoff_plan_id} disabled={isConfirming || Boolean(dispatchChannel)} />}
               {dispatchChannel && <p role="status">Close Handoff and refresh the delivery outcome before using another application channel.</p>}
               {!reconciliationOnly && !reconciliation && !delivery?.related_hold && (!expectedPlanId || !confirmSuccess) && gmailPlanId && (!dispatchChannel || dispatchChannel === 'GMAIL') && (
                 <GmailApplicationPanel key={`gmail:${gmailPlanId}`} planId={gmailPlanId}
@@ -528,6 +544,7 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
               )}
               {!reconciliationOnly && !reconciliation && !delivery?.related_hold && !confirmSuccess && packet.browser_dispatch_plan_id && (!dispatchChannel || dispatchChannel === 'BROWSER') && (
                 <BrowserApplicationPanel key={packet.browser_dispatch_plan_id} planId={packet.browser_dispatch_plan_id}
+                  controlled={packet.browser_delivery_controlled ?? undefined}
                   disabled={isConfirming} onStarted={() => startDispatch('BROWSER')} onSettled={finishDispatch}
                   onConfirmed={() => { if (!expectedPlanId) onSubmissionConfirmed?.(); }} />
               )}

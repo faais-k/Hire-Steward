@@ -28,6 +28,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from backend.app.evaluation.credentials import _is_local_absolute_path
 
 GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
+GMAIL_COMPOSE_SCOPE = "https://www.googleapis.com/auth/gmail.compose"
+GMAIL_DRAFT_ENDPOINT = "https://gmail.googleapis.com/gmail/v1/users/me/drafts"
 GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 GOOGLE_REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
@@ -62,11 +64,14 @@ class GmailSendResult:
     error_code: str | None = None
 
 
-def _environment_settings() -> GmailOAuthSettings | None:
-    client_id = os.getenv("HIRE_STEWARD_GMAIL_CLIENT_ID", "").strip()
-    secret = os.getenv("HIRE_STEWARD_GMAIL_CLIENT_SECRET", "").strip()
-    key = os.getenv("HIRE_STEWARD_GMAIL_TOKEN_KEY", "").strip()
-    directory = os.getenv("HIRE_STEWARD_GMAIL_TOKEN_DIR", "").strip()
+def _environment_settings(*, draft_only: bool = False) -> GmailOAuthSettings | None:
+    prefix = "HIRE_STEWARD_GMAIL_DRAFT_" if draft_only else "HIRE_STEWARD_GMAIL_"
+    client_id = os.getenv(f"{prefix}CLIENT_ID", "").strip()
+    secret = os.getenv(f"{prefix}CLIENT_SECRET", "").strip()
+    key = os.getenv(f"{prefix}TOKEN_KEY", "").strip()
+    directory = os.getenv(f"{prefix}TOKEN_DIR", "").strip()
+    if draft_only and client_id and client_id == os.getenv("HIRE_STEWARD_GMAIL_CLIENT_ID", "").strip():
+        raise GmailConnectionError("GMAIL_DRAFT_REQUIRES_SEPARATE_CLIENT")
     if not any((client_id, secret, key, directory)):
         return None
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}\.apps\.googleusercontent\.com", client_id) or not all((secret, key, directory)):
@@ -89,7 +94,7 @@ class _StoredTokens(BaseModel):
 
 
 class _TokenStore:
-    def __init__(self, settings: GmailOAuthSettings) -> None:
+    def __init__(self, settings: GmailOAuthSettings, *, draft_only: bool = False) -> None:
         directory = settings.directory
         if not _is_local_absolute_path(directory) or ".." in directory.parts:
             raise GmailConnectionError("GMAIL_TOKEN_STORAGE_UNAVAILABLE")
@@ -103,7 +108,7 @@ class _TokenStore:
                 raise OSError
             if os.name != "nt" and (directory.stat().st_mode & 0o077):
                 raise OSError
-            self.path = directory / "gmail-oauth-token.enc"
+            self.path = directory / ("gmail-draft-oauth-token.enc" if draft_only else "gmail-oauth-token.enc")
             self.cipher = Fernet(settings.encryption_key)
         except (OSError, ValueError, RuntimeError):
             raise GmailConnectionError("GMAIL_TOKEN_STORAGE_UNAVAILABLE") from None
@@ -183,8 +188,11 @@ class _CallbackServer(HTTPServer):
 
 
 class GmailConnection:
-    def __init__(self, *, settings: GmailOAuthSettings | None = None, transport: httpx.BaseTransport | None = None):
+    def __init__(self, *, settings: GmailOAuthSettings | None = None, transport: httpx.BaseTransport | None = None,
+                 draft_only: bool = False):
         self._settings = settings
+        self._draft_only = draft_only
+        self._oauth_scope = GMAIL_COMPOSE_SCOPE if draft_only else GMAIL_SEND_SCOPE
         self._transport = transport
         self._lock = Lock()
         self._pending: _Pending | None = None
@@ -192,7 +200,12 @@ class GmailConnection:
         self._revoking = False
 
     def _configuration(self) -> GmailOAuthSettings | None:
-        return self._settings or _environment_settings()
+        if self._settings is not None:
+            return self._settings
+        return _environment_settings(draft_only=True) if self._draft_only else _environment_settings()
+
+    def _store(self, settings: GmailOAuthSettings) -> _TokenStore:
+        return _TokenStore(settings, draft_only=self._draft_only)
 
     def _http_client(self) -> httpx.Client:
         return httpx.Client(
@@ -206,7 +219,7 @@ class GmailConnection:
                 settings = self._configuration()
                 if settings is None:
                     return {"state": "not_configured", "error": None}
-                tokens = _TokenStore(settings).read()
+                tokens = self._store(settings).read()
             except GmailConnectionError as error:
                 return {"state": "unavailable", "error": error.code}
             if self._pending is not None:
@@ -227,7 +240,7 @@ class GmailConnection:
                 raise GmailConnectionError("GMAIL_NOT_CONFIGURED")
             if self._pending is not None or self._revoking:
                 raise GmailConnectionError("GMAIL_CONNECTION_PENDING", 409)
-            if _TokenStore(settings).read() is not None:
+            if self._store(settings).read() is not None:
                 raise GmailConnectionError("GMAIL_REVOKE_EXISTING_CONNECTION_FIRST", 409)
             state, verifier = token_urlsafe(32), token_urlsafe(48)
             challenge = urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -247,7 +260,7 @@ class GmailConnection:
                 raise GmailConnectionError("GMAIL_CALLBACK_UNAVAILABLE") from None
         return f"{GOOGLE_AUTH_ENDPOINT}?{urlencode({
             'client_id': settings.client_id, 'redirect_uri': redirect_uri, 'response_type': 'code',
-            'scope': GMAIL_SEND_SCOPE, 'state': state, 'code_challenge': challenge, 'code_challenge_method': 'S256',
+            'scope': self._oauth_scope, 'state': state, 'code_challenge': challenge, 'code_challenge_method': 'S256',
             'access_type': 'offline', 'prompt': 'consent',
         })}"
 
@@ -317,7 +330,7 @@ class GmailConnection:
             if code is None or not 0 < len(code) <= 4096 or not code.isascii():
                 return False
             tokens = self._exchange(pending, code)
-            _TokenStore(pending.settings).write(tokens, create_only=True)
+            self._store(pending.settings).write(tokens, create_only=True)
             error = None
             return True
         except GmailConnectionError as failure:
@@ -346,8 +359,8 @@ class GmailConnection:
                         raise ValueError
                     data = _read_provider_object(response)
             # An omitted refresh scope inherits the exact scope accepted on exchange.
-            scope = data.get("scope", GMAIL_SEND_SCOPE if previous_refresh is not None else "")
-            if not isinstance(scope, str) or scope.split() != [GMAIL_SEND_SCOPE]:
+            scope = data.get("scope", self._oauth_scope if previous_refresh is not None else "")
+            if not isinstance(scope, str) or scope.split() != [self._oauth_scope]:
                 raise ValueError
             expiry = data.get("expires_in")
             if data.get("token_type") != "Bearer" or type(expiry) is not int or not 0 < expiry <= 86400:
@@ -369,7 +382,7 @@ class GmailConnection:
             raise GmailConnectionError("GMAIL_REVOCATION_PENDING", 409)
         if self._pending is not None:
             raise GmailConnectionError("GMAIL_CONNECTION_PENDING", 409)
-        store = _TokenStore(settings)
+        store = self._store(settings)
         tokens = store.read()
         if tokens is None:
             raise GmailConnectionError("GMAIL_NOT_CONNECTED", 409)
@@ -411,6 +424,8 @@ class GmailConnection:
         self, message: bytes, *, authorize_dispatch: Callable[[], None] | None = None, expected_scope: str | None = None,
     ) -> GmailSendResult:
         """Attempt delivery once. The caller owns approval, recipient checks and outbox state."""
+        if self._draft_only:
+            raise GmailConnectionError("GMAIL_SEND_SCOPE_REQUIRED", 403)
         if not isinstance(message, bytes) or not 0 < len(message) <= GMAIL_MAX_MESSAGE_BYTES:
             raise GmailConnectionError("GMAIL_MESSAGE_INVALID", 422)
         raw = urlsafe_b64encode(message).decode("ascii")
@@ -438,6 +453,60 @@ class GmailConnection:
             except (httpx.HTTPError, ValueError, RecursionError):
                 return GmailSendResult("UNKNOWN", error_code="GMAIL_SEND_OUTCOME_UNKNOWN")
 
+    def create_prepared_draft(
+        self, message: bytes, *, authorize: Callable[[], None], expected_scope: str,
+    ) -> GmailSendResult:
+        """Place reviewed MIME in the candidate's Drafts folder with a single POST."""
+        if not self._draft_only:
+            raise GmailConnectionError("GMAIL_DRAFT_SCOPE_REQUIRED", 403)
+        if not isinstance(message, bytes) or not 0 < len(message) <= GMAIL_MAX_MESSAGE_BYTES:
+            raise GmailConnectionError("GMAIL_MESSAGE_INVALID", 422)
+        with self._lock:
+            settings, store, tokens = self._active_connection()
+            if not compare_digest(expected_scope, self._scope(settings, tokens)):
+                raise GmailConnectionError("INTEGRATION_CONNECTION_CONFIGURATION_CHANGED", 409)
+            if tokens.expires_at - datetime.now(timezone.utc) <= _REFRESH_BEFORE_EXPIRY:
+                tokens = self._refresh(settings, store, tokens)
+            authorize()
+            try:
+                with self._http_client() as client:
+                    with client.stream("POST", GMAIL_DRAFT_ENDPOINT, json={
+                        "message": {"raw": urlsafe_b64encode(message).decode("ascii")},
+                    }, headers={"Authorization": f"Bearer {tokens.access_token}"}) as response:
+                        if response.status_code in _SEND_REJECTED_STATUS:
+                            return GmailSendResult("REJECTED", error_code="GMAIL_DRAFT_REJECTED")
+                        if response.status_code not in {200, 201}:
+                            raise ValueError
+                        draft_id = _read_provider_object(response).get("id")
+                if not isinstance(draft_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", draft_id):
+                    raise ValueError
+                return GmailSendResult("ACCEPTED", provider_message_id=draft_id)
+            except (httpx.HTTPError, ValueError, RecursionError):
+                return GmailSendResult("UNKNOWN", error_code="GMAIL_DRAFT_OUTCOME_UNKNOWN")
+
+    def check_draft(self, draft_id: str, *, expected_scope: str) -> Literal["PRESENT", "NOT_FOUND", "UNKNOWN"]:
+        """Look up only the known draft ID. Absence cannot prove whether it was sent."""
+        if not self._draft_only or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", draft_id):
+            raise GmailConnectionError("GMAIL_DRAFT_ID_INVALID", 422)
+        with self._lock:
+            settings, store, tokens = self._active_connection()
+            if not compare_digest(expected_scope, self._scope(settings, tokens)):
+                raise GmailConnectionError("INTEGRATION_CONNECTION_CONFIGURATION_CHANGED", 409)
+            if tokens.expires_at - datetime.now(timezone.utc) <= _REFRESH_BEFORE_EXPIRY:
+                tokens = self._refresh(settings, store, tokens)
+            try:
+                with self._http_client() as client:
+                    with client.stream("GET", f"{GMAIL_DRAFT_ENDPOINT}/{draft_id}", params={"fields": "id"}, headers={
+                        "Authorization": f"Bearer {tokens.access_token}",
+                    }) as response:
+                        if response.status_code == 404:
+                            return "NOT_FOUND"
+                        if response.status_code == 200 and _read_provider_object(response).get("id") == draft_id:
+                            return "PRESENT"
+            except (httpx.HTTPError, ValueError, RecursionError):
+                pass
+        return "UNKNOWN"
+
     def revoke(self) -> None:
         with self._lock:
             settings = self._configuration()
@@ -446,7 +515,7 @@ class GmailConnection:
             if self._revoking or (self._pending is not None and self._pending.claimed):
                 raise GmailConnectionError("GMAIL_CONNECTION_PENDING", 409)
             self._pending = None
-            store = _TokenStore(settings)
+            store = self._store(settings)
             tokens = store.read()
             if tokens is None:
                 self._error = None

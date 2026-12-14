@@ -16,7 +16,7 @@ export function CandidateSetup({ profile, verifiedFacts, onNavigate }: {
         ? 'Name and email saved' : 'Add a name and contact email for application materials'}</span></div>
         <button type="button" className="btn-secondary" onClick={() => onNavigate('profile')}>Edit my profile</button></li>
       <li><div><strong>Résumé and evidence</strong><span>{verifiedFacts
-        ? verifiedFacts + ' verified candidate facts' : 'Upload a PDF or DOCX. Review and verify supported facts individually.'}</span></div>
+        ? verifiedFacts + ' verified candidate facts' : 'Upload a PDF, DOCX or supported LaTeX source. Review and verify facts individually.'}</span></div>
         <button type="button" className="btn-secondary" onClick={() => onNavigate('evidence')}>Upload or review résumé</button></li>
       <li><div><strong>Job preferences</strong><span>{hasLocation
         ? 'Review your role, workplace and salary preferences' : 'Set target roles and locations. Availability and links are optional.'}</span></div>

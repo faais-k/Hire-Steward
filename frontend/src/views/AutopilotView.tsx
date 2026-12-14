@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api } from '../api/client';
 import type { CampaignCandidate, CampaignDraft, CampaignStatus } from '../types';
 import { ManualHandoffModal } from '../components/ManualHandoffModal';
+import { ApplicationChannel } from '../components/ApplicationChannel';
 
 type PacketValidation = NonNullable<CampaignStatus['packet_validation']>;
 
@@ -26,6 +27,22 @@ const ERRORS: Record<string, string> = {
   CAMPAIGN_DRAFT_STALE: 'The posting or evidence has changed. Use Preparation to work from current information.',
 };
 
+const CANDIDATE_REASONS: Record<string, string> = {
+  OUTSIDE_TARGET_ROLES: 'The job title and team do not match your target roles. Check your role preferences in Settings.',
+  BROADENED_ROLES_DISABLED: 'The job falls in an excluded role category. Check your targeting preferences in Settings.',
+  OUTSIDE_TARGET_WORKPLACE: 'The job’s workplace arrangement is outside your preferences.',
+  OUTSIDE_TARGET_LOCATIONS: 'The job’s location is outside your preferences.',
+  WORKPLACE_UNKNOWN: 'The posting does not establish its workplace arrangement.',
+  LOCATION_UNKNOWN: 'The posting does not establish its work location.',
+  SPONSORSHIP_UNKNOWN: 'The posting does not establish whether the employer offers the required sponsorship.',
+  UNPAID_INDICATOR: 'The posting contains explicit unpaid-work wording.',
+  QUALIFICATION_CONTRADICTED: 'A mandatory qualification conflicts with the current assessment.',
+  QUALIFICATION_EVIDENCE_INCOMPLETE: 'Review missing evidence for the job’s qualifications.',
+  AI_NATIVE_TOOL_CALL_MISSING: 'The selected Ollama model returned no native evidence call. Check the model in AI settings.',
+  AI_NATIVE_TOOLS_PROVIDER_FAILED: 'Ollama could not complete local evidence retrieval. Check the selected model and connection.',
+  AI_VERIFIED_EVIDENCE_REQUIRED: 'The draft needs verified evidence that matches this job.',
+};
+
 const PACKET_ACTIONS: Record<string, string> = {
   CAMPAIGN_PACKET_NOT_FROZEN: 'Freeze the campaign draft as a packet in Preparation.',
   USER_REVIEW_REQUIRED: 'Review the exact frozen packet in Preparation.',
@@ -33,6 +50,7 @@ const PACKET_ACTIONS: Record<string, string> = {
   APPLICATION_NOT_OPEN_FOR_SUBMISSION: 'The tracked application is closed.',
   FACT_VERIFICATION_INVALID: 'Check the cited facts and active evidence before reviewing a fresh packet.',
   CAMPAIGN_DRAFT_STALE: ERRORS.CAMPAIGN_DRAFT_STALE,
+  GMAIL_DRAFT_NEEDS_ACTION: 'Review the Gmail draft and record the actual outcome.',
   CAMPAIGN_DELIVERY_STOPPED: 'The campaign stopped or changed. Review a fresh packet before delivery.',
   JOB_POSTING_CONTENT_DRIFT: ERRORS.CAMPAIGN_DRAFT_STALE,
 };
@@ -45,8 +63,13 @@ function scanStatus(run: NonNullable<CampaignStatus['latest_run']>) {
 }
 
 function packetStatus(validation: PacketValidation) {
+  if (validation.reason_code === 'CANDIDATE_FORM_INSPECTION_QUEUED') return 'A read-only employer form inspection is queued.';
+  if (validation.reason_code === 'CANDIDATE_FORM_REVIEW_REQUIRED') return 'Form inspection finished. Open Handoff to inspect and approve the current form.';
+  if (validation.state === 'VALIDATED' && validation.reason_code) return 'The packet passed local checks. Open Handoff to resolve the employer form step.';
   if (validation.state === 'VALIDATED') return 'The exact frozen packet passed current local checks.';
-  if (validation.state === 'EXECUTING') return 'Approved browser delivery is queued. Refresh the validation or open System Health to check the task.';
+  if (validation.state === 'EXECUTING') return validation.reason_code === 'STANDING_LEVER_QUEUED'
+    ? 'Standing Lever delivery is queued. Refresh the validation or open System Health to check the task.'
+    : 'Approved browser delivery is queued. Refresh the validation or open System Health to check the task.';
   if (validation.state === 'TRACKING') {
     return validation.application_status
       ? `Application tracked as ${validation.application_status.toLowerCase().replaceAll('_', ' ')}.`
@@ -71,8 +94,9 @@ function dispatchStatus({ channel, status }: PacketValidation['dispatches'][numb
   }
 }
 
-export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onOpenSources, onOpenSettings, onApplicationChanged }: {
+export function AutopilotView({ active, candidateMode = false, onOpenPreparation, onOpenPipeline, onOpenSources, onOpenSettings, onApplicationChanged }: {
   active: boolean;
+  candidateMode?: boolean;
   onOpenPreparation: (draft: CampaignDraft) => void;
   onOpenPipeline?: () => void;
   onOpenSources?: () => void;
@@ -83,6 +107,7 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onOpe
   const [draft, setDraft] = useState<CampaignDraft>();
   const [limit, setLimit] = useState(25);
   const [scheduled, setScheduled] = useState(false);
+  const [scheduleHour, setScheduleHour] = useState(23);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -104,6 +129,7 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onOpe
     if (!current) return;
     setLimit(current.candidate_limit);
     setScheduled(current.scheduled);
+    setScheduleHour(current.schedule_hour ?? 23);
   };
 
   const perform = async (action: () => Promise<void>) => {
@@ -169,7 +195,7 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onOpe
     event.preventDefault();
     if (!campaign) return;
     void perform(async () => {
-      const settings = await api.updateCampaign(campaign.revision, { candidate_limit: limit, scheduled });
+      const settings = await api.updateCampaign(campaign.revision, { candidate_limit: limit, scheduled, schedule_hour: scheduleHour });
       setCampaign({ ...campaign, ...settings });
       setNotice('Autopilot settings saved.');
     });
@@ -182,7 +208,24 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onOpe
       setCampaign({ ...campaign, ...settings });
       setScheduled(settings.scheduled);
       setDraft(undefined);
-      setNotice(settings.enabled ? 'Local Autopilot enabled.' : 'Autopilot stopped. Pending work can no longer advance.');
+      if (settings.enabled && candidateMode) {
+        await api.startCampaign();
+        setNotice('Auto Apply started. The worker will discover and prepare eligible opportunities.');
+      } else {
+        setNotice(settings.enabled ? 'Local Autopilot enabled.' : 'Autopilot stopped. Pending work can no longer advance.');
+      }
+      await load();
+    });
+  };
+
+  const pauseOrResume = () => {
+    if (!campaign?.enabled) return;
+    void perform(async () => {
+      const settings = await api.updateCampaign(campaign.revision, { paused: !campaign.paused });
+      setCampaign({ ...campaign, ...settings });
+      setDraft(undefined);
+      setNotice(settings.paused ? 'Autopilot paused. Queued work and earlier campaign delivery approvals are fenced.'
+        : 'Autopilot resumed. Queue a fresh scan or wait for the daily schedule.');
       await load();
     });
   };
@@ -202,9 +245,11 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onOpe
           <button ref={refreshButton} type="button" className="btn-secondary" disabled={busy} onClick={() => { void perform(load); }}>Refresh results</button>
           {campaign && <>
             <button type="button" className="btn-primary" disabled={busy} onClick={toggle}>
-              {campaign.enabled ? 'Stop Autopilot' : 'Enable local Autopilot'}
+              {campaign.enabled ? 'Stop Autopilot' : candidateMode ? 'Start Auto Apply' : 'Enable local Autopilot'}
             </button>
-            <button type="button" className="btn-secondary" disabled={busy || !campaign.enabled}
+            {campaign.enabled && <button type="button" className="btn-secondary" disabled={busy}
+              onClick={pauseOrResume}>{campaign.paused ? 'Resume Autopilot' : 'Pause Autopilot'}</button>}
+            <button type="button" className="btn-secondary" disabled={busy || !campaign.enabled || campaign.paused}
               onClick={() => { void perform(async () => {
                 const queued = await api.startCampaign();
                 setNotice(queued.created ? 'Scan queued. A running worker will pick it up.' : 'A scan has already been recorded for today.');
@@ -222,7 +267,11 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onOpe
               <label htmlFor="campaign-limit">Maximum opportunities per scan</label>
               <input className="form-input" id="campaign-limit" type="number" min="1" max="100" required
                 value={Number.isFinite(limit) ? limit : ''} onChange={event => setLimit(event.target.valueAsNumber)} />
-              <p><label><input type="checkbox" checked={scheduled} onChange={event => setScheduled(event.target.checked)} /> Schedule daily at 11:00 p.m. India time</label></p>
+              <p><label><input type="checkbox" checked={scheduled} onChange={event => setScheduled(event.target.checked)} /> Schedule a daily scan</label></p>
+              {scheduled && <label>Start hour in India time (0–23)
+                <input className="form-input" type="number" min="0" max="23" required
+                  value={Number.isFinite(scheduleHour) ? scheduleHour : ''} onChange={event => setScheduleHour(event.target.valueAsNumber)} />
+              </label>}
               <button className="btn-secondary" type="submit">Save scan settings</button>
             </fieldset>
           </form>
@@ -238,9 +287,10 @@ export function AutopilotView({ active, onOpenPreparation, onOpenPipeline, onOpe
               return (
                 <li key={candidate.id}>
                   <h3>{candidate.job_title ?? candidate.posting_id}</h3>
+                  {candidate.application_route && <ApplicationChannel route={candidate.application_route} />}
                   <p>{candidate.delivery_state ? DELIVERY_LABELS[candidate.delivery_state] : STAGE_LABELS[candidate.stage]}
                     {!candidate.delivery_state && candidate.reason_code
-                      ? ` · ${candidate.reason_code.toLowerCase().replaceAll('_', ' ')}` : ''}</p>
+                      ? ` · ${CANDIDATE_REASONS[candidate.reason_code] ?? candidate.reason_code.toLowerCase().replaceAll('_', ' ')}` : ''}</p>
                   {candidate.delivery_state === 'TRACKING' && validation?.state !== 'TRACKING' && onOpenPipeline &&
                     <button type="button" className="btn-secondary" onClick={onOpenPipeline}>Open Pipeline</button>}
                   {candidate.task_status === 'FAILED' && <p>Processing failed. Check background tasks in System Health.</p>}

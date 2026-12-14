@@ -20,7 +20,7 @@ from backend.app.db.models import (
     JobPostingSnapshot,
     JobSource,
 )
-from backend.app.adapters.candidate_handoff import exact_candidate_application_url
+from backend.app.adapters.candidate_handoff import audited_application_url, exact_candidate_application_url
 from backend.app.adapters.job_sources import JobSourceAdapter
 from backend.app.adapters.source_registry import (
     BOARD_NOT_ALLOWED, SourceDisabledError, is_verified_public_adapter, last_read_permission, require_public_board_authorization,
@@ -563,6 +563,8 @@ def fenced_page_commit(
                 )
                 if application_url is not None:
                     observation[f"{posting.source}_application_url"] = application_url
+                if (hosted_form := audited_application_url(posting.apply_url)) is not None:
+                    observation["hosted_form_url"] = hosted_form
 
             existing_stmt = select(JobPosting).where(
                 JobPosting.subscription_id == subscription_id,

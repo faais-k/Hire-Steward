@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { LOOPBACK_AUTH_HEADERS } from '../helpers/auth_headers';
+import { attachSyntheticFactSource } from '../helpers/evidence';
 
 test.describe('Tier 3: Combination 04 - Candidate Truth RAG Retrieval, Resume Tailoring & Cover Letter Drafting', () => {
   let sampleJobPostingId = '';
@@ -11,29 +12,17 @@ test.describe('Tier 3: Combination 04 - Candidate Truth RAG Retrieval, Resume Ta
       headers: LOOPBACK_AUTH_HEADERS,
       data: {
         fact_type: 'SKILL',
-        value_json: {
-          name: 'Distributed Systems & PostgreSQL',
-          years: 6,
-          technologies: ['PostgreSQL', 'FastAPI', 'Docker', 'Python'],
-        },
+        value: { name: 'Distributed Systems & PostgreSQL' },
       },
     });
 
-    if (factRes.status() === 201) {
-      const factBody = await factRes.json();
-      sampleFactId = factBody.id;
-    } else {
-      // Fetch existing facts
-      const listRes = await request.get('/api/v1/facts', {
-        headers: LOOPBACK_AUTH_HEADERS,
-      });
-      if (listRes.status() === 200) {
-        const facts = await listRes.json();
-        if (facts.length > 0) {
-          sampleFactId = facts[0].id;
-        }
-      }
-    }
+    expect(factRes.status()).toBe(201);
+    sampleFactId = (await factRes.json()).fact_id;
+    expect(sampleFactId).toBeTruthy();
+    await attachSyntheticFactSource(request, sampleFactId, 'Distributed Systems & PostgreSQL');
+    const verified = await request.post(`/api/v1/facts/${sampleFactId}/verify`, { headers: LOOPBACK_AUTH_HEADERS });
+    await expect(verified).toBeOK();
+    expect((await verified.json()).verification_state).toBe('USER_VERIFIED');
 
     // 2. Ingest a job vacancy requiring backend & database technologies
     const intakeRes = await request.post('/api/v1/jobs/intake', {
@@ -67,9 +56,11 @@ test.describe('Tier 3: Combination 04 - Candidate Truth RAG Retrieval, Resume Ta
     expect(body.answer).toBeDefined();
     expect(typeof body.answer).toBe('string');
     expect(body.answer.length).toBeGreaterThan(10);
-    expect(body.confidence).toBeGreaterThanOrEqual(0.0);
-    expect(Array.isArray(body.fact_ids)).toBe(true);
-    expect(Array.isArray(body.provenance)).toBe(true);
+    expect(body.source).toBe('VERIFIED_EVIDENCE');
+    expect(body.fact_ids).toContain(sampleFactId);
+    expect(body.provenance).toEqual(expect.arrayContaining([expect.objectContaining({
+      fact_id: sampleFactId, document_version_id: expect.any(String),
+    })]));
   });
 
   test('2. Missing evidence queries return INSUFFICIENT_DATA with explicit gaps (Zero Hallucination)', async ({
@@ -122,6 +113,7 @@ test.describe('Tier 3: Combination 04 - Candidate Truth RAG Retrieval, Resume Ta
       headers: LOOPBACK_AUTH_HEADERS,
       data: {
         job_posting_id: sampleJobPostingId,
+        fact_ids: [sampleFactId],
       },
     });
     expect(res.status()).toBe(200);
@@ -130,6 +122,7 @@ test.describe('Tier 3: Combination 04 - Candidate Truth RAG Retrieval, Resume Ta
     // Invariant: Tailored resume and cover letter are produced without fabrication
     expect(draft.tailored_resume).toBeDefined();
     expect(draft.tailored_resume.length).toBeGreaterThan(20);
+    expect(draft.tailored_resume).toContain('PostgreSQL');
     expect(draft.tailored_cover_letter).toBeDefined();
     expect(draft.tailored_cover_letter.length).toBeGreaterThan(20);
 

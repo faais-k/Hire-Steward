@@ -28,6 +28,7 @@ from backend.app.evaluation.credentials import (
     is_local_ollama_model,
     normalize_ollama_base_url,
 )
+from backend.app.evaluation.native_tools import NativeToolError, NativeToolTurn
 from backend.app.evaluation.schema import (
     EVALUATION_OUTPUT_JSON_SCHEMA,
     ParsedEvaluationOutput,
@@ -91,6 +92,38 @@ class OllamaProviderAdapter(BaseProviderAdapter):
                 headers={"Content-Type": "application/json", "X-No-Store": "true"},
                 json=request_body,
             )
+
+    def tool_turn(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], timeout_seconds: float,
+        *, final_schema: dict[str, Any] | None = None,
+    ) -> NativeToolTurn:
+        request = {
+            "model": self.config.model_alias,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0, "num_predict": min(512, self.config.max_tokens)},
+        }
+        if tools:
+            request["tools"] = tools
+        else:
+            request["format"] = final_schema or "json"
+        response = self._post_chat(request, timeout_seconds)
+        if response.status_code != 200:
+            raise NativeToolError("AI_NATIVE_TOOLS_PROVIDER_FAILED")
+        data = response.json()
+        self._require_completed_response(data)
+        message = data.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            raise NativeToolError("AI_NATIVE_TOOL_MALFORMED_RESPONSE")
+        calls = message.get("tool_calls", [])
+        content = message.get("content", "")
+        if not isinstance(calls, list) or not isinstance(content, str) or len(content) > 4096:
+            raise NativeToolError("AI_NATIVE_TOOL_MALFORMED_RESPONSE")
+        assistant = {"role": "assistant", "content": content}
+        if calls:
+            assistant["tool_calls"] = calls
+        return NativeToolTurn(assistant, content.strip(), calls)
 
     def execute_inference(self, payload: BlindedCasePayload) -> ModelInferenceResponse:
         """Execute evaluation inference against local Ollama instance with schema validation."""

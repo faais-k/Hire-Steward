@@ -471,7 +471,10 @@ def list_facts(session: Session) -> list[CandidateFact]:
     return list(session.scalars(select(CandidateFact).order_by(CandidateFact.created_at.desc())))
 
 
-def _active_fact_sources(session: Session, fact_ids: list[str], *, lock: bool) -> list[CandidateFactEvidence]:
+def list_active_fact_sources(
+    session: Session, fact_ids: list[str], *, lock: bool = False,
+) -> list[CandidateFactEvidence]:
+    """Return provenance from each active document's latest version."""
     if not fact_ids:
         return []
     if lock:
@@ -497,12 +500,12 @@ def _active_fact_sources(session: Session, fact_ids: list[str], *, lock: bool) -
 
 def facts_with_active_sources(session: Session, fact_ids: list[str], *, lock: bool = False) -> set[str]:
     """Return facts linked to an active saved document by a stored passage."""
-    return {source.fact_id for source in _active_fact_sources(session, fact_ids, lock=lock)}
+    return {source.fact_id for source in list_active_fact_sources(session, fact_ids, lock=lock)}
 
 
 def verify_fact(session: Session, fact_id: str, storage: EvidenceStorage) -> CandidateFact:
     with _transaction_context(session):
-        sources = _active_fact_sources(session, [fact_id], lock=True)
+        sources = list_active_fact_sources(session, [fact_id], lock=True)
         fact = session.scalar(select(CandidateFact).where(CandidateFact.id == fact_id).with_for_update())
         if fact is None:
             raise CandidateEvidenceError("FACT_NOT_FOUND", 404)

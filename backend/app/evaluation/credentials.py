@@ -83,14 +83,22 @@ def _read_provider_config(path: Path) -> dict[str, str]:
 def _provider_settings(env: Mapping[str, str] | None) -> tuple[Mapping[str, str], _ProviderConfigurationError | None]:
     source = os.environ if env is None else env
     raw_path = source.get(_PROVIDER_CONFIG_FILE, "")
-    if not raw_path:
-        return source, None
-
     inherited = {name: source[name] for name in _PROVIDER_SETTINGS if name in source}
+    vault: dict[str, str] = {}
+    if env is None:
+        from backend.app.evaluation.provider_vault import read_vault
+
+        try:
+            vault = read_vault() or {}
+        except (OSError, ValueError, RuntimeError):
+            return inherited, "INVALID_PROVIDER_CONFIG_FILE"
+    if not raw_path:
+        return {**vault, **inherited}, None
     try:
         settings = _read_provider_config(Path(raw_path))
     except (OSError, ValueError, RuntimeError):
         return inherited, "INVALID_PROVIDER_CONFIG_FILE"
+    settings.update(vault)
     settings.update(inherited)
     return settings, None
 

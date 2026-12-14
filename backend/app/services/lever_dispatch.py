@@ -26,6 +26,7 @@ from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import SimulationError, SimulationNotFoundError, load_authorized_packet
+from backend.app.services.standing_lever import AuthorityVersion, StandingLeverError, require_before_write, reserve_use
 from backend.app.services.submission_orchestrator import (
     SubmissionLedgerError, check_permit_connection, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery,
 )
@@ -77,6 +78,10 @@ def _configuration() -> tuple[LeverSubmissionCredentials, dict[str, str]]:
 
 def lever_scope(credentials: LeverSubmissionCredentials) -> str:
     return sha256(f"lever-us:application-write:{credentials.site}".encode()).hexdigest()
+
+
+def submission_contract() -> tuple[LeverSubmissionCredentials, dict[str, str]]:
+    return _configuration()
 
 
 def configured_lever_scope() -> str | None:
@@ -158,7 +163,9 @@ def _replay(record: LeverDispatch, plan_id: str, digest: str) -> LeverDispatch:
     return record
 
 
-def send_lever_application(session: Session, plan_id: str, digest: str) -> LeverDispatch:
+def send_lever_application(
+    session: Session, plan_id: str, digest: str, *, standing: AuthorityVersion | None = None,
+) -> LeverDispatch:
     if existing := find_dispatch(session, plan_id):
         return _replay(existing, plan_id, digest)
     try:
@@ -186,11 +193,17 @@ def send_lever_application(session: Session, plan_id: str, digest: str) -> Lever
     dispatch_id = uuid4().hex
     reference = f"lever:{dispatch_id}"
     try:
-        reserve_delivery(session, plan_id, channel="LEVER", source_ref=reference, reviewed_sha256=digest,
-                         destination=f"{prepared.credentials.site}:{prepared.application.posting_id}",
-                         attachment_sha256=prepared.attachment_sha256, connection_scope=lever_scope(prepared.credentials))
-    except SubmissionLedgerError as exc:
-        raise LeverDispatchError(exc.code) from None
+        if standing is not None:
+            require_before_write(session, plan_id, prepared, standing)
+        attempt_id = reserve_delivery(
+            session, plan_id, channel="LEVER", source_ref=reference, reviewed_sha256=digest,
+            destination=f"{prepared.credentials.site}:{prepared.application.posting_id}",
+            attachment_sha256=prepared.attachment_sha256, connection_scope=lever_scope(prepared.credentials),
+        )
+        if standing is not None:
+            reserve_use(session, standing, attempt_id)
+    except (SubmissionLedgerError, StandingLeverError) as exc:
+        raise LeverDispatchError(str(exc)) from None
     record = LeverDispatch(
         id=dispatch_id, posting_id=prepared.posting_id, plan_id=plan_id, submission_sha256=digest,
         resume_pdf_sha256=prepared.attachment_sha256, status="CLAIMED",
@@ -211,6 +224,8 @@ def send_lever_application(session: Session, plan_id: str, digest: str) -> Lever
         current = review_lever_application(session, plan_id, dispatch_id=dispatch_id)
         if current.digest != digest:
             raise LeverDispatchError("LEVER_SUBMISSION_CHANGED")
+        if standing is not None:
+            require_before_write(session, plan_id, current, standing, attempt_id=attempt_id)
         deadline = issue_permit(session, reference, reviewed_sha256=digest, seconds=15,
                                 connection_scope=lever_scope(current.credentials))
         current = review_lever_application(session, plan_id, dispatch_id=dispatch_id)
@@ -220,8 +235,12 @@ def send_lever_application(session: Session, plan_id: str, digest: str) -> Lever
             raise LeverDispatchError("LEVER_SUBMISSION_CHANGED")
         # Hold the authoritative application row until provider receipt and history are settled.
         session.get(TrackedApplication, current.application_id, with_for_update=True, populate_existing=True)
-    except (LeverDispatchError, SubmissionLedgerError) as exc:
-        status, receipt, error = "REJECTED", None, exc.code
+        if standing is not None:
+            require_before_write(session, plan_id, current, standing, attempt_id=attempt_id)
+            if datetime.now(timezone.utc) + timedelta(seconds=10) > deadline:
+                raise LeverDispatchError("LEVER_SUBMISSION_CHANGED")
+    except (LeverDispatchError, SubmissionLedgerError, StandingLeverError) as exc:
+        status, receipt, error = "REJECTED", None, str(exc)
     else:
         outcome = LeverApplicationSubmissionAdapter(current.credentials).submit(current.application)
         status = {"confirmed": "CONFIRMED", "rejected": "REJECTED", "uncertain": "CONFIRMATION_UNKNOWN"}[outcome.status]

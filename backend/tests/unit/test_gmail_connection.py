@@ -104,6 +104,36 @@ def test_gmail_connection_binds_pkce_scope_and_ciphertext_through_revocation(tmp
     assert list(tmp_path.iterdir()) == []
 
 
+def test_compose_connection_uses_a_separate_store_and_posts_only_to_drafts(tmp_path):
+    requests = []
+
+    def provider(request):
+        requests.append(request)
+        if str(request.url) == GOOGLE_TOKEN_ENDPOINT:
+            return httpx.Response(200, json={
+                "access_token": "synthetic-access-response", "refresh_token": "synthetic-refresh-response",
+                "token_type": "Bearer", "scope": gmail_service.GMAIL_COMPOSE_SCOPE, "expires_in": 3600,
+            })
+        assert request.method == "POST" and str(request.url) == gmail_service.GMAIL_DRAFT_ENDPOINT
+        assert base64.urlsafe_b64decode(json.loads(request.content)["message"]["raw"]) == b"reviewed MIME fixture"
+        return httpx.Response(200, json={"id": "draft-fixture", "message": {"id": "different-message-id"}})
+
+    settings = _settings(tmp_path)
+    connection = GmailConnection(settings=settings, transport=httpx.MockTransport(provider), draft_only=True)
+    url = connection.begin()
+    query = parse_qs(urlsplit(url).query)
+    assert query["scope"] == [gmail_service.GMAIL_COMPOSE_SCOPE]
+    assert _callback(url, state=query["state"][0], code="synthetic-code").status_code == 200
+    assert GmailConnection(settings=settings).status()["state"] == "disconnected"
+    with pytest.raises(GmailConnectionError, match="GMAIL_SEND_SCOPE_REQUIRED"):
+        connection.send_prepared_message(b"reviewed MIME fixture")
+    scopes = []
+    result = connection.create_prepared_draft(
+        b"reviewed MIME fixture", authorize=lambda: scopes.append("authorized"), expected_scope=connection.authority_scope(),
+    )
+    assert scopes == ["authorized"] and len(requests) == 2 and result.provider_message_id == "draft-fixture"
+
+
 def test_gmail_connection_refuses_overbroad_scope_and_provider_denial(tmp_path):
     requests = []
 

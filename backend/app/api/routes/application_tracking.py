@@ -14,7 +14,6 @@ from sqlalchemy import func, select
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import PlanApprovalResponse, error_response
-from backend.app.adapters.candidate_handoff import exact_candidate_application_url
 from backend.app.adapters.simulated_ats import SimulatedAtsAdapter
 from backend.app.domain.application_preparation import ApplicationPreparationError
 from backend.app.domain.job_posting import InvalidJobIntakeError, validate_reference_url
@@ -22,7 +21,7 @@ from backend.app.domain.submission_plan import SubmissionPlan
 from backend.app.services.answer_bank import list_answer_items
 from backend.app.services.application_preparation import automatic_tailoring_enabled, prepare_application_draft
 from backend.app.services.candidate_profile import get_or_create_profile
-from backend.app.services.job_discovery import get_recent_public_observation
+from backend.app.services.application_router import ApplicationRoute, recommend_channel
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
@@ -57,7 +56,6 @@ from backend.app.db.models import (
     SubmissionPlanModel,
     TrackedApplication,
 )
-from backend.app.services.browser_dispatch import configured_target as configured_browser_target
 from backend.app.domain.application_tracking import (
     AlreadySubmittedError,
     ApplicationNotFoundError,
@@ -164,6 +162,8 @@ class ManualHandoffResponse(BaseModel):
     gmail_dispatch_plan_id: str | None
     lever_dispatch_plan_id: str | None
     browser_dispatch_plan_id: str | None = None
+    browser_delivery_controlled: bool | None = None
+    application_route: ApplicationRoute | None = None
     job_title: str
     employer_handle: str
     destination_url: str | None
@@ -897,20 +897,13 @@ def _build_manual_handoff_packet(
     if related_hold:
         destination_url = None
         instructions = "A related posting already has a delivery record. Review the application history before taking another action."
-    if (
-        not unresolved_gates and gmail_plan_id is None and lever_plan_id is None
-        and sub is not None and sub.source_name in {"ashby", "lever"}
-    ):
-        witnessed = get_recent_public_observation(session, posting)
-        if witnessed is not None:
-            current, subscription, _ = witnessed
-            application_url = exact_candidate_application_url(
-                subscription.source_name, subscription.employer_handle, posting.posting_id,
-                current.canonical_url, current.apply_url,
-            )
-            observed_url = (posting.public_snapshot_observation or {}).get(f"{subscription.source_name}_application_url")
-            if application_url and application_url == observed_url:
-                destination_url = application_url
+    active_delivery = any(row.channel != "SIMULATION" and row.state != "PROVEN_NOT_SENT" for row in delivery.attempts)
+    route = recommend_channel(
+        session, posting, destination=destination_url, held=related_hold or active_delivery,
+        has_packet_answers=bool(plan and plan.answers_json),
+    )
+    if not unresolved_gates and route.destination and not route.controlled:
+        destination_url = route.destination
 
     return {
         "application_id": app.id,
@@ -919,8 +912,10 @@ def _build_manual_handoff_packet(
         "gmail_dispatch_plan_id": gmail_plan_id,
         "lever_dispatch_plan_id": lever_plan_id,
         "browser_dispatch_plan_id": browser_claim.plan_id if browser_claim else (
-            plan.id if plan and not unresolved_gates and configured_browser_target(session) else None
+            plan.id if plan and not unresolved_gates and route.channel == "MANAGED_BROWSER" else None
         ),
+        "browser_delivery_controlled": browser_claim.destination.startswith("http://127.0.0.1:") if browser_claim else route.controlled,
+        "application_route": route,
         "job_title": job_title,
         "employer_handle": employer_handle,
         "destination_url": destination_url,

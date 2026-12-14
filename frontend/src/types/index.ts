@@ -163,6 +163,8 @@ export interface ParsedDocumentResult {
   sections?: DocumentSection[];
   raw_text: string;
   metadata?: { format?: string; declared_source_classification?: EvidenceSourceClassification; github_source?: GitHubEvidenceSource;
+    registered_source?: { label: string; kind: string; relative_path: string; revision: string | null; cloud_processing: 'DENIED' };
+    declared_dependencies?: string[];
     page_count?: number; pdf_text_blocks?: Array<{ page: number; bbox: number[]; byte_start: number; byte_end: number }>;
     provenance_cells?: Array<{
     sheet?: string;
@@ -211,15 +213,18 @@ export interface TrackedApplication {
   job_title?: string | null;
   employer_name?: string | null;
   job?: JobPosting;
+  action_required?: 'GMAIL_DRAFT_READY' | 'GMAIL_DRAFT_REVIEW' | null;
 }
+
+export type HostedRankingProvider = 'groq' | 'gemini' | 'openai' | 'anthropic';
 
 export interface DeliveryHistory {
   related_hold: boolean;
   attempts: Array<{
     id: string;
-    channel: 'LEVER' | 'GMAIL' | 'BROWSER' | 'MANUAL' | 'SIMULATION';
+    channel: 'LEVER' | 'GMAIL' | 'GMAIL_DRAFT' | 'BROWSER' | 'MANUAL' | 'SIMULATION';
     state: 'RESERVED' | 'WRITE_INTENT' | 'CONFIRMATION_UNKNOWN' | 'TRANSPORT_ACCEPTED' | 'CONFIRMED'
-      | 'ATTESTED' | 'PROVEN_NOT_SENT' | 'SIMULATED';
+      | 'ATTESTED' | 'PROVEN_NOT_SENT' | 'SIMULATED' | 'DRAFT_READY' | 'DRAFT_OUTCOME_UNKNOWN';
     created_at: string;
     proof_kind?: 'PROVIDER_CONFIRMED' | 'TRANSPORT_ACCEPTED' | 'CANDIDATE_ATTESTED' | 'SIMULATION' | null;
     proof_sha256?: string | null;
@@ -323,6 +328,7 @@ export interface SourceSyncResult {
 export interface AiStatus {
   provider_configuration_error?: string | null;
   hosted_drafting_available?: boolean;
+  hosted_provider_consents?: Partial<Record<HostedRankingProvider, string>>;
   hosted_draft_consent_version?: string;
   active_mode?: string;
   provider_mode: string;
@@ -427,10 +433,20 @@ export interface BackgroundTask {
 export interface CampaignSettings {
   enabled: boolean;
   scheduled: boolean;
+  paused?: boolean;
+  schedule_hour?: number;
   revision: number;
   candidate_limit: number;
   updated_at: string;
   automatic_packet_freeze?: boolean;
+}
+
+export interface ApplicationRoute {
+  channel: 'MANAGED_BROWSER' | 'CHROME_ASSISTED' | 'GMAIL_DRAFT' | 'AUTHORIZED_ATS_API' | 'MANUAL_HANDOFF' | 'UNSUPPORTED';
+  reason: string;
+  destination?: string | null;
+  recipient?: string | null;
+  controlled?: boolean;
 }
 
 export interface CampaignCandidate {
@@ -438,6 +454,7 @@ export interface CampaignCandidate {
   posting_id: string;
   snapshot_id: string;
   job_title: string;
+  application_route?: ApplicationRoute | null;
   task_status: string | null;
   delivery_state?: 'EXECUTING' | 'RECONCILE' | 'TRACKING' | 'ACTION_NEEDED' | 'STOPPED' | null;
   stage: 'DISCOVERED' | 'MATCHED' | 'POLICY_CHECKED' | 'READY_FOR_REVIEW' | 'REVIEW_REQUIRED' | 'BLOCKED' | 'STALE' | 'STOPPED';
@@ -544,6 +561,20 @@ export interface BrowserDelivery extends Omit<LeverDelivery, 'status'> {
   phase?: 'QUEUED' | 'FILLING' | 'SUBMITTING' | 'RECONCILING' | 'COMPLETE' | 'STOPPED';
 }
 
+export interface ChromeFormPreview {
+  status: 'CHROME_PREVIEW';
+  destination: string;
+  employer: string;
+  posting_id: string;
+  name: string;
+  email: string;
+  packet_fingerprint: string;
+  expires_at_ms: number;
+  resume_sha256: string;
+  cover_letter_sha256: string;
+  approved_answers: Array<{ question: string; answer: string; category: string }>;
+}
+
 export type BrowserReview = { status: 'ACTION_NEEDED'; reason: string; action_url?: string } | {
   status: 'PREVIEW';
   review_token: string;
@@ -563,6 +594,11 @@ export interface EmployerApplicationQuestions {
   posting_id: string;
   snapshot_id: string;
   observed_at: string;
+  form_sha256?: string;
+  revision?: number;
+  status?: 'NEEDS_ACTION' | 'READY_FOR_HANDOFF' | 'STALE';
+  answers?: Record<string, string>;
+  writable_questions?: number[];
   review_required: boolean;
   data_consent_review_required: boolean;
   questions: Array<{
@@ -664,6 +700,8 @@ export interface ManualHandoffPacket {
   gmail_dispatch_plan_id?: string | null;
   lever_dispatch_plan_id?: string | null;
   browser_dispatch_plan_id?: string | null;
+  browser_delivery_controlled?: boolean | null;
+  application_route?: ApplicationRoute | null;
   job_title: string;
   employer_handle: string;
   destination_url?: string;

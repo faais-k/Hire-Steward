@@ -17,6 +17,23 @@ In **Autopilot → Gmail connection**, select **Prepare Google sign-in** and the
 
 Use `POST /api/v1/integrations/gmail/revoke` to revoke the OAuth grant. If Google or the local store cannot confirm revocation, the connection reports `revocation_pending`. Retry the revoke action once the service is available. The connection reports expired access credentials separately. Revoke and reconnect when the connection expires.
 
+## Gmail draft handoff
+
+Enable Gmail API for a separate Google Desktop OAuth client and add the intended account as a test user when required. Keep its OAuth project separate from the send integration so revocation and scope review stay independent.
+
+| Variable | Value |
+| --- | --- |
+| `HIRE_STEWARD_GMAIL_DRAFT_CLIENT_ID` | Separate Desktop OAuth client ID |
+| `HIRE_STEWARD_GMAIL_DRAFT_CLIENT_SECRET` | That client's secret |
+| `HIRE_STEWARD_GMAIL_DRAFT_TOKEN_KEY` | Fernet key retained in the private launch environment |
+| `HIRE_STEWARD_GMAIL_DRAFT_TOKEN_DIR` | Existing absolute private directory outside the checkout and evidence store |
+
+Launch Manual mode with `-EnableGmailDrafts`. In **Settings & Policy → Delivery connections → Gmail draft handoff**, prepare sign-in, open the Google consent page, and refresh connection status. The draft token is stored in its own encrypted file. Google’s `gmail.compose` grant includes capabilities beyond draft creation. Hire-Steward’s compose connection only exposes draft creation, lookup of a saved draft ID, and revocation. [Google OAuth scope reference](https://developers.google.com/workspace/gmail/api/auth/scopes).
+
+In the reviewed and approved packet's Handoff, enter the exact recipient published for applications on the current official posting. Review the subject, letter and two attachment hashes. Check the mailbox consent box and choose **Create Gmail draft**. The application remains **Needs Action**. **Open Gmail Drafts** opens the mailbox's Drafts folder. Switch to the connected account in Gmail if you use several accounts. Review and send manually, then record the actual outcome in **Applications**.
+
+**Check draft in Gmail** verifies whether the known ID still exists. A missing draft could have been deleted or sent. Check Gmail Sent and use candidate confirmation when appropriate. The compose grant cannot search Sent through the Gmail messages-list API. The application keeps the hold after a lost response and does not make a second draft automatically. [Draft lifecycle](https://developers.google.com/workspace/gmail/api/guides/drafts) · [Messages list authorization](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list).
+
 ## Confirmed application email
 
 Launch with `-EnableGmailSend` and set `HIRE_STEWARD_GMAIL_RECIPIENTS` to an exact comma-separated list of operator-approved addresses in the private launcher shell. Set `HIRE_STEWARD_GMAIL_DAILY_CAP` to a whole number from 1 to 20 if the default of 5 is unsuitable. Omit `-EnableGmailSend` during verification, restore, or ordinary operation that does not require external mail.

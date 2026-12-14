@@ -2,6 +2,8 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { api } from '../api/client';
 import type { UserSettings } from '../types';
 import { DeliveryConnections } from '../components/DeliveryConnections';
+import { GmailDraftPanel } from '../components/GmailDraftPanel';
+import { StandingLeverPanel } from '../components/StandingLeverPanel';
 import { GmailConnectionPanel } from '../components/GmailConnectionPanel';
 
 const CANONICAL_ROLES = [
@@ -644,6 +646,8 @@ export const SettingsView: React.FC<{ active?: boolean }> = ({ active = false })
           </div>
         </form>}
         <DeliveryConnections />
+        <StandingLeverPanel />
+        <GmailDraftPanel />
         {active && <GmailConnectionPanel active />}
       </div>
     </main>

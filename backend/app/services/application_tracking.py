@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.db.models import (
     ApplicationStatusHistory,
+    DeliveryAttempt,
     EmployerSubscription,
     JobPosting,
     JobPostingSnapshot,
@@ -481,8 +482,17 @@ def build_application_view(session: Session, app: TrackedApplication) -> Tracked
             location = snapshot.location
             apply_url = snapshot.apply_url or snapshot.canonical_url
 
+    draft_action = None
+    if application_can_be_confirmed(app):
+        draft = session.scalar(select(DeliveryAttempt).where(
+            DeliveryAttempt.application_id == app.id, DeliveryAttempt.channel == "GMAIL_DRAFT",
+            DeliveryAttempt.state != "PROVEN_NOT_SENT",
+        ).order_by(DeliveryAttempt.created_at.desc()).limit(1))
+        if draft is not None:
+            draft_action = "GMAIL_DRAFT_READY" if draft.state == "DRAFT_READY" else "GMAIL_DRAFT_REVIEW"
     return TrackedApplicationView(
         id=app.id,
+        action_required=draft_action,
         job_posting_id=app.job_posting_id,
         status=app.status,
         notes=app.notes,

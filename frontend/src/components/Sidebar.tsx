@@ -126,7 +126,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <path d="M11 2H4a1 1 0 00-1 1v10a1 1 0 001 1h8a1 1 0 001-1V5l-2-3z" strokeWidth="1.5" />
               <path d="M11 2v3h2M5 8h6M5 11h4" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
-            <span>Preparation</span>
+            <span>{candidateMode ? 'Manual Tools' : 'Preparation'}</span>
           </button>
 
           <button type="button" className={`nav-item ${currentView === 'autopilot' ? 'active' : ''}`}

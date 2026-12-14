@@ -7,6 +7,7 @@ from email import policy
 from email.parser import BytesParser
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 import secrets
 import sqlite3
@@ -169,6 +170,132 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
     finally:
         if engine is not None:
             engine.dispose()
+
+
+def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(controlled_lever_plan, monkeypatch):
+    client, factory, path, _ = controlled_lever_plan
+    plan_id = path.rsplit("/", 1)[-1]
+    browser_path = f"/api/v1/integrations/browser/plans/{plan_id}"
+    chrome_path = f"{browser_path}/review?mode=chrome"
+    headers = local_headers()
+    monkeypatch.delenv("HIRE_STEWARD_ENABLE_LEVER_SUBMISSION")
+    with factory.begin() as session:
+        posting = session.scalars(select(JobPosting)).one()
+        snapshot = session.scalars(select(JobPostingSnapshot)).one()
+        application = session.scalars(select(TrackedApplication)).one()
+        handoff = f"/api/v1/applications/{application.id}/handoff"
+        data = {
+            "source": "lever", "board": "fixture-lever-board", "posting": posting.posting_id,
+            "url": snapshot.apply_url, "snapshot_sha256": posting.current_raw_hash,
+            "terms_reference": "Isolated form contract fixture",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        }
+    assert client.get(handoff).json()["application_route"]["channel"] == "MANUAL_HANDOFF"
+    assert client.post(chrome_path, headers=headers, json={"confirm_disclosure": True}).status_code == 403
+    chrome = {**data, "channel": "CHROME_ASSISTED"}
+    managed = {**data, "channel": "MANAGED_BROWSER"}
+    monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([chrome, managed]))
+    # A locally configured permission cannot mint a missing source observation.
+    assert client.post(chrome_path, headers=headers, json={"confirm_disclosure": True}).status_code == 403
+    with factory.begin() as session:
+        posting = session.scalars(select(JobPosting)).one()
+        posting.public_snapshot_observation = {
+            **posting.public_snapshot_observation, "lever_application_url": data["url"], "hosted_form_url": data["url"],
+        }
+    assert client.get(handoff).json()["application_route"]["channel"] == "MANAGED_BROWSER"
+    assert client.post(chrome_path, headers=headers).status_code == 422
+    assert client.post(chrome_path, headers=headers, json={"confirm_disclosure": False}).status_code == 422
+    preview = client.post(chrome_path, headers=headers, json={"confirm_disclosure": True})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["status"] == "CHROME_PREVIEW" and preview.json()["destination"] == data["url"]
+    assert "review_token" not in preview.json()
+    with factory() as session:
+        assert session.scalars(select(DeliveryAttempt)).first() is None
+    monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([chrome]))
+    assert client.get(handoff).json()["application_route"]["channel"] == "CHROME_ASSISTED"
+    monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([managed]))
+
+    def inspect_without_network(packet):
+        assert packet.inputs["contract"] == "hosted-static-v1"
+        assert packet.target == data["url"]
+        return {"status": "PREVIEW", "form_sha256": "e" * 64, "fields": [], "disclosure": "Fixture"}
+
+    monkeypatch.setattr(browser_dispatch, "_run", inspect_without_network)
+    review = client.post(f"{browser_path}/review", headers=headers)
+    assert review.status_code == 200, review.text
+    submit = {"confirm_send": True, "review_token": review.json()["review_token"]}
+    assert client.post(f"{browser_path}/send", headers=headers, json=submit).status_code == 403
+    queued = client.post(f"{browser_path}/send", headers=headers, json={**submit, "background": True})
+    assert queued.status_code == 200, queued.text
+    assert queued.json()["status"] == "QUEUED"
+    monkeypatch.delenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS")
+
+    def forbid_execution(*_):
+        pytest.fail("Revoked form permission reached the browser executor")
+
+    monkeypatch.setattr(browser_dispatch, "_run", forbid_execution)
+    assert BackgroundWorker(factory).run_once()
+    outcome = client.get(f"{browser_path}/delivery", headers=headers).json()["delivery"]
+    assert outcome["status"] == "REJECTED" and outcome["error_code"] == "BROWSER_SUBMISSION_DISABLED"
+    with factory() as session:
+        assert session.scalars(select(DeliveryAttempt)).one().state == "PROVEN_NOT_SENT"
+        assert session.scalars(select(TrackedApplication)).one().applied_at is None
+
+
+def test_chrome_assistance_releases_only_explicitly_consented_non_sensitive_answers():
+    answers = [
+        {"question": "Describe your Python experience", "answer": "Built documented services.",
+         "category": "technical", "reuse_consent": True},
+        {"question": "Preferred work schedule", "answer": "Remote", "category": "general", "reuse_consent": False},
+        {"question": "Are you authorized to work?", "answer": "Yes", "category": "general", "reuse_consent": True},
+        {"question": "Disability status", "answer": "Prefer not to say", "category": "general", "reuse_consent": True},
+        {"question": "Tell us a story", "answer": "A" * 5000, "category": "behavioral", "reuse_consent": True},
+        {"question": "Unsupported", "answer": "Value", "category": "legal", "reuse_consent": True},
+    ]
+
+    assert browser_dispatch._chrome_approved_answers(answers, include=False) == []
+    assert browser_dispatch._chrome_approved_answers(answers, include=True) == [{
+        "question": "Describe your Python experience", "answer": "Built documented services.", "category": "technical",
+    }]
+
+
+@pytest.mark.parametrize("outcome", ["campaign-candidate-form-inspection"])
+def test_campaign_form_inspection_is_durable_and_cannot_submit(controlled_lever_plan, monkeypatch, outcome):
+    client, factory, path, _ = controlled_lever_plan
+    plan_id = path.rsplit("/", 1)[-1]
+    with factory.begin() as session:
+        posting = session.scalars(select(JobPosting)).one()
+        snapshot = session.scalars(select(JobPostingSnapshot)).one()
+        candidate_id = session.scalars(select(CampaignCandidate.id)).one()
+        posting.public_snapshot_observation = {**posting.public_snapshot_observation, "hosted_form_url": snapshot.apply_url}
+        permission = {
+            "channel": "MANAGED_BROWSER", "source": "lever", "board": "fixture-lever-board", "posting": posting.posting_id,
+            "url": snapshot.apply_url, "snapshot_sha256": posting.current_raw_hash, "terms_reference": "Fixture terms",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        }
+    monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([permission]))
+    calls = []
+
+    def preview_only(packet):
+        calls.append(packet.target)
+        return {"status": "PREVIEW", "form_sha256": "e" * 64, "disclosure": "Not persisted", "fields": []}
+
+    monkeypatch.setattr(browser_dispatch, "_run", preview_only)
+    headers = local_headers()
+    for _ in range(2):
+        assert client.post(f"/api/v1/preparation/plan/{plan_id}/approve", headers=headers).status_code == 200
+    status_path = f"/api/v1/campaign?validate_candidate_id={candidate_id}"
+    validation = client.get(status_path, headers=headers).json()["packet_validation"]
+    assert validation["reason_code"] == "CANDIDATE_FORM_INSPECTION_QUEUED"
+    assert BackgroundWorker(factory).run_once()
+    assert not BackgroundWorker(factory).run_once()
+    validation = client.get(status_path, headers=headers).json()["packet_validation"]
+    assert validation["state"] == "VALIDATED" and validation["reason_code"] == "CANDIDATE_FORM_REVIEW_REQUIRED"
+    assert calls == [permission["url"]]
+    with factory() as session:
+        task = session.scalars(select(BackgroundTask).where(BackgroundTask.task_type == browser_dispatch.INSPECT_TASK_TYPE)).one()
+        assert task.result_json == {"status": "PREVIEW_READY", "reason": "CANDIDATE_FORM_REVIEW_REQUIRED"}
+        assert session.scalars(select(DeliveryAttempt)).first() is None
 
 
 @pytest.mark.parametrize("outcome", [
@@ -559,6 +686,110 @@ def test_contact_change_invalidates_exact_preview_before_claim(controlled_lever_
     assert response.status_code == 409 and response.json()["detail"] == "LEVER_SUBMISSION_CHANGED"
     with factory() as db:
         assert db.scalars(select(LeverDispatch)).first() is None
+
+
+@pytest.mark.parametrize("outcome", [
+    "campaign-standing-confirmed", "campaign-standing-paused", "campaign-standing-expired",
+    "campaign-standing-revoked-after-intent", "campaign-standing-unknown", "campaign-standing-cap",
+])
+def test_standing_lever_dispatch_is_fenced_and_restart_safe(controlled_lever_plan, monkeypatch, outcome):
+    from backend.app.db.models import StandingLeverAuthority, StandingLeverUse
+
+    client, factory, path, preview = controlled_lever_plan
+    headers = local_headers()
+    plan_id = path.rsplit("/", 1)[-1]
+    base = "/api/v1/integrations/lever/standing"
+    payload = {"site": preview["site"], "expected_revision": 0, "minimum_fit": 0, "confirm_disclosures": True}
+    assert client.put(base, headers=headers, json=payload).status_code == 403
+    monkeypatch.setenv("HIRE_STEWARD_ENABLE_STANDING_LEVER", "true")
+    denied = client.put(base, headers=headers, json={**payload, "site": "other-employer"})
+    assert denied.status_code == 409
+    assert client.put(base, headers=headers, json={**payload, "confirm_disclosures": False}).status_code == 422
+    response = client.put(base, headers=headers, json=payload)
+    assert response.status_code == 200, response.text
+    grant = response.json()
+    assert grant["daily_cap"] == 5
+    assert grant["state"] == "ACTIVE"
+    state_path = f"{base}/{grant['id']}/state"
+    assert client.post(state_path, headers=headers, json={"expected_revision": 0, "state": "REVOKED"}).status_code == 422
+    sends = []
+
+    def receive(adapter, application):
+        sends.append(application)
+        if outcome.endswith("unknown"):
+            return LeverSubmissionResult("uncertain", reason="transport_failed")
+        return LeverSubmissionResult("confirmed", application_id="standing-fixture-receipt")
+
+    monkeypatch.setattr(lever_dispatch.LeverApplicationSubmissionAdapter, "submit", receive)
+    approve_path = f"/api/v1/preparation/plan/{plan_id}/approve"
+    assert client.post(approve_path, headers=headers).status_code == 200
+    assert client.post(approve_path, headers=headers).status_code == 200
+    assert not sends
+    if outcome.endswith("paused"):
+        changed = client.post(state_path, headers=headers, json={"expected_revision": grant["revision"], "state": "PAUSED"})
+        assert changed.status_code == 200
+        assert client.post(state_path, headers=headers, json={"expected_revision": grant["revision"], "state": "REVOKED"}).status_code == 409
+        resumed = client.post(state_path, headers=headers, json={"expected_revision": changed.json()["revision"], "state": "ACTIVE"})
+        assert resumed.status_code == 200
+    if outcome.endswith("expired"):
+        with factory.begin() as session:
+            session.get(StandingLeverAuthority, grant["id"]).expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    if outcome.endswith("cap"):
+        from backend.app.services.standing_lever import AuthorityVersion, reserve_use
+        from backend.app.services.submission_orchestrator import settle_delivery
+
+        with factory.begin() as session:
+            row = session.get(StandingLeverAuthority, grant["id"])
+            row.daily_cap = 1
+            plan = session.get(SubmissionPlanModel, plan_id)
+            scope = lever_dispatch.configured_lever_scope()
+            attempt_id = reserve_delivery(
+                session, plan_id, channel="LEVER", source_ref="standing-used-fixture",
+                reviewed_sha256=preview["submission_sha256"], destination="fixture-only",
+                attachment_sha256=preview["resume_pdf_sha256"], connection_scope=scope,
+            )
+            reserve_use(session, AuthorityVersion(row.id, row.revision, plan.packet_sha256), attempt_id)
+            settle_delivery(session, "standing-used-fixture", "PROVEN_NOT_SENT")
+    if outcome.endswith("revoked-after-intent"):
+        issue = lever_dispatch.issue_permit
+
+        def revoke_at_boundary(*args, **kwargs):
+            permit = issue(*args, **kwargs)
+            revoked = client.post(state_path, headers=headers, json={"expected_revision": grant["revision"], "state": "REVOKED"})
+            assert revoked.status_code == 200, revoked.text
+            return permit
+
+        monkeypatch.setattr(lever_dispatch, "issue_permit", revoke_at_boundary)
+    # A new worker instance reconstructs its execution state from the durable queue.
+    if outcome.endswith("confirmed") and factory.kw["bind"].dialect.name == "postgresql":
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sum(pool.map(lambda _: BackgroundWorker(factory).run_once(), range(2))) == 1
+    else:
+        assert BackgroundWorker(factory).run_once()
+    assert not BackgroundWorker(factory).run_once()
+    with factory() as session:
+        task = session.scalars(select(BackgroundTask).where(BackgroundTask.task_type == "STANDING_LEVER_DELIVERY")).one()
+        rows = list(session.scalars(select(StandingLeverUse)))
+        application = session.scalars(select(TrackedApplication)).one()
+        if outcome.endswith("confirmed"):
+            assert task.result_json["status"] == "CONFIRMED"
+            assert application.applied_at is not None
+            assert len(sends) == len(rows) == 1
+            assert sends[0].resume_pdf[:4] == b"%PDF"
+        elif outcome.endswith("unknown"):
+            assert task.result_json["status"] == "CONFIRMATION_UNKNOWN"
+            assert application.applied_at is None
+            assert len(sends) == len(rows) == 1
+        elif outcome.endswith("revoked-after-intent"):
+            assert task.result_json == {"status": "REJECTED", "reason": "STANDING_LEVER_INACTIVE"}
+            assert application.applied_at is None and not sends
+            assert len(rows) == 1
+        elif outcome.endswith("cap"):
+            assert task.result_json == {"status": "ACTION_NEEDED", "reason": "STANDING_LEVER_DAILY_CAP"}
+            assert application.applied_at is None and not sends and len(rows) == 1
+        else:
+            assert task.result_json == {"status": "ACTION_NEEDED", "reason": "STANDING_LEVER_INACTIVE"}
+            assert application.applied_at is None and not sends and not rows
 
 
 def _track_second_observation(client, preview):

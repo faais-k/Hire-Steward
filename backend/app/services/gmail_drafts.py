@@ -1,0 +1,141 @@
+"""User-authorized Gmail draft creation. A draft is a handoff and a duplicate hold."""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email import policy
+from email.message import EmailMessage
+from hashlib import sha256
+import json
+import os
+from uuid import uuid4
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app.db.models import DeliveryAttempt, GmailDraft, SubmissionPlanModel
+from backend.app.services.gmail_connection import GMAIL_MAX_MESSAGE_BYTES, GmailConnection, GmailConnectionError
+from backend.app.services.gmail_dispatch import GmailDispatchError, normalize_recipient, review_packet_recipient
+from backend.app.services.packet_docx import DOCX_MEDIA_TYPE, render_packet_docx
+from backend.app.services.submission_orchestrator import (
+    SubmissionLedgerError, issue_permit, lock_submission_workspace, reserve_delivery, settle_delivery, visible_state,
+)
+
+
+@dataclass(frozen=True)
+class DraftReview:
+    recipient: str
+    subject: str
+    body: str
+    message_sha256: str
+    resume_sha256: str
+    cover_letter_sha256: str
+    mime: bytes
+
+
+def enabled() -> bool:
+    return os.getenv("HIRE_STEWARD_ENABLE_GMAIL_DRAFTS", "").strip().casefold() == "true"
+
+
+def find_draft(session: Session, plan_id: str) -> GmailDraft | None:
+    return session.scalar(select(GmailDraft).join(
+        SubmissionPlanModel, SubmissionPlanModel.job_posting_id == GmailDraft.posting_id,
+    ).where(SubmissionPlanModel.id == plan_id).execution_options(populate_existing=True))
+
+
+def build_draft(recipient: str, title: str, packet_sha256: str, resume: str, cover: str) -> DraftReview:
+    title = " ".join(title.split())[:160]
+    if not title or not title.isprintable() or not cover.strip() or "\x00" in cover:
+        raise GmailDispatchError("GMAIL_MATERIAL_INVALID", 422)
+    try:
+        resume_bytes, cover_bytes = render_packet_docx(resume), render_packet_docx(cover)
+    except ValueError:
+        raise GmailDispatchError("GMAIL_MATERIAL_INVALID", 422) from None
+    subject = f"Application for {title}"
+    resume_hash, cover_hash = sha256(resume_bytes).hexdigest(), sha256(cover_bytes).hexdigest()
+    review_hash = sha256(json.dumps(
+        ["gmail-draft-v1", packet_sha256, recipient, subject, cover, resume_hash, cover_hash],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode()).hexdigest()
+    message = EmailMessage(policy=policy.SMTP)
+    message["To"] = recipient
+    message["Subject"] = subject
+    message["Message-ID"] = f"<{review_hash}@hire-steward.local>"
+    message.set_content(cover)
+    maintype, subtype = DOCX_MEDIA_TYPE.split("/", 1)
+    message.add_attachment(resume_bytes, maintype=maintype, subtype=subtype, filename="resume.docx")
+    message.add_attachment(cover_bytes, maintype=maintype, subtype=subtype, filename="cover-letter.docx")
+    message.set_boundary(f"hire-steward-draft-{review_hash[:24]}")
+    mime = message.as_bytes()
+    if len(mime) > GMAIL_MAX_MESSAGE_BYTES:
+        raise GmailDispatchError("GMAIL_MATERIAL_TOO_LARGE", 422)
+    return DraftReview(recipient, subject, cover, review_hash, resume_hash, cover_hash, mime)
+
+
+def review(session: Session, plan_id: str, recipient: str, *, lock: bool = False) -> tuple[str, DraftReview]:
+    if not enabled():
+        raise GmailDispatchError("GMAIL_DRAFTS_DISABLED", 403)
+    recipient = normalize_recipient(recipient)
+    plan, posting, title = review_packet_recipient(session, plan_id, recipient, lock=lock)
+    return posting.id, build_draft(recipient, title, plan.packet_sha256, plan.resume_markdown, plan.cover_letter_markdown)
+
+
+def create(session: Session, connection: GmailConnection, plan_id: str, recipient: str, digest: str) -> GmailDraft:
+    if not enabled():
+        raise GmailDispatchError("GMAIL_DRAFTS_DISABLED", 403)
+    recipient = normalize_recipient(recipient)
+    scope = connection.authority_scope()
+    lock_submission_workspace(session)
+    if existing := find_draft(session, plan_id):
+        if (existing.plan_id != plan_id or existing.message_sha256 != digest or existing.recipient != recipient
+                or existing.connection_sha256 != scope):
+            raise GmailDispatchError("GMAIL_DRAFT_ALREADY_RESERVED")
+        return existing
+    posting_id, prepared = review(session, plan_id, recipient, lock=True)
+    if prepared.message_sha256 != digest:
+        raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
+    reference = f"gmail-draft:{uuid4().hex}"
+    combined = sha256(f"{prepared.resume_sha256}:{prepared.cover_letter_sha256}".encode()).hexdigest()
+    attempt_id = reserve_delivery(session, plan_id, channel="GMAIL_DRAFT", source_ref=reference,
+                                  reviewed_sha256=digest, destination=recipient, attachment_sha256=combined)
+    row = GmailDraft(posting_id=posting_id, plan_id=plan_id, attempt_id=attempt_id, recipient=recipient,
+                     message_sha256=digest, resume_sha256=prepared.resume_sha256,
+                     cover_letter_sha256=prepared.cover_letter_sha256, connection_sha256=scope)
+    session.add(row)
+    session.commit()
+
+    def authorize() -> None:
+        session.expire_all()
+        lock_submission_workspace(session)
+        _, current = review(session, plan_id, recipient, lock=True)
+        if current.message_sha256 != digest:
+            raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
+        deadline = issue_permit(session, reference, reviewed_sha256=digest, seconds=20)
+        lock_submission_workspace(session)
+        _, current = review(session, plan_id, recipient, lock=True)
+        if current.message_sha256 != digest or datetime.now(timezone.utc) + timedelta(seconds=10) > deadline:
+            raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
+
+    try:
+        result = connection.create_prepared_draft(prepared.mime, authorize=authorize, expected_scope=scope)
+    except (GmailConnectionError, GmailDispatchError, SubmissionLedgerError) as error:
+        session.rollback()
+        state, provider_id, code = "PROVEN_NOT_SENT", None, error.code
+    else:
+        state = {"ACCEPTED": "DRAFT_READY", "UNKNOWN": "DRAFT_OUTCOME_UNKNOWN", "REJECTED": "PROVEN_NOT_SENT"}[result.outcome]
+        provider_id, code = result.provider_message_id, result.error_code
+    current = session.get(GmailDraft, posting_id, with_for_update=True)
+    assert current is not None
+    settle_delivery(session, reference, state)
+    current.provider_draft_id, current.error_code = provider_id, code
+    session.commit()
+    return current
+
+
+def status(session: Session, row: GmailDraft) -> dict[str, str | None]:
+    attempt = session.get(DeliveryAttempt, row.attempt_id)
+    assert attempt is not None
+    return {
+        "plan_id": row.plan_id, "state": visible_state(attempt), "draft_id": row.provider_draft_id, "error": row.error_code,
+        "resume_sha256": row.resume_sha256, "cover_letter_sha256": row.cover_letter_sha256,
+        "gmail_url": ("https://mail.google.com/mail/u/0/#drafts" if row.provider_draft_id else None),
+    }

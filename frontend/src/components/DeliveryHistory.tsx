@@ -1,12 +1,14 @@
 import type { DeliveryHistory as History } from '../types';
 
-const channels = { LEVER: 'Lever', GMAIL: 'Gmail', BROWSER: 'Browser', MANUAL: 'Manual', SIMULATION: 'Simulation' };
+const channels = { LEVER: 'Lever', GMAIL: 'Gmail', GMAIL_DRAFT: 'Gmail draft', BROWSER: 'Browser', MANUAL: 'Manual', SIMULATION: 'Simulation' };
 const states = {
   RESERVED: 'Reserved for delivery',
   WRITE_INTENT: 'Delivery in progress',
   CONFIRMATION_UNKNOWN: 'Confirmation unknown. Check the existing attempt before taking another action.',
   TRANSPORT_ACCEPTED: 'Email service accepted the message. Employer confirmation is pending.',
   CONFIRMED: 'Provider confirmed delivery.',
+  DRAFT_READY: 'Needs Action · Review and send the draft in Gmail.',
+  DRAFT_OUTCOME_UNKNOWN: 'Draft creation needs review. Check Gmail Drafts first.',
   ATTESTED: 'Candidate recorded submission.',
   PROVEN_NOT_SENT: 'Delivery did not occur.',
   SIMULATED: 'Simulation completed without delivery.',

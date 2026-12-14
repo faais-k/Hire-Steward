@@ -1,5 +1,11 @@
 # Hire-steward — Project Memory and Current Status
 
+**December 13 live product continuation.** Added encrypted write-only AI configuration, paid public ranking with exact provider authorization, Gmail draft handoff, campaign pause and configurable schedule, and a verified Lever board in the candidate picker. Native PostgreSQL preserved the earlier evidence registry, the candidate UI fetched 32 live postings, and cloud-disabled Ollama generated a verified evidence selection for a reviewed draft. [Acceptance ledger](codex-execution/LIVE_PRODUCT_ACCEPTANCE.md) · [Design decision](decisions/ADR-0054-scoped-ai-gmail-and-campaign-controls.md).
+
+**December 13 registered evidence.** The primary checkout adds durable folder and repository sync, locally reviewed facts, evidence retirement, and commit-pinned public GitHub reads. Native PostgreSQL and Chrome preserved registrations, cited passages and revocation across restart. Private GitHub acceptance still requires a scoped authorized repository token. [Evidence source decision](decisions/ADR-0053-registered-evidence-sources.md) · [Latest verification](codex-execution/CANDIDATE_INTELLIGENCE_ACCEPTANCE.md).
+
+**December 13 primary checkout and candidate evidence.** The primary repository now runs the reviewed workbench from `codex/real-world-primary`. The pre-integration branch and private hash-verified originals are preserved. A custom loopback port lets Manual profiles run beside another workspace. LaTeX ingestion and versioned local knowledge export passed in isolated native PostgreSQL and Chrome. Live submission and Gmail draft gates remain open. [Live product audit](codex-execution/LIVE_PRODUCT_AUDIT.md).
+
 **December 12 candidate workbench.** The Manual workspace fetched 18 genuine Greenhouse postings. Exact URL intake opens the stored assessment, and editable deterministic materials can be reviewed, downloaded and reopened after restart. The guided candidate workflow, official handoff and local recruiter drafts keep source consent, compensation and outcome labeling intact. [Candidate completion ledger](codex-execution/REAL_WORLD_PRODUCT_COMPLETION.md).
 
 **December 12 Stage 6 campaign dispatch.** An actual synthetic employer accepted a queued managed application after Stop before the repair. Managed packets now require the current campaign revision at approval and dispatch. Manual preparation remains independently controlled. Autopilot reads durable delivery outcomes and refreshes ongoing work. [Campaign decision](decisions/ADR-0050-campaign-stop-and-delivery-progress.md).
@@ -721,6 +727,30 @@ The shared submission ledger and scoped delivery connections were accepted local
 
 The final-product branch creates distinct Controlled and Manual Windows profiles. The isolated worker completed a reviewed application against a real local synthetic receiver. A restart kept the receipt and Pipeline result. The unpacked extension paired to the exact synthetic workbench. Portal contracts, live provider checks and deeper QA remain pending. [Build report](codex-execution/FINAL_PRODUCT_BUILD_REPORT.md).
 
+### 2026-12-13 Native local evidence retrieval
+
+Manual preparation and campaign drafts share an opt-in Ollama native function-call loop. The exact posting and verified source versions determine the available evidence. The model selects from retrieved references and the existing renderer produces the documents. PostgreSQL keeps redacted tool outcomes. A real local `qwen3:1.7b` request against a saved public posting produced a reviewed packet and downloadable PDF and DOCX in a disposable PostgreSQL workspace. All seven isolated Redis cases passed. [Acceptance ledger](codex-execution/LIVE_AUTONOMY_ACCEPTANCE.md) · [Decision](decisions/ADR-0055-bounded-local-native-retrieval.md).
+
+### 2026-12-13 Scoped standing delivery
+
+An explicit, expiring Lever grant can schedule delivery once a candidate approves an exact campaign packet. The existing ledger, source and live policy checks remain in the connector. Greenhouse's public questions can be saved and revalidated for candidate handoff. Hosted ranking has native public-only codecs and a bounded spend reservation. [Acceptance ledger](codex-execution/STANDING_AUTONOMY_ACCEPTANCE.md) · [Decision](decisions/ADR-0056-standing-lever-channel-authorization.md).
+
 ## 9. Update protocol
 
 After meaningful work, update sections 1, 4, 5, 6, 7 and the change log. Record only verifiable outcomes. A checkbox may be marked complete only with an artifact, test result, decision record or reproducible observation. Never infer completion from intended work or from a model-generated summary alone.
+
+### 2026-12-13 Candidate-first channel stabilization
+
+The candidate-first continuation routes applications by exact source/channel capability, adds server-enforced contact-disclosure confirmation for Chrome assistance, and aligns extension pairing with the Manual workspace origin on port 8797. Focused Python, Node, TypeScript, Vitest and build checks passed as recorded in `codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md`. Real employer compatibility, Chrome UI installation, Gmail OAuth/draft creation, and autonomous external submission remain unverified or unavailable; no external action or publication occurred.
+
+### 2026-12-14 Dynamic Chrome pairing origin
+
+Candidate and Controlled extension pairing now binds its expiring one-use nonce to the active loopback workbench origin, including a configured Manual `-Port`; the worker rejects port mismatch and non-loopback senders. Focused Node/Playwright checks passed 4/4, TypeScript passed, the frontend production build passed, and the unpacked extension package matches its source. Real Chrome UI installation and employer form compatibility remain unverified. [Acceptance evidence](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
+
+### 2026-12-14 PostgreSQL Unicode search and candidate-channel recovery
+
+Added forward migration `0036_unicode_job_lexemes` after an isolated PostgreSQL 18 test showed the old locale-sensitive tokenizer discarded `ß` under `C` collation. The full offline Python suite passed (1,792 passed, 3 skipped); the PostgreSQL suite passed (143 passed, 8 skipped). The full Chromium run exposed one stale UI assertion expecting `OFFLINE_MOCK` where the candidate-facing dashboard intentionally says “Deterministic local drafting”; the affected six-case spec passed after updating the assertion, but the complete Chromium suite was not rerun afterward. Vitest (125), TypeScript, production build, Node browser/extension contracts, extension package hash comparison, compilation, lock validation, and Alembic head inspection passed. Redis, Chrome UI installation, Gmail mailbox operations, live employer compatibility, and external submissions remain unverified. [Acceptance ledger](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
+
+### 2026-12-14 Candidate-first channel continuation
+
+Installed and enabled the unpacked Hire-Steward extension through Chrome's extension UI in an isolated disposable profile; no owner Chrome profile or employer page was used. Corrected Lever form-label extraction and unanswered checkbox/radio handling, and filtered sensitive approved-answer disclosure. Latest local verification: offline Python 1,793 passed/3 skipped; Vitest 125 passed; TypeScript/build passed; Chromium 577 passed; Node browser/extension 6 passed; isolated PostgreSQL focused check 1 passed; extension build passed. No Redis endpoint, employer form, Gmail mailbox, paid AI, or real external action was used. The extension still does not persist unknown fields to Needs Action or attach documents; managed browser remains synthetic `hosted-static-v1`; live Gmail draft is unverified; campaign does not submit through these channels. Verdict remains NOT READY for unattended real applications. Details are in `codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md`.

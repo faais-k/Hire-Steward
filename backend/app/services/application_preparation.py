@@ -44,11 +44,13 @@ from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.domain.job_matching import CandidateEvidenceItem, extract_requirements_from_snapshot
 from backend.app.domain.submission_plan import SubmissionPlan
 from backend.app.evaluation.budget import BudgetExceededError
+from backend.app.evaluation.ollama_adapter import OllamaProviderAdapter
 from backend.app.services.ai_service import ai_service
 from backend.app.services.application_tracking import application_can_be_confirmed
 from backend.app.services.candidate_evidence import facts_with_active_sources
 from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.job_matching import load_candidate_evidence
+from backend.app.services.native_preparation import native_preparation_enabled, prepare_evidence_with_tools
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
     SimulationMaterialsError,
@@ -127,7 +129,7 @@ class _EvidenceSelection(BaseModel):
     fact_ids: list[str] = Field(min_length=1, max_length=40)
 
 
-def _select_evidence_locally(
+def select_evidence_locally(
     session: Session, snapshot: JobPostingSnapshot, evidence: list[CandidateEvidenceItem],
 ) -> list[CandidateEvidenceItem]:
     eligible = {
@@ -179,6 +181,28 @@ def _select_evidence_locally(
     return [current[key] for key in ids]
 
 
+def prepare_local_draft_inputs(
+    session: Session, snapshot: JobPostingSnapshot, evidence: list[CandidateEvidenceItem],
+) -> tuple[list[CandidateEvidenceItem], list[str] | None]:
+    if not native_preparation_enabled():
+        return select_evidence_locally(session, snapshot, evidence), None
+    try:
+        adapter = OllamaProviderAdapter()
+    except ValueError:
+        raise ApplicationPreparationError("Configure a loopback Ollama model.", "AI_LOCAL_PROVIDER_UNAVAILABLE") from None
+    eligible = {
+        item.fact_id: item for item in evidence
+        if item.is_active and not item.is_conflicted and item.value_hash
+        and isinstance(item.value, dict) and not item.value.get("is_confidential")
+        and item.verification_state in {
+            FactVerificationState.USER_VERIFIED.value, FactVerificationState.DOCUMENT_SUPPORTED.value,
+        }
+    }
+    if not eligible:
+        raise ApplicationPreparationError("No verified evidence available for Ollama.", "AI_VERIFIED_EVIDENCE_REQUIRED")
+    return prepare_evidence_with_tools(session, snapshot, eligible, adapter, model=adapter.config.model_alias)
+
+
 def local_tailoring_enabled(session: Session) -> bool:
     return session.scalar(
         select(UserSettingsModel.ai_provider_mode).where(UserSettingsModel.id == "default")
@@ -192,6 +216,14 @@ def local_tailoring_error_status(code: str) -> int | None:
         "AI_EVIDENCE_CHANGED": 409,
         "AI_INVALID_EVIDENCE_SELECTION": 502,
         "AI_LOCAL_PROVIDER_UNAVAILABLE": 503,
+        "AI_NATIVE_TOOLS_INTERRUPTED": 409,
+        "AI_NATIVE_TOOLS_PROVIDER_FAILED": 503,
+        "AI_NATIVE_TOOL_CALL_MISSING": 502,
+        "AI_NATIVE_TOOL_LIMIT": 502,
+        "AI_NATIVE_TOOL_DENIED": 502,
+        "AI_NATIVE_TOOL_INVALID_ARGUMENTS": 502,
+        "AI_NATIVE_TOOL_MALFORMED_RESPONSE": 502,
+        "AI_NATIVE_TOOL_REPEAT": 502,
         "AI_HOSTED_DRAFTS_DISABLED": 403,
         "AI_HOSTED_APPROVAL_REQUIRED": 403,
         "AI_HOSTED_BUDGET_UNAVAILABLE": 409,
@@ -209,13 +241,13 @@ def automatic_tailoring_enabled(session: Session) -> bool:
 
 
 def _hosted_request(
-    session: Session, posting_id: str,
+    session: Session, posting_id: str, provider: hosted_drafting.HostedProvider,
 ) -> tuple[JobPostingSnapshot, EmployerSubscription, list[str], TaskPayload]:
     mode = session.scalar(select(UserSettingsModel.ai_provider_mode).where(UserSettingsModel.id == "default"))
     if not hosted_drafting.runtime_enabled() or mode == "DISABLED":
         raise ApplicationPreparationError("Hosted drafting is disabled.", "AI_HOSTED_DRAFTS_DISABLED")
-    if not ai_service.hosted_ranking_available():
-        raise ApplicationPreparationError("Groq is unavailable.", "AI_HOSTED_PROVIDER_UNAVAILABLE")
+    if not ai_service.hosted_ranking_available(provider):
+        raise ApplicationPreparationError("The selected provider is unavailable.", "AI_HOSTED_PROVIDER_UNAVAILABLE")
 
     unverified = ApplicationPreparationError("The current public posting needs a verified observation.", "AI_HOSTED_POSTING_NOT_VERIFIED")
     posting = session.get(JobPosting, posting_id)
@@ -231,17 +263,19 @@ def _hosted_request(
         raise ApplicationPreparationError("Too few rankable qualifications.", "AI_HOSTED_REQUIREMENTS_UNAVAILABLE")
     requirement_ids, prompt = reduced
     return snapshot, subscription, requirement_ids, TaskPayload(
-        task_name=hosted_drafting.ranking_scope(posting.id, digest, prompt),
+        task_name=hosted_drafting.ranking_scope(posting.id, digest, prompt, provider),
         privacy_level=ClassificationLevel.PUBLIC_JOB_DATA,
         prompt=prompt, system_instruction=hosted_drafting.SYSTEM_INSTRUCTION,
     )
 
 
-def approve_hosted_draft(session: Session, posting_id: str) -> dict[str, Any]:
-    _, _, _, payload = _hosted_request(session, posting_id)
+def approve_hosted_draft(
+    session: Session, posting_id: str, provider: hosted_drafting.HostedProvider = "groq",
+) -> dict[str, Any]:
+    _, _, _, payload = _hosted_request(session, posting_id, provider)
     try:
         return ai_service.approve_spend(
-            session, payload.task_name, hosted_drafting.PROVIDER, ai_service.hosted_ranking_cost(payload), ttl_minutes=5,
+            session, payload.task_name, provider, ai_service.hosted_ranking_cost(payload, provider), ttl_minutes=5,
         )
     except BudgetExceededError:
         raise ApplicationPreparationError("Hosted ranking exceeds the available budget.", "AI_HOSTED_BUDGET_UNAVAILABLE") from None
@@ -261,8 +295,9 @@ def _verified_hosted_evidence(session: Session, fact_ids: list[str] | None) -> l
 
 def prepare_hosted_application_draft(
     session: Session, posting_id: str, approval_token: str, fact_ids: list[str] | None = None,
+    *, provider: hosted_drafting.HostedProvider = "groq",
 ) -> tuple[ApplicationDraft, float]:
-    snapshot, subscription, requirement_ids, payload = _hosted_request(session, posting_id)
+    snapshot, subscription, requirement_ids, payload = _hosted_request(session, posting_id, provider)
     evidence = _verified_hosted_evidence(session, fact_ids)
     if not evidence:
         raise ApplicationPreparationError("Verify relevant document evidence before drafting.", "AI_VERIFIED_EVIDENCE_REQUIRED")
@@ -271,26 +306,33 @@ def prepare_hosted_application_draft(
         # The spend claim is durable by this point. Read again before the first
         # external action so that changed policy or evidence can cancel it.
         session.expire_all()
-        _, _, _, current_payload = _hosted_request(session, posting_id)
+        _, _, _, current_payload = _hosted_request(session, posting_id, provider)
         return payload.task_name == current_payload.task_name and evidence == _verified_hosted_evidence(session, fact_ids)
 
-    response = ai_service.execute_task(
-        session, payload, preferred_provider=hosted_drafting.PROVIDER,
-        reservation_token=approval_token, allow_fallback=False,
-        authorize_hosted_dispatch=dispatch_is_current,
-    )
+    if hosted_drafting.native_runtime_enabled():
+        response = ai_service.execute_hosted_native_ranking(
+            session, payload, provider=provider, reservation_token=approval_token,
+            authorize_hosted_dispatch=dispatch_is_current,
+        )
+    else:
+        response = ai_service.execute_task(
+            session, payload, preferred_provider=provider,
+            reservation_token=approval_token, allow_fallback=False,
+            authorize_hosted_dispatch=dispatch_is_current,
+        )
     if not response.success:
         code = {
             "NOT_AUTHORIZED": "AI_HOSTED_APPROVAL_REQUIRED",
             "BUDGET_EXCEEDED": "AI_HOSTED_BUDGET_UNAVAILABLE",
             "HOSTED_AUTHORIZATION_CHANGED": "AI_EVIDENCE_CHANGED",
+            "AI_HOSTED_INVALID_RANKING": "AI_HOSTED_INVALID_RANKING",
         }.get(response.error_type, "AI_HOSTED_PROVIDER_UNAVAILABLE")
-        raise ApplicationPreparationError("Groq ranking did not complete.", code)
+        raise ApplicationPreparationError("Hosted ranking did not complete.", code)
     ranked = hosted_drafting.validate_ranking(response.structured_output, requirement_ids)
     if ranked is None:
-        raise ApplicationPreparationError("Groq returned an invalid ranking.", "AI_HOSTED_INVALID_RANKING")
+        raise ApplicationPreparationError("The provider returned an invalid ranking.", "AI_HOSTED_INVALID_RANKING")
     session.expire_all()
-    snapshot, subscription, _, current_payload = _hosted_request(session, posting_id)
+    snapshot, subscription, _, current_payload = _hosted_request(session, posting_id, provider)
     if payload.task_name != current_payload.task_name or evidence != _verified_hosted_evidence(session, fact_ids):
         raise ApplicationPreparationError("Posting or evidence changed during generation.", "AI_EVIDENCE_CHANGED")
     profile = session.scalar(select(CandidateProfile).limit(1))
@@ -338,8 +380,9 @@ def prepare_application_draft(
         raise ApplicationPreparationError(f"No snapshot found for posting '{posting_id}'", "SNAPSHOT_NOT_FOUND")
 
     candidate_evidence = load_candidate_evidence(session, fact_ids=fact_ids, include_profile=False)
+    ranked_requirements = None
     if use_local_model:
-        candidate_evidence = _select_evidence_locally(session, snapshot, candidate_evidence)
+        candidate_evidence, ranked_requirements = prepare_local_draft_inputs(session, snapshot, candidate_evidence)
 
     profile = session.scalar(select(CandidateProfile).limit(1))
     return build_application_draft(
@@ -351,6 +394,7 @@ def prepare_application_draft(
         workplace_type=snapshot.workplace_type,
         location=snapshot.location,
         candidate_evidence=candidate_evidence,
+        ranked_requirement_ids=ranked_requirements,
         employer_name=sub.display_name if sub else None, candidate_name=profile.name if profile else None,
     )
 

@@ -2,11 +2,11 @@
 
 ## Current mounted API inventory
 
-The application exposes 120 mounted OpenAPI operations, comprising 48 GET, 60 POST, eight PATCH, three PUT and one DELETE. All 72 modifying operations declare `require_local_same_origin`. Eight sensitive GET operations use the same guard.
+The application exposes 144 mounted OpenAPI operations, comprising 58 GET, 70 POST, eight PATCH, six PUT and two DELETE. The 86 modifying operations declare `require_local_same_origin`. Sensitive reads such as standing authorizations and saved form answers use the same guard.
 
 The checked-in workbench is compiled before serving. A missing build returns HTTP 503 at the workbench entry, leaving health probes available. Worker lifecycle controls return HTTP 503 when the current process has no running worker. The detailed 2026-11-16 listing below is historical.
 
-The current mounted contract tests exercise all 120 operations and the same-origin boundary. Separate tests verify that pause and resume update the live worker and its stored status. The lists below retain the historical inventory. [Stage 1 verification](codex-execution/STAGE_1_FINAL_ACCEPTANCE.md) · [Earlier API contract evidence](codex-execution/API-CONTRACTS.md).
+Mounted contract tests cover the operation inventory and same-origin boundary. Separate tests verify that pause and resume update the live worker and its stored status. The lists below retain the historical inventory. [Standing delivery evidence](codex-execution/STANDING_AUTONOMY_ACCEPTANCE.md) · [Stage 1 verification](codex-execution/STAGE_1_FINAL_ACCEPTANCE.md) · [Earlier API contract evidence](codex-execution/API-CONTRACTS.md).
 
 | Method | Route | Current contract |
 | --- | --- | --- |
@@ -17,6 +17,9 @@ The current mounted contract tests exercise all 120 operations and the same-orig
 | POST | `/api/v1/applications/{application_id}/delivery/reconcile` | Records candidate attestation for an exact application attempt with an uncertain or transport-accepted outcome. Requires the current tracker version and observed submission date. |
 | POST | `/api/v1/preparation/plan/{plan_id}/review` | Records review of the supplied frozen `packet_sha256`. A stale hash returns 409 `PLAN_CHANGED`. Review leaves application authorization at `REVIEW_REQUIRED`. |
 | POST | `/api/v1/preparation/plan/{plan_id}/approve` and `/api/v1/applications/{application_id}/plans/{plan_id}/approve` | Authorizes a separately reviewed packet subject to current proof and policy. Missing packet review returns 422 `USER_REVIEW_REQUIRED`. |
+| GET, PUT | `/api/v1/integrations/lever/standing` | Reports local grant scope and counters. Enrollment requires the current revision, a configured exact Lever site and explicit disclosure confirmation. |
+| POST | `/api/v1/integrations/lever/standing/{authority_id}/state` | Pauses, resumes or revokes the referenced grant revision. A revoked grant requires fresh enrollment. |
+| GET, PUT | `/api/v1/sources/greenhouse/postings/{posting_id}/question-review` | Reopens a saved read-only form checkpoint and stores a local answer for its exact revision. Unsupported and sensitive questions remain for candidate handoff. |
 | GET | `/api/v1/profile/documents/{document_id}/versions/{version_id}/preview` | Reopens a saved extraction with provenance coordinates. Returns 404 for a mismatched document or missing version. Unavailable extraction or regenerated text differing from the saved artifact returns 409. The preview uses verified blobs and `Cache-Control: no-store`. |
 
 **Generated:** 2026-11-16

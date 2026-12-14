@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.db.models import CandidateFact, CandidateFactEvidence
 from backend.app.domain.candidate_evidence import FactVerificationState
+from backend.app.domain.hybrid_search import BM25Ranker
 from backend.app.evaluation.pii_mapper import PIICoordinateMapper
 from backend.app.services.vector_store import (
     PersistentVectorStore,
@@ -175,6 +176,7 @@ class CandidateTruthRAG:
         candidate_name: str | None = None,
         min_relevance_distance: float = 0.85,  # Cosine distance cutoff (similarity >= 0.15)
         top_k: int = 5,
+        permitted_fact_ids: set[str] | None = None,
     ) -> RAGResponse:
         """Answer question strictly using verified CandidateFact evidence.
 
@@ -198,7 +200,9 @@ class CandidateTruthRAG:
         with self.vector_store._lock:
             all_facts = list(session.scalars(select(CandidateFact).execution_options(populate_existing=True)))
             try:
-                matched_distances = self.vector_sync.query_verified_facts(all_facts, norm_q, limit=top_k * 2)
+                matched_distances = self.vector_sync.query_verified_facts(
+                    all_facts, norm_q, limit=top_k * 2, permitted_ids=permitted_fact_ids,
+                )
             except (VectorIndexUnavailable, TypeError, ValueError):
                 logger.warning("Local vector search unavailable. Using canonical keyword matching")
                 matched_distances = {}
@@ -228,6 +232,8 @@ class CandidateTruthRAG:
 
         # Check all facts in DB for relevance
         for fact in all_facts:
+            if permitted_fact_ids is not None and fact.id not in permitted_fact_ids:
+                continue
             val_str = str(fact.value_json).lower()
             val_words = set(re.findall(r"\w+", val_str))
             common = q_words.intersection(val_words)
@@ -245,8 +251,18 @@ class CandidateTruthRAG:
                     if fact not in relevant_unreviewed_facts:
                         relevant_unreviewed_facts.append(fact)
 
-        relevant_verified_facts.sort(key=lambda fact: (matched_distances.get(fact.id, 2.0), fact.id))
-        relevant_verified_facts = relevant_verified_facts[:top_k]
+        relevant = {fact.id: fact for fact in sorted(relevant_verified_facts, key=lambda fact: fact.id)}
+        lexical = [fact_id for fact_id, score in BM25Ranker({
+            key: str(fact.value_json) for key, fact in relevant.items()
+        }).rank(norm_q) if score > 0]
+        semantic = sorted(
+            (key for key in relevant if key in matched_distances),
+            key=lambda key: (matched_distances[key], key),
+        )
+        # Feature-hashed vectors can collide on unrelated technical terms. Preserve
+        # positive lexical matches and use the vector results to fill remaining slots.
+        ranked = list(dict.fromkeys([*lexical, *semantic, *relevant]))
+        relevant_verified_facts = [relevant[key] for key in ranked[:top_k]]
         if relevant_verified_facts:
             current_versions = dict(session.execute(
                 select(CandidateFact.id, CandidateFact.value_hash).where(

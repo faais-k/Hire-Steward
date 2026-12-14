@@ -135,7 +135,7 @@ test.describe('Tier 3: Combination 03 - AI Gateway Provider Router, Budget Fenci
     expect(rebuildData.indexed_facts).toBeGreaterThanOrEqual(0);
   });
 
-  test('6. Browser UI verification: AI & Usage dashboard displays budget cap and offline mock status', async ({
+  test('6. Browser UI verification: AI & Usage dashboard displays budget cap and safe local-drafting label', async ({
     page,
   }) => {
     await page.goto('/workbench');
@@ -150,8 +150,11 @@ test.describe('Tier 3: Combination 03 - AI Gateway Provider Router, Budget Fenci
     const aiView = page.locator('#ai-view');
     await expect(aiView).toBeVisible();
 
-    // Verify budget cap ($5.00) and Provider Mode (OFFLINE_MOCK) inside #ai-view
-    await expect(page.locator('#ai-view .kpi-card:has-text("Provider Mode") .kpi-val')).toHaveText('OFFLINE_MOCK');
+    // The backend contract remains OFFLINE_MOCK; the UI intentionally explains it without exposing
+    // an implementation enum as the candidate-facing label.
+    await expect(page.locator('#ai-view .kpi-card:has-text("Provider Mode") .kpi-val')).toHaveText(
+      'Deterministic local drafting',
+    );
     await expect(page.locator('#ai-view .kpi-card:has-text("Budget Cap") .kpi-val')).toHaveText('$5.00');
   });
 });

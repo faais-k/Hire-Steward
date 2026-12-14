@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
+import { Resolver } from 'node:dns/promises';
+import { request as httpsRequest } from 'node:https';
+import { BlockList } from 'node:net';
 import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { chromium } from '@playwright/test';
 
@@ -25,13 +29,61 @@ const challenges = new Map([
   ['MFA', 'BROWSER_MFA_REQUIRED'], ['OTP', 'BROWSER_OTP_REQUIRED'], ['CAPTCHA', 'BROWSER_CAPTCHA_REQUIRED'],
 ]);
 
-function permittedUrl(value) {
+function permittedUrl(value, contract) {
   const url = new URL(value);
+  if (contract === 'hosted-static-v1') {
+    const labels = url.hostname.split('.');
+    if (url.href === value && url.protocol === 'https:' && labels.length > 1
+        && labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+        && /^[a-z]{2,63}$/.test(labels.at(-1))
+        && !['local', 'localhost', 'internal', 'invalid', 'test', 'onion'].includes(labels.at(-1))
+        && !url.port && !url.username && !url.password && !url.search && !url.hash
+        && /^\/[A-Za-z0-9/_-]{1,240}$/.test(url.pathname) && !url.pathname.includes('//')) return url;
+    throw new Error('BROWSER_DESTINATION_NOT_PERMITTED');
+  }
   if (url.href !== value || url.protocol !== 'http:' || url.hostname !== '127.0.0.1'
+      || contract !== undefined
       || !url.port || Number(url.port) < 1024 || url.username || url.password || url.search || url.hash) {
     throw new Error('BROWSER_DESTINATION_NOT_PERMITTED');
   }
   return url;
+}
+
+const nonPublic = new BlockList();
+for (const [address, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
+  ['203.0.113.0', 24], ['224.0.0.0', 3],
+]) nonPublic.addSubnet(address, bits);
+
+async function hostedTransport(origin) {
+  const resolver = new Resolver({ timeout: 1200, tries: 1 });
+  const addresses = await resolver.resolve4(origin.hostname);
+  if (!addresses.length || addresses.some((address) => nonPublic.check(address))) throw new Error('Unsafe resolved destination');
+  const [address] = addresses;
+  return (url, { method, headers, body, signal }) => {
+    const destination = new URL(url);
+    if (destination.origin !== origin.origin || destination.pathname !== origin.pathname) throw new Error('Unsafe destination');
+    // Keep certificate verification against the original hostname while using the validated address.
+    return new Promise((resolve, reject) => {
+      const request = httpsRequest(destination, {
+        method, headers: body ? { ...headers, 'Content-Length': body.length } : headers,
+        signal, agent: false, family: 4, autoSelectFamily: false,
+        lookup: (_hostname, _options, callback) => callback(null, address, 4),
+      }, (response) => {
+        if (![200, 201].includes(response.statusCode)) {
+          response.destroy();
+          reject(new Error('Unexpected response'));
+          return;
+        }
+        resolve(new Response(Readable.toWeb(response), { status: response.statusCode,
+          headers: { 'content-type': response.headers['content-type'] ?? '' } }));
+      });
+      request.on('error', reject);
+      request.end(body);
+    });
+  };
 }
 
 async function readHtml(response) {
@@ -144,11 +196,12 @@ async function matchesPayload(request, textValues, uploads) {
 
 // Browser traffic is intercepted. The only socket calls are bounded native GET and POST to the approved literal URL.
 export async function executeForm(browser, input, authorize = async () => true) {
-  permittedUrl(input.url);
+  const destination = permittedUrl(input.url, input.contract);
   const context = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: 'block', offline: true });
   let sent = false;
   let denied = false;
   try {
+    const transport = input.contract === 'hosted-static-v1' ? await hostedTransport(destination) : fetch;
     const page = await context.newPage();
     page.setDefaultTimeout(timeout);
     await context.routeWebSocket('**/*', (socket) => socket.close());
@@ -183,7 +236,7 @@ export async function executeForm(browser, input, authorize = async () => true) 
         } else {
           return route.abort();
         }
-        const response = await fetch(url, { method, headers, body, redirect: 'manual', signal: AbortSignal.timeout(timeout) });
+        const response = await transport(url, { method, headers, body, redirect: 'manual', signal: AbortSignal.timeout(timeout) });
         const html = await readHtml(response);
         if (method === 'GET' && /<template\b[^>]*\bshadowrootmode\b/i.test(html.toString('utf8'))) return route.abort();
         if (method === 'POST') receiptSha256 = sha256(html);
@@ -280,7 +333,7 @@ async function main() {
     const { value } = await messages.next();
     if (typeof value !== 'string' || value.length > maxUpload * 3) throw new Error('Invalid input');
     const input = JSON.parse(value);
-    permittedUrl(input.url);
+    permittedUrl(input.url, input.contract);
     const launchStarted = performance.now();
     traceExecutor('chrome_launch', 'started', launchStarted);
     let browser;

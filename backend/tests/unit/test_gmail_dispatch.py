@@ -132,6 +132,63 @@ def test_mail_claim_is_durable_and_duplicate_never_dispatches_again(
         assert app.status == "READY_FOR_REVIEW"
 
 
+@pytest.mark.parametrize(("outcome", "state"), [("ACCEPTED", "DRAFT_READY"), ("UNKNOWN", "DRAFT_OUTCOME_UNKNOWN")])
+def test_gmail_draft_is_a_durable_handoff_with_both_exact_attachments(
+    prep_client, monkeypatch, approved_email_packet, outcome, state,
+):
+    from email import policy
+    from email.parser import BytesParser
+    from hashlib import sha256
+
+    from backend.app.db.models import DeliveryAttempt, GmailDraft
+
+    route = import_module("backend.app.api.routes.gmail_drafts")
+    monkeypatch.setenv("HIRE_STEWARD_ENABLE_GMAIL_DRAFTS", "true")
+    monkeypatch.setattr(route.connection, "authority_scope", lambda: "c" * 64)
+    sent = []
+
+    def create(message, *, authorize, expected_scope):
+        assert expected_scope == "c" * 64
+        authorize()
+        with prep_client.app.state.session_factory() as session:
+            claimed = session.scalar(select(GmailDraft))
+            assert claimed.plan_id == approved_email_packet
+            assert session.get(DeliveryAttempt, claimed.attempt_id).state == "WRITE_INTENT"
+        sent.append(message)
+        return GmailSendResult(outcome, provider_message_id="gmail-draft-fixture" if outcome == "ACCEPTED" else None)
+
+    monkeypatch.setattr(route.connection, "create_prepared_draft", create)
+    prefix = f"/api/v1/integrations/gmail/drafts/plans/{approved_email_packet}"
+    headers = local_headers()
+    invalid = prep_client.post(f"{prefix}/review", headers=headers, json={"recipient": "elsewhere@example.test"})
+    assert invalid.json()["detail"] == "GMAIL_EMAIL_CHANNEL_NOT_VERIFIED"
+    reviewed = prep_client.post(f"{prefix}/review", headers=headers, json={"recipient": RECIPIENT})
+    assert reviewed.status_code == 200, reviewed.text
+    review = reviewed.json()
+    payload = {"recipient": RECIPIENT, "message_sha256": review["message_sha256"], "confirm_create": True}
+    refused = prep_client.post(f"{prefix}/create", headers=headers, json={**payload, "message_sha256": "0" * 64})
+    assert refused.status_code == 409 and not sent
+    created = prep_client.post(f"{prefix}/create", headers=headers, json=payload)
+    assert created.status_code == 200, created.text
+    assert created.json()["state"] == state
+    assert prep_client.get(prefix, headers=headers).json()["draft"] == created.json()
+    assert prep_client.post(f"{prefix}/create", headers=headers, json=payload).json() == created.json()
+    [raw] = sent
+    mime = BytesParser(policy=policy.default).parsebytes(raw)
+    assert mime["To"] == RECIPIENT
+    attachments = {part.get_filename(): sha256(part.get_payload(decode=True)).hexdigest() for part in mime.iter_attachments()}
+    assert attachments == {"resume.docx": review["resume_sha256"], "cover-letter.docx": review["cover_letter_sha256"]}
+    with prep_client.app.state.session_factory() as session:
+        application = session.scalar(select(TrackedApplication))
+        assert application.applied_at is None and application.status == "READY_FOR_REVIEW"
+        assert not session.scalar(select(GmailDispatch))
+        from backend.app.services.submission_orchestrator import SubmissionLedgerError, reserve_delivery
+
+        with pytest.raises(SubmissionLedgerError, match="SUBMISSION_ALREADY_RESERVED"):
+            reserve_delivery(session, approved_email_packet, channel="BROWSER", source_ref="competing-fixture",
+                             reviewed_sha256="a" * 64, destination="fixture", attachment_sha256="b" * 64)
+
+
 def test_operator_allowlist_and_stale_observation_fail_closed(prep_client, monkeypatch, approved_email_packet):
     prefix = f"{PREFIX}/{approved_email_packet}"
     response = prep_client.post(f"{prefix}/review", headers=local_headers(), json={"recipient": "other@example.test"})

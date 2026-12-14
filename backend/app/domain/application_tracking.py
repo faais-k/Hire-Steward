@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from enum import Enum
 import hashlib
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -290,6 +290,7 @@ class TrackedApplicationView(BaseModel):
     reviewed_cover_letter_sha256: str | None = None
     review_approval_state: str = "UNREVIEWED"
     approved_submission_plan_id: str | None = None
+    action_required: Literal["GMAIL_DRAFT_READY", "GMAIL_DRAFT_REVIEW"] | None = None
 
 
 class DeliveryAttemptView(BaseModel):

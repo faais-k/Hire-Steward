@@ -60,6 +60,21 @@ class ReservationState(StrEnum):
     PLACED = "PLACED"
 
 
+def infer_suggested_fact_type(heading: str | None, text: str) -> str | None:
+    target = f"{heading or ''} {text}".lower()
+    if any(k in target for k in ["certificat", "license", "credential"]):
+        return FactType.CERTIFICATION.value
+    if any(k in target for k in ["project", "portfolio"]):
+        return FactType.PROJECT.value
+    if any(k in target for k in ["education", "degree", "university", "college", "bachelor", "master", "phd", "academic"]):
+        return FactType.EDUCATION.value
+    if any(k in target for k in ["experience", "employment", "work history", "job history", "company", "role", "title", "employer", "position"]):
+        return FactType.EMPLOYMENT.value
+    if any(k in target for k in ["skill", "technolog", "proficienc", "programming", "languages", "tool"]):
+        return FactType.SKILL.value
+    return None
+
+
 def is_quarantined_evidence_name(name: str) -> bool:
     compact = re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", name).casefold())
     return "swarmlens" in compact

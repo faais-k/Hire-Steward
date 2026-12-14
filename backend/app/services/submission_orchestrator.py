@@ -26,7 +26,8 @@ class SubmissionLedgerError(Exception):
 
 _FINAL_PROOFS = {"CONFIRMED": "PROVIDER_CONFIRMED", "TRANSPORT_ACCEPTED": "TRANSPORT_ACCEPTED",
                  "ATTESTED": "CANDIDATE_ATTESTED", "SIMULATED": "SIMULATION"}
-_BLOCKING = ("RESERVED", "WRITE_INTENT", "CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED", "CONFIRMED", "ATTESTED")
+_DRAFT_HOLDS = {"DRAFT_READY", "DRAFT_OUTCOME_UNKNOWN"}
+_BLOCKING = ("RESERVED", "WRITE_INTENT", "CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED", "CONFIRMED", "ATTESTED", *_DRAFT_HOLDS)
 
 
 def _hash(value: str) -> str:
@@ -275,8 +276,10 @@ def settle_delivery(session: Session, source_ref: str, state: str, *, scope: str
     if row is None:
         raise SubmissionLedgerError("SUBMISSION_LEDGER_UNAVAILABLE")
     if row.state not in {"RESERVED", "WRITE_INTENT"} or state not in {
-        "PROVEN_NOT_SENT", "CONFIRMATION_UNKNOWN", "CONFIRMED", "TRANSPORT_ACCEPTED",
+        "PROVEN_NOT_SENT", "CONFIRMATION_UNKNOWN", "CONFIRMED", "TRANSPORT_ACCEPTED", *_DRAFT_HOLDS,
     }:
+        raise SubmissionLedgerError("SUBMISSION_SETTLEMENT_CONFLICT")
+    if state in _DRAFT_HOLDS and (row.channel != "GMAIL_DRAFT" or row.state != "WRITE_INTENT"):
         raise SubmissionLedgerError("SUBMISSION_SETTLEMENT_CONFLICT")
     if state in _FINAL_PROOFS and (row.state != "WRITE_INTENT" or not external
                                   or not _receipt(session, row, state, scope, external, proof)):
@@ -297,7 +300,7 @@ def record_attestation(
     else:
         prior = session.get(DeliveryAttempt, reconciles_attempt, with_for_update=True, populate_existing=True)
         if prior is None or prior.application_id != app.id or visible_state(prior) not in {
-            "CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED",
+            "CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED", *_DRAFT_HOLDS,
         }:
             raise SubmissionLedgerError("SUBMISSION_RECONCILIATION_UNAVAILABLE")
     row = _create_attempt(session, app, channel="MANUAL", source_ref=f"manual:{app.id}", state="ATTESTED", plan_id=plan_id)
@@ -308,7 +311,7 @@ def record_attestation(
 
 def visible_state(row: DeliveryAttempt) -> str:
     if row.state == "WRITE_INTENT" and (row.permit_expires_at is None or _utc(row.permit_expires_at) <= _now()):
-        return "CONFIRMATION_UNKNOWN"
+        return "DRAFT_OUTCOME_UNKNOWN" if row.channel == "GMAIL_DRAFT" else "CONFIRMATION_UNKNOWN"
     return row.state
 
 
@@ -339,7 +342,7 @@ def delivery_history(session: Session, app: TrackedApplication) -> DeliveryHisto
             id=row.id, channel=row.channel, state=state, created_at=_utc(row.created_at),
             proof_kind=proof.proof_kind if proof else None, proof_sha256=proof.proof_sha256 if proof else None,
             can_attest=app.applied_at is None and app.status in {"SAVED", "PREPARING", "READY_FOR_REVIEW"}
-            and state in {"CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED"},
+            and state in {"CONFIRMATION_UNKNOWN", "TRANSPORT_ACCEPTED", *_DRAFT_HOLDS},
         ))
     simulations = session.scalars(select(ApplicationAttempt).where(ApplicationAttempt.application_id == app.id)
                                   .order_by(ApplicationAttempt.started_at.desc(), ApplicationAttempt.id).limit(30))

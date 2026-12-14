@@ -82,6 +82,10 @@ def mounted_contract_app(root, factory):
             settings.setenv("LIVE_DISCOVERY_ENABLED", "false")
             settings.setenv("HIRE_STEWARD_ENABLE_HOSTED_DRAFTS", "false")
             settings.setenv("HIRE_STEWARD_ENABLE_GMAIL_SEND", "false")
+            settings.setenv("HIRE_STEWARD_ENABLE_GMAIL_DRAFTS", "false")
+            settings.setenv("HIRE_STEWARD_OLLAMA_BASE_URL", "http://127.0.0.1:1")
+            settings.delenv("HIRE_STEWARD_PROVIDER_VAULT_DIR", raising=False)
+            settings.delenv("HIRE_STEWARD_PROVIDER_VAULT_KEY", raising=False)
             settings.setenv("HIRE_STEWARD_ENABLE_LEVER_SUBMISSION", "false")
             settings.delenv("EVIDENCE_GITHUB_REPOSITORIES", raising=False)
             settings.delenv("HIRE_STEWARD_PROVIDER_CONFIG_FILE", raising=False)
@@ -122,7 +126,7 @@ def assert_operation_access_guards(contract_app):
     }
     assert routes.keys() == contract.keys()
     assert Counter(method for method, _ in contract) == {
-        "GET": 50, "POST": 61, "PATCH": 8, "PUT": 3, "DELETE": 1,
+        "GET": 58, "POST": 70, "PATCH": 8, "PUT": 6, "DELETE": 2,
     }
     assert len({operation["operationId"] for operation in contract.values()}) == len(contract)
 
@@ -141,10 +145,18 @@ def assert_operation_access_guards(contract_app):
             if method != "GET" or path in {
                 "/api/v1/data/export", "/api/v1/campaign/candidates/{candidate_id}/draft",
                 "/api/v1/preparation/plan/current/{posting_id}",
+                "/api/v1/profile/knowledge",
+                "/api/v1/evidence/sources",
                 "/api/v1/preparation/plan/{plan_id}/export.docx",
                 "/api/v1/preparation/plan/{plan_id}/export.pdf",
+                "/api/v1/preparation/plan/{plan_id}/export.tex",
                 "/api/v1/integrations/gmail/status",
+                "/api/v1/integrations/gmail/drafts/status",
+                "/api/v1/integrations/gmail/drafts/plans/{plan_id}",
+                "/api/v1/ai/providers/vault",
                 "/api/v1/integrations/connections",
+                "/api/v1/integrations/lever/standing",
+                "/api/v1/sources/greenhouse/postings/{posting_id}/question-review",
                 "/api/v1/integrations/gmail/plans/{plan_id}/delivery",
                 "/api/v1/integrations/browser/plans/{plan_id}/delivery",
             }:
@@ -186,7 +198,7 @@ def assert_operation_input_validation(contract_app):
                     method, path, parameter["name"],
                 )
                 exercised["query"] += 1
-    assert exercised == {"body": 51, "query": 13}
+    assert exercised == {"body": 61, "query": 13}
 
 
 def test_validation_error_openapi_matches_the_redacted_wire_response(contract_app):
@@ -466,10 +478,25 @@ def exercise_settings_and_sources(probe):
     call("POST", "/sources/{source_name}/sync", 409, path_params=source, detail="LIVE_DISCOVERY_DISABLED")
     call("POST", "/sources/greenhouse/postings/{posting_id}/application-questions", 409,
          path_params={"posting_id": ABSENT_ID}, detail="LIVE_DISCOVERY_DISABLED")
+    checkpoint = "/sources/greenhouse/postings/{posting_id}/question-review"
+    call("GET", checkpoint, 404, path_params={"posting_id": ABSENT_ID}, detail="QUESTION_REVIEW_NOT_FOUND")
+    call("PUT", checkpoint, 404, path_params={"posting_id": ABSENT_ID}, detail="QUESTION_REVIEW_NOT_FOUND",
+         json={"form_sha256": "a" * 64, "revision": 1, "index": 0, "answer": "Local test answer."})
 
 
 def exercise_candidate_evidence(probe):
     call = probe.call
+    assert call("GET", "/evidence/sources") == []
+    call("POST", "/evidence/sources", 422, detail="INVALID_REQUEST",
+         json={"root": "relative", "confirm_local_use": False})
+    call("POST", "/evidence/sources", 422, detail="EVIDENCE_ROOT_UNAVAILABLE_OR_RESTRICTED",
+         json={"root": "relative", "confirm_local_use": True})
+    call("POST", "/evidence/sources", 403, detail="GITHUB_PRIVATE_AUTHORIZATION_REQUIRED",
+         json={"root": "contract/missing", "kind": "GITHUB_PRIVATE", "selected_paths": ["README.md"], "confirm_local_use": True})
+    source_path = {"source_id": ABSENT_ID}
+    call("POST", "/evidence/sources/{source_id}/sync", 404, path_params=source_path,
+         json={"full": False}, detail="EVIDENCE_SOURCE_NOT_FOUND")
+    call("DELETE", "/evidence/sources/{source_id}", 404, path_params=source_path, detail="EVIDENCE_SOURCE_NOT_FOUND")
     profile = {"name": "Contract Candidate", "skills": [{"name": "Python"}]}
     assert call("PUT", "/profile", json=profile)["profile"]["name"] == profile["name"]
     assert call("GET", "/profile")["profile"]["name"] == profile["name"]
@@ -503,7 +530,15 @@ def exercise_candidate_evidence(probe):
     verified = call("POST", "/facts/{fact_id}/verify", path_params=fact_path)
     assert verified["verification_state"] == "USER_VERIFIED"
     assert verified in call("GET", "/facts")
+    knowledge = call("GET", "/profile/knowledge")
+    assert knowledge["cloud_processing"] == "DENIED"
+    assert [item["fact_id"] for item in knowledge["verified_facts"]] == [fact["fact_id"]]
+    assert knowledge["verified_facts"][0]["sources"][0]["version_id"] == version["document_version_id"]
+    assert call("GET", "/profile/knowledge")["version_sha256"] == knowledge["version_sha256"]
     assert call("POST", "/documents/{document_id}/retire", path_params=document_path)["state"] == "RETIRED"
+    retired_knowledge = call("GET", "/profile/knowledge")
+    assert retired_knowledge["verified_facts"] == []
+    assert retired_knowledge["version_sha256"] != knowledge["version_sha256"]
     assert call("GET", "/documents/{document_id}", path_params=document_path)["state"] == "RETIRED"
 
     resume = b"Contract Candidate\nSummary:\nPracticed Python and distributed systems development.\n"
@@ -630,6 +665,8 @@ def exercise_jobs_and_applications(probe):
     plan = call("POST", "/applications/{application_id}/submission-plan", path_params=app, json=materials)
     assert len(plan["packet_sha256"]) == 64
     plan_path = {**app, "plan_id": plan["plan_id"]}
+    call("GET", "/preparation/plan/{plan_id}/export.tex", 409, path_params={"plan_id": plan["plan_id"]},
+         detail="USER_REVIEW_REQUIRED")
     assert call("POST", "/preparation/plan/{plan_id}/review", path_params={"plan_id": plan["plan_id"]},
                 json={"packet_sha256": plan["packet_sha256"]})["approval_state"] == "REVIEW_REQUIRED"
     reviewed_docx = call(
@@ -642,6 +679,12 @@ def exercise_jobs_and_applications(probe):
         params={"kind": "cover_letter"}, media="application/pdf",
     )
     assert reviewed_pdf.startswith(b"%PDF-")
+    reviewed_latex = call(
+        "GET", "/preparation/plan/{plan_id}/export.tex", path_params={"plan_id": plan["plan_id"]},
+        media="text/x-tex",
+    )
+    assert reviewed_latex.startswith(rb"\documentclass")
+    assert b"Python" in reviewed_latex
     call("POST", "/applications/{application_id}/plans/{plan_id}/approve", path_params=plan_path)
     simulation_path = "/applications/{application_id}/simulate-submission"
     simulated = call("POST", simulation_path, path_params=app, json={"mode": "SUCCESS"})
@@ -741,6 +784,11 @@ def exercise_ai_answers_and_interview(probe):
 
     assert "offline_mock" in call("GET", "/ai/status")["supported_providers"]
     assert any(provider["provider_id"] == "offline_mock" for provider in call("GET", "/ai/providers"))
+    assert call("GET", "/ai/providers/vault") == {"available": False}
+    call("PUT", "/ai/providers/vault", 503, detail="AI_VAULT_UNAVAILABLE",
+         json={"provider": "gemini", "api_key": "fixture-key"})
+    call("POST", "/ai/providers/ollama/inference-check", 503, detail="AI_LOCAL_INFERENCE_CHECK_FAILED",
+         json={"confirm": True})
     assert call("POST", "/ai/providers/check", json={"provider": "groq", "confirm_connection_check": True}) == {
         "provider": "groq", "connection_status": "NOT_CONFIGURED",
     }
@@ -849,11 +897,27 @@ def exercise_campaign(probe):
          json={"recipient": "hiring@example.test"})
     call("POST", base + "/send", 403, path_params=plan, detail="GMAIL_SEND_DISABLED",
          json={"recipient": "hiring@example.test", "confirm_send": True, "message_sha256": "0" * 64})
+    drafts = "/integrations/gmail/drafts"
+    assert call("GET", drafts + "/status") == {"enabled": False, "state": "disabled", "error": None}
+    assert call("GET", drafts + "/plans/{plan_id}", path_params=plan) == {"draft": None}
+    call("POST", drafts + "/plans/{plan_id}/check", 403, path_params=plan, detail="GMAIL_DRAFTS_DISABLED")
+    for action in ("connect", "revoke"):
+        call("POST", drafts + "/" + action, 403, detail="GMAIL_DRAFTS_DISABLED")
+    call("POST", drafts + "/plans/{plan_id}/review", 403, path_params=plan, detail="GMAIL_DRAFTS_DISABLED",
+         json={"recipient": "hiring@example.test"})
+    call("POST", drafts + "/plans/{plan_id}/create", 403, path_params=plan, detail="GMAIL_DRAFTS_DISABLED",
+         json={"recipient": "hiring@example.test", "confirm_create": True, "message_sha256": "0" * 64})
     lever = "/integrations/lever/plans/{plan_id}"
     assert call("GET", lever + "/delivery", path_params=plan) == {"configured": False, "delivery": None}
     call("POST", lever + "/review", 403, path_params=plan, detail="LEVER_SUBMISSION_DISABLED")
     call("POST", lever + "/send", 403, path_params=plan, detail="LEVER_SUBMISSION_DISABLED",
          json={"confirm_send": True, "submission_sha256": "0" * 64})
+    standing = "/integrations/lever/standing"
+    assert call("GET", standing) == {"enabled": False, "configured": False, "authorities": []}
+    call("PUT", standing, 403, detail="STANDING_LEVER_DISABLED",
+         json={"site": "acme", "expected_revision": 0, "confirm_disclosures": True})
+    call("POST", standing + "/{authority_id}/state", 404, path_params={"authority_id": ABSENT_ID},
+         json={"expected_revision": 1, "state": "REVOKED"}, detail="STANDING_LEVER_NOT_FOUND")
     browser = "/integrations/browser/plans/{plan_id}"
     assert call("GET", browser + "/delivery", path_params=plan) == {"configured": False, "delivery": None}
     call("POST", browser + "/review", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED")
@@ -875,11 +939,20 @@ def assert_all_operation_outcomes(contract_app):
     assert {key for key, outcomes in probe.statuses.items() if not any(code < 400 for code in outcomes)} == {
         ("GET", "/api/v1/campaign/candidates/{candidate_id}/draft"),
         ("POST", "/api/v1/integrations/gmail/connect"),
+        ("POST", "/api/v1/integrations/gmail/drafts/connect"),
+        ("POST", "/api/v1/integrations/gmail/drafts/revoke"),
+        ("POST", "/api/v1/integrations/gmail/drafts/plans/{plan_id}/review"),
+        ("POST", "/api/v1/integrations/gmail/drafts/plans/{plan_id}/create"),
+        ("POST", "/api/v1/integrations/gmail/drafts/plans/{plan_id}/check"),
+        ("PUT", "/api/v1/ai/providers/vault"),
+        ("POST", "/api/v1/ai/providers/ollama/inference-check"),
         ("POST", "/api/v1/integrations/gmail/revoke"),
         ("POST", "/api/v1/integrations/gmail/plans/{plan_id}/review"),
         ("POST", "/api/v1/integrations/gmail/plans/{plan_id}/send"),
         ("POST", "/api/v1/integrations/lever/plans/{plan_id}/review"),
         ("POST", "/api/v1/integrations/lever/plans/{plan_id}/send"),
+        ("PUT", "/api/v1/integrations/lever/standing"),
+        ("POST", "/api/v1/integrations/lever/standing/{authority_id}/state"),
         ("POST", "/api/v1/integrations/browser/plans/{plan_id}/review"),
         ("POST", "/api/v1/integrations/browser/plans/{plan_id}/send"),
         ("POST", "/api/v1/ai/approve-hosted-draft"),
@@ -887,7 +960,12 @@ def assert_all_operation_outcomes(contract_app):
         ("POST", "/api/v1/system/worker/resume"),
         ("POST", "/api/v1/sources/{source_name}/sync"),
         ("POST", "/api/v1/sources/posting-link"),
+        ("POST", "/api/v1/evidence/sources"),
+        ("POST", "/api/v1/evidence/sources/{source_id}/sync"),
+        ("DELETE", "/api/v1/evidence/sources/{source_id}"),
         ("POST", "/api/v1/sources/greenhouse/postings/{posting_id}/application-questions"),
+        ("GET", "/api/v1/sources/greenhouse/postings/{posting_id}/question-review"),
+        ("PUT", "/api/v1/sources/greenhouse/postings/{posting_id}/question-review"),
     }
 
 

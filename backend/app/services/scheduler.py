@@ -20,9 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.db.models import BackgroundTask
 from backend.app.services.background_worker import enqueue_task
-from backend.app.services.local_campaign import (
-    CAMPAIGN_SCHEDULE_HOUR, CAMPAIGN_TIMEZONE, enqueue_campaign_scan,
-)
+from backend.app.services.local_campaign import enqueue_due_campaign_scan
 
 logger = logging.getLogger("hire_steward.scheduler")
 
@@ -232,12 +230,13 @@ class LocalScheduler:
                     if created:
                         enqueued_ids.append(task.id)
 
-        campaign_now = now_local.astimezone(CAMPAIGN_TIMEZONE)
-        if campaign_now.hour >= CAMPAIGN_SCHEDULE_HOUR:
-            campaign_task = enqueue_campaign_scan(session, local_date=campaign_now.date(), scheduled=True)
-            if campaign_task is not None and campaign_task[1]:
-                enqueued_ids.append(campaign_task[0].id)
+        campaign_task = enqueue_due_campaign_scan(session, now_local)
+        if campaign_task is not None and campaign_task[1]:
+            enqueued_ids.append(campaign_task[0].id)
 
+        from backend.app.services.evidence_source_sync import queue_due_sources
+
+        enqueued_ids.extend(queue_due_sources(session, now_local.astimezone(timezone.utc)))
         if enqueued_ids:
             try:
                 session.commit()

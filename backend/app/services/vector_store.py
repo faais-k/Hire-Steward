@@ -436,7 +436,7 @@ class VectorSyncService:
             self._replace_records(records)
 
     def query_verified_facts(
-        self, facts: list[CandidateFact], question: str, limit: int,
+        self, facts: list[CandidateFact], question: str, limit: int, *, permitted_ids: set[str] | None = None,
     ) -> dict[str, float]:
         """Reconcile the derived index and return distances consistent with these canonical facts."""
         records = {
@@ -446,12 +446,13 @@ class VectorSyncService:
             self._reconcile(records)
             if not records:
                 return {}
+            query_ids = sorted(permitted_ids.intersection(records)) if permitted_ids is not None else None
             try:
-                result = self.vector_store.query(query_texts=[question], n_results=limit)
+                result = self.vector_store.query(query_texts=[question], n_results=limit, ids=query_ids)
             except VectorIndexDamaged:
                 self.vector_store.quarantine()
                 self._replace_records(records)
-                result = self.vector_store.query(query_texts=[question], n_results=limit)
+                result = self.vector_store.query(query_texts=[question], n_results=limit, ids=query_ids)
         distances = {}
         for fact_id, document, metadata, distance in zip(
             result["ids"][0], result["documents"][0], result["metadatas"][0], result["distances"][0],

@@ -46,17 +46,52 @@ def free_port() -> int:
         return endpoint.getsockname()[1]
 
 
+def workspace_port(mode: str, requested: int | None) -> int:
+    if requested is None:
+        return 8796 if mode == "controlled" else 8797
+    if mode == "controlled":
+        raise ValueError("Controlled mode uses port 8796 for Chrome extension pairing.")
+    if not 1024 <= requested <= 65535 or requested == 8796:
+        raise ValueError("Choose a Manual port from 1024 to 65535. Port 8796 belongs to Controlled mode.")
+    return requested
+
+
 def require_available(port: int) -> None:
     with socket.socket() as endpoint:
         try:
             endpoint.bind((HOST, port))
         except OSError:
-            raise ValueError(f"Loopback port {port} is busy. Close the other manual workspace or use a different name.") from None
+            raise ValueError(
+                f"Loopback port {port} is busy. Choose a free -Port for Manual mode, "
+                "or close the other Controlled workspace before opening another on port 8796."
+            ) from None
 
 
-def scoped_environment(root: Path, mode: str, boards: list[str]) -> None:
+def scoped_environment(
+    root: Path, mode: str, boards: list[str], allow_private_github: bool = False,
+    enable_ai_configuration: bool = False, enable_gmail_drafts: bool = False, enable_standing_lever: bool = False,
+    enable_candidate_forms: bool = False,
+) -> None:
+    allowed: set[str] = set()
+    if mode == "manual" and allow_private_github:
+        allowed.update({"EVIDENCE_GITHUB_PRIVATE_REPOSITORIES", "EVIDENCE_GITHUB_PRIVATE_TOKEN"})
+    if mode == "manual" and enable_ai_configuration:
+        allowed.update({
+            "HIRE_STEWARD_PROVIDER_VAULT_DIR", "HIRE_STEWARD_PROVIDER_VAULT_KEY",
+            "HIRE_STEWARD_ENABLE_HOSTED_DRAFTS", "HIRE_STEWARD_ENABLE_HOSTED_NATIVE_TOOLS", "HIRE_STEWARD_LOCAL_NATIVE_TOOLS",
+        })
+    if mode == "manual" and enable_gmail_drafts:
+        allowed.update(f"HIRE_STEWARD_GMAIL_DRAFT_{suffix}" for suffix in (
+            "CLIENT_ID", "CLIENT_SECRET", "TOKEN_KEY", "TOKEN_DIR",
+        ))
+    if mode == "manual" and enable_standing_lever:
+        allowed.update(f"HIRE_STEWARD_LEVER_SUBMISSION_{suffix}" for suffix in ("SITE", "KEY", "POSTINGS"))
+    if mode == "manual" and enable_candidate_forms:
+        allowed.update({"HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", "HIRE_STEWARD_BROWSER_STOP"})
     for key in tuple(os.environ):
         upper = key.upper()
+        if upper in allowed:
+            continue
         if upper.startswith((
             "PG", "HIRE_STEWARD_", "JOBPILOT_", "POSTGRES_", "DATABASE_", "REDIS_", "VECTOR_", "EVIDENCE_",
             "OPENAI_", "ANTHROPIC_", "GEMINI_", "GROQ_", "GOOGLE_", "OLLAMA_", "CHROMA_", "UVICORN_",
@@ -76,8 +111,15 @@ def scoped_environment(root: Path, mode: str, boards: list[str]) -> None:
         "ENABLE_BACKGROUND_SERVICES": "true", "HIRE_STEWARD_AUTOPILOT_FREEZE_PACKETS": "true",
         "LIVE_DISCOVERY_ENABLED": "true" if permitted else "false",
         "HIRE_STEWARD_LIVE_DISCOVERY_BOARDS": ",".join(permitted),
-        "HIRE_STEWARD_OLLAMA_BASE_URL": "http://127.0.0.1:1",
     })
+    if mode != "manual" or not enable_ai_configuration:
+        os.environ["HIRE_STEWARD_OLLAMA_BASE_URL"] = "http://127.0.0.1:1"
+    if mode == "manual" and enable_gmail_drafts:
+        os.environ["HIRE_STEWARD_ENABLE_GMAIL_DRAFTS"] = "true"
+    if mode == "manual":
+        os.environ["HIRE_STEWARD_CANDIDATE_WORKSPACE"] = "true"
+    if mode == "manual" and enable_standing_lever:
+        os.environ.update(HIRE_STEWARD_ENABLE_LEVER_SUBMISSION="true", HIRE_STEWARD_ENABLE_STANDING_LEVER="true")
 
 
 @contextmanager
@@ -166,12 +208,17 @@ class LocalPostgres:
                 self.run("pg_ctl", "-D", str(self.data), "-w", "stop", "-m", "fast")
 
 
-def serve(root: Path, mode: str, binaries: Path, port: int, boards: list[str]) -> None:
-    scoped_environment(root, mode, boards)
+def serve(
+    root: Path, mode: str, binaries: Path, port: int, boards: list[str], allow_private_github: bool = False,
+    enable_ai_configuration: bool = False, enable_gmail_drafts: bool = False, enable_standing_lever: bool = False,
+    enable_candidate_forms: bool = False,
+) -> None:
+    scoped_environment(root, mode, boards, allow_private_github, enable_ai_configuration, enable_gmail_drafts,
+                       enable_standing_lever, enable_candidate_forms)
     with LocalPostgres(root, binaries).running() as url:
         from alembic import command
         from alembic.config import Config
-        from sqlalchemy import text
+        from sqlalchemy import inspect, text
 
         os.environ["DATABASE_URL"] = url
         from backend.app.db.session import make_session_factory
@@ -182,9 +229,15 @@ def serve(root: Path, mode: str, binaries: Path, port: int, boards: list[str]) -
             with engine.begin() as connection:
                 if connection.scalar(text("select current_database()")) != DATABASE:
                     raise ValueError("Migration refused because the database identity changed.")
+                fresh = not inspect(connection).has_table("alembic_version")
                 config = Config(str(ROOT / "backend/alembic.ini"))
                 config.attributes["connection"] = connection
                 command.upgrade(config, "head")
+            if mode == "manual" and fresh:
+                from backend.app.services.user_settings import get_or_create_settings_record
+
+                with factory.begin() as session:
+                    get_or_create_settings_record(session).daily_application_cap = 5
 
             from backend.app.main import create_app
             import uvicorn
@@ -218,6 +271,12 @@ def main() -> None:
     parser.add_argument("--mode", choices=("controlled", "manual"), default="controlled")
     parser.add_argument("--workspace", default="default")
     parser.add_argument("--postgres-bin")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--allow-private-github", action="store_true")
+    parser.add_argument("--enable-ai-configuration", action="store_true")
+    parser.add_argument("--enable-gmail-drafts", action="store_true")
+    parser.add_argument("--enable-standing-lever", action="store_true")
+    parser.add_argument("--enable-candidate-forms", action="store_true")
     parser.add_argument("--board", action="append", default=[])
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
@@ -228,16 +287,19 @@ def main() -> None:
             raise ValueError("Choose a workspace name with up to 32 lowercase letters, digits or hyphens.")
         if len(args.board) > 20 or any(not ALLOWED_BOARD.fullmatch(board) for board in args.board):
             raise ValueError("Use up to 20 exact provider/board entries for Greenhouse, Lever or Ashby.")
-        if args.board and args.mode != "manual":
-            raise ValueError("Live source boards belong to Manual mode.")
+        if (args.board or args.allow_private_github or args.enable_ai_configuration or args.enable_gmail_drafts
+                or args.enable_standing_lever or args.enable_candidate_forms) and args.mode != "manual":
+            raise ValueError("Live and private integrations belong to Manual mode.")
+        port = workspace_port(args.mode, args.port)
         bins = postgres_bin(args.postgres_bin)
-        port = 8796 if args.mode == "controlled" else 8797
         chrome = (Path(BROWSER_ROOT).is_file()
                   or (Path(os.environ["LOCALAPPDATA"]) / "Google/Chrome/Application/chrome.exe").is_file())
         assets = (ROOT / "frontend/dist/index.html").is_file()
         executor = (ROOT / "frontend/node_modules/playwright/package.json").is_file()
         print(f"Mode {args.mode}. PostgreSQL tools available. Frontend built: {assets}. Chrome: {chrome}. Executor: {executor}.")
-        print("Redis is optional here. The worker uses durable PostgreSQL polling. Credentialed sends are off.")
+        print("Redis is optional here. The worker uses durable PostgreSQL polling.")
+        print("Lever delivery requires an authorized contract and exact review." if args.enable_standing_lever
+              else "Credentialed sends are off.")
         if args.check_only:
             require_available(port)
             if not assets or (args.mode == "controlled" and not (chrome and executor)):
@@ -256,7 +318,8 @@ def main() -> None:
                 raise ValueError("Manual workspace storage cannot contain linked runtime paths.")
         with workspace_lock(root):
             require_available(port)
-            serve(root, args.mode, bins, port, args.board)
+            serve(root, args.mode, bins, port, args.board, args.allow_private_github,
+                  args.enable_ai_configuration, args.enable_gmail_drafts, args.enable_standing_lever, args.enable_candidate_forms)
     except KeyboardInterrupt:
         return
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:

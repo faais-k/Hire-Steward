@@ -74,6 +74,29 @@ def add_python_skill(session, *, linked=True):
     return fact, document
 
 
+def test_paused_campaign_blocks_scheduling_and_resume_uses_new_revision(factory):
+    from backend.app.services import local_campaign as campaign
+
+    # 11:30 local time, after the configured hour and before the legacy 23:00 default.
+    now = datetime(2026, 12, 3, 6, tzinfo=timezone.utc)
+    with factory.begin() as session:
+        active = campaign.configure_campaign(session, expected_revision=1, enabled=True, scheduled=True, schedule_hour=11)
+        before_pause = active.revision
+        pending, created = campaign.enqueue_due_campaign_scan(session, now)
+        assert created
+        campaign.configure_campaign(session, expected_revision=before_pause, paused=True)
+        assert campaign.enqueue_due_campaign_scan(session, now) is None
+        assert not campaign.campaign_poll_is_current(session, before_pause)
+        with pytest.raises(campaign.CampaignError, match="CAMPAIGN_PAUSED"):
+            campaign.enqueue_campaign_scan(session)
+    with factory.begin() as session:
+        paused = campaign.get_campaign(session)
+        assert paused.paused and paused.scheduled and paused.schedule_hour == 11
+        campaign.configure_campaign(session, expected_revision=paused.revision, paused=False)
+        new, created = campaign.enqueue_due_campaign_scan(session, now)
+        assert created and new.id != pending.id
+
+
 def test_default_off_and_once_per_local_day(factory):
     from backend.app.services import local_campaign as campaign
 

@@ -1324,7 +1324,8 @@ def _verify_campaign_delivery(session: Session, plan: SubmissionPlanModel, posti
     candidate_id = evidence.get("campaign_candidate_id")
     campaign = session.get(LocalCampaign, "default", with_for_update={"read": True}, populate_existing=True)
     candidate = session.get(CampaignCandidate, candidate_id, populate_existing=True) if isinstance(candidate_id, str) else None
-    if campaign is None or not campaign.enabled or candidate is None or candidate.campaign_revision != campaign.revision:
+    if (campaign is None or not campaign.enabled or campaign.paused or candidate is None
+            or candidate.campaign_revision != campaign.revision):
         raise SimulationPolicyError("CAMPAIGN_DELIVERY_STOPPED", "The approved packet belongs to a stopped or changed campaign.")
     snapshot = session.get(JobPostingSnapshot, candidate.snapshot_id)
     if (candidate.stage != "READY_FOR_REVIEW" or candidate.posting_id != posting.id or snapshot is None
@@ -1393,5 +1394,12 @@ def approve_submission_plan_and_application(
         _advance_review_version(session, app)
         app.review_approval_state = "APPROVED"
         app.approved_submission_plan_id = plan.id
-        session.commit()
+    # An opted-in channel can queue delivery only after the exact packet is approved.
+    session.flush()
+    from backend.app.services.browser_dispatch import schedule_candidate_inspection
+    from backend.app.services.standing_lever import schedule_after_approval
+
+    if not schedule_candidate_inspection(session, plan, posting):
+        schedule_after_approval(session, plan, posting)
+    session.commit()
     return _review_response(plan, app, "Candidate authorization recorded for the reviewed packet.")

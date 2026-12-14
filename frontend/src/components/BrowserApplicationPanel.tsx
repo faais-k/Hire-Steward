@@ -3,12 +3,13 @@ import { api } from '../api/client';
 import type { BrowserDelivery, BrowserReview } from '../types';
 import { ControlledExtensionHandoff } from './ControlledExtensionHandoff';
 
-export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled, onConfirmed }: {
+export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled, onConfirmed, controlled = true }: {
   planId: string;
   disabled: boolean;
   onStarted: () => void;
   onSettled: () => void;
   onConfirmed: () => void;
+  controlled?: boolean;
 }) {
   const heading = useId();
   const inFlight = useRef(false);
@@ -66,7 +67,7 @@ export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled
   }
 
   return <section aria-labelledby={heading} style={{ marginTop: 16, overflowWrap: 'anywhere' }}>
-    <h3 id={heading}>Employer test form</h3>
+    <h3 id={heading}>{controlled ? 'Employer test form' : 'Managed browser'}</h3>
     {error && <p role="alert">{error}</p>}
     {busy && <p role="status">{attempted ? 'Checking delivery…' : 'Inspecting form…'}</p>}
     {review?.status === 'ACTION_NEEDED' && <div>
@@ -76,7 +77,7 @@ export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled
     {delivery && <p role="status">{delivery.phase === 'FILLING' ? 'The worker is filling and validating the reviewed form.'
       : delivery.phase === 'SUBMITTING' ? 'Submission has started. Wait for the employer receipt.'
       : delivery.status === 'QUEUED' ? 'Waiting for the local application worker.'
-      : delivery.status === 'CONFIRMED' ? 'The employer test form returned receipt ' + delivery.provider_application_id
+      : delivery.status === 'CONFIRMED' ? `The ${controlled ? 'employer test form' : 'employer form'} returned receipt ${delivery.provider_application_id}`
       : delivery.status === 'REJECTED' ? 'The form was stopped before dispatch.' : 'Delivery is uncertain. Check with the employer before using another channel.'}
       {delivery.error_code && <> <code>{delivery.error_code}</code></>}
     </p>}
@@ -96,9 +97,10 @@ export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled
         <p>Cover letter PDF <code>{review.cover_letter_sha256}</code></p>
       </details>
       <p>{review.disclosure}</p>
-      <ControlledExtensionHandoff planId={planId} preview={review} />
+      {controlled && <ControlledExtensionHandoff planId={planId} preview={review} />}
       <label><input type="checkbox" checked={approved} onChange={event => setApproved(event.target.checked)} /> I approve submitting this form with the reviewed packet.</label>
-      <button className="btn-primary" type="button" disabled={!approved || disabled || busy} onClick={() => void run('send')}>Send to employer test form</button>
+      <button className="btn-primary" type="button" disabled={!approved || disabled || busy} onClick={() => void run('send')}>
+        {controlled ? 'Send to employer test form' : 'Queue reviewed application'}</button>
     </div>}
   </section>;
 }

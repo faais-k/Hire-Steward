@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { api, type AiAnswer } from '../api/client';
+import { ProviderVaultPanel } from '../components/ProviderVaultPanel';
 import type { AiStatus, AiProviderInfo, AiSpendApprovalResponse, AiConnectionStatus, CheckableAiProvider } from '../types';
 
 const connectionProviders = ['groq', 'gemini', 'openai', 'anthropic', 'ollama'] as const;
@@ -18,6 +19,7 @@ function isCheckableProvider(value: string): value is CheckableAiProvider {
 
 export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
   const [status, setStatus] = useState<AiStatus | null>(null);
+  const [vaultAvailable, setVaultAvailable] = useState(false);
   const [providers, setProviders] = useState<AiProviderInfo[]>([]);
   const [dataError, setDataError] = useState<string | null>(null);
   const [checkingProvider, setCheckingProvider] = useState<CheckableAiProvider | null>(null);
@@ -219,7 +221,8 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
           <div className="kpi-card" style={{ padding: '14px', borderRadius: '6px', backgroundColor: 'var(--color-bg-subtle, #f8fafc)', border: '1px solid var(--color-border, #e2e8f0)' }}>
             <span className="kpi-label" style={{ fontSize: '11px', color: '#64748b', textTransform: 'uppercase' }}>Configured Provider Mode</span>
             <span className="kpi-val" style={{ display: 'block', fontSize: '18px', fontWeight: 700, margin: '4px 0' }}>
-              {status?.active_mode ?? status?.provider_mode ?? 'Unavailable'}
+              {(status?.active_mode ?? status?.provider_mode) === 'OFFLINE_MOCK' ? 'Deterministic local drafting'
+                : status?.active_mode ?? status?.provider_mode ?? 'Unavailable'}
             </span>
           </div>
 
@@ -261,7 +264,9 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
         </div>
 
         <details style={{ marginBottom: '16px', overflowWrap: 'anywhere' }}>
-          <summary>Configure AI providers</summary>
+          <summary onClick={() => { void api.getProviderVault().then(result => setVaultAvailable(result.available)).catch(() => setVaultAvailable(false)); }}>Configure AI providers</summary>
+          {vaultAvailable ? <ProviderVaultPanel onSaved={async () => { setConnectionResults({}); await loadData(); }} />
+            : <p>To save encrypted settings here, configure a private provider vault and launch Manual mode with <code>-EnableAiConfiguration</code>.</p>}
           <ol>
             <li>Set the key for your provider in your local, ignored <code>.env</code>.</li>
             <li>Restart with <code>./start-workspace.ps1 -ImportProviderKeysFromDotEnv</code>.</li>

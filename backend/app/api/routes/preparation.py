@@ -37,6 +37,7 @@ from backend.app.db.models import (
     SubmissionPlanModel,
     TrackedApplication,
 )
+from backend.app.domain.hosted_drafting import HostedProvider, generation_mode as hosted_generation_mode
 from backend.app.domain.application_preparation import (
     AddressedRequirement,
     ApplicationPreparationError,
@@ -60,7 +61,9 @@ from backend.app.services.application_preparation import (
 )
 from backend.app.services.application_tracking import application_can_be_confirmed, update_current_application
 from backend.app.services.local_campaign import CampaignError, get_candidate_draft
+from backend.app.services.native_preparation import native_preparation_enabled
 from backend.app.services.packet_docx import DOCX_MEDIA_TYPE, PacketDocxError, render_packet_docx
+from backend.app.services.packet_latex import LATEX_MEDIA_TYPE, PacketLatexError, render_packet_latex
 from backend.app.services.packet_pdf import PDF_MEDIA_TYPE, PacketPdfError, render_packet_pdf
 from backend.app.services.simulation_service import (
     SimulationIntegrityError,
@@ -85,6 +88,7 @@ class TailorDraftRequest(BaseModel):
     job_posting_id: str = Field(..., description="ID of persisted job posting")
     fact_ids: list[str] | None = Field(default=None, description="Optional subset of facts to include")
     hosted_approval_token: str | None = Field(default=None, min_length=1, max_length=128)
+    hosted_provider: HostedProvider = "groq"
 
 
 class CreatePlanRequest(BaseModel):
@@ -116,7 +120,8 @@ class GroundedClaimResponse(BaseModel):
 class TailorDraftResponse(BaseModel):
     tailored_resume: str
     tailored_cover_letter: str
-    generation_mode: Literal["DETERMINISTIC", "OLLAMA", "GROQ_PUBLIC_RANKING"]
+    generation_mode: Literal["DETERMINISTIC", "OLLAMA", "OLLAMA_NATIVE_TOOLS", "GROQ_PUBLIC_RANKING",
+                             "HOSTED_PUBLIC_RANKING", "HOSTED_NATIVE_PUBLIC_RANKING"]
     cost_usd: float
     grounded_claims: list[GroundedClaimResponse]
     has_sufficient_evidence: bool
@@ -220,17 +225,26 @@ def generate_tailored_materials(
     _guard: None = Depends(require_local_same_origin),
 ) -> dict[str, Any]:
     """Generate tailored resume and cover letter deterministically grounded in candidate facts."""
+    uses_native_tools = False
     try:
         if payload.hosted_approval_token:
-            draft, cost = prepare_hosted_application_draft(session, payload.job_posting_id, payload.hosted_approval_token, payload.fact_ids)
-            mode = "GROQ_PUBLIC_RANKING"
+            draft, cost = prepare_hosted_application_draft(
+                session, payload.job_posting_id, payload.hosted_approval_token, payload.fact_ids, provider=payload.hosted_provider,
+            )
+            mode = hosted_generation_mode(payload.hosted_provider)
         else:
             use_local_model = local_tailoring_enabled(session)
+            uses_native_tools = use_local_model and native_preparation_enabled()
             draft = prepare_application_draft(
                 session, posting_id=payload.job_posting_id, fact_ids=payload.fact_ids, use_local_model=use_local_model,
             )
             mode, cost = ("OLLAMA" if use_local_model else "DETERMINISTIC"), 0.0
+            if uses_native_tools:
+                mode = "OLLAMA_NATIVE_TOOLS"
+                session.commit()  # Persist the redacted tool audit even though the draft remains a preview.
     except ApplicationPreparationError as exc:
+        if uses_native_tools:
+            session.commit()
         if exc.code in {"POSTING_NOT_FOUND", "SNAPSHOT_NOT_FOUND"}:
             raise HTTPException(status_code=404, detail=exc.code)
         if error_status := local_tailoring_error_status(exc.code):
@@ -494,6 +508,28 @@ def export_reviewed_packet_pdf(
     except PacketPdfError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     return _material_attachment(content, PDF_MEDIA_TYPE, f"{stem}.pdf")
+
+
+@router.get("/plan/{plan_id}/export.tex", response_class=Response, responses={
+    200: {"content": {LATEX_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}}},
+    403: error_response("Local same-origin request required"),
+    404: error_response("Plan, application or posting unavailable"),
+    409: error_response("Current packet review required"),
+    422: error_response("Frozen packet failed integrity or LaTeX validation"),
+})
+def export_reviewed_packet_latex(
+    plan_id: str,
+    kind: _ExportKind = "resume",
+    _guard: None = Depends(require_local_same_origin),
+    session: Session = Depends(get_session),
+) -> Response:
+    """Download reviewed material as escaped LaTeX source."""
+    text, stem = _reviewed_export_material(session, plan_id, kind)
+    try:
+        content = render_packet_latex(text)
+    except PacketLatexError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return _material_attachment(content, LATEX_MEDIA_TYPE, f"{stem}.tex")
 
 
 @router.post("/plan/{plan_id}/review", response_model=PlanApprovalResponse, responses={

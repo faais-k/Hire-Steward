@@ -1094,9 +1094,9 @@ class SubmissionIntent(Base):
 class DeliveryAttempt(Base):
     __tablename__ = "delivery_attempts"
     __table_args__ = (
-        CheckConstraint("channel IN ('LEVER', 'GMAIL', 'BROWSER', 'MANUAL', 'SIMULATION')", name="ck_delivery_channel"),
+        CheckConstraint("channel IN ('LEVER', 'GMAIL', 'BROWSER', 'MANUAL', 'SIMULATION', 'GMAIL_DRAFT')", name="ck_delivery_channel"),
         CheckConstraint("state IN ('RESERVED', 'WRITE_INTENT', 'CONFIRMATION_UNKNOWN', 'TRANSPORT_ACCEPTED', "
-                        "'CONFIRMED', 'ATTESTED', 'PROVEN_NOT_SENT', 'SIMULATED')", name="ck_delivery_state"),
+                        "'CONFIRMED', 'ATTESTED', 'PROVEN_NOT_SENT', 'SIMULATED', 'DRAFT_READY', 'DRAFT_OUTCOME_UNKNOWN')", name="ck_delivery_state"),
         Index("ix_delivery_intent", "intent_id"),
         Index("ix_delivery_application", "application_id"),
         Index("ix_delivery_posting", "posting_id"),
@@ -1119,6 +1119,21 @@ class DeliveryAttempt(Base):
     permit_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class GmailDraft(Base):
+    __tablename__ = "gmail_drafts"
+
+    posting_id: Mapped[str] = mapped_column(ForeignKey("job_postings.id", ondelete="RESTRICT"), primary_key=True)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("submission_plans.id", ondelete="RESTRICT"))
+    attempt_id: Mapped[str] = mapped_column(ForeignKey("delivery_attempts.id", ondelete="RESTRICT"), unique=True)
+    recipient: Mapped[str] = mapped_column(String(254))
+    message_sha256: Mapped[str] = mapped_column(String(64))
+    resume_sha256: Mapped[str] = mapped_column(String(64))
+    cover_letter_sha256: Mapped[str] = mapped_column(String(64))
+    connection_sha256: Mapped[str] = mapped_column(String(64))
+    provider_draft_id: Mapped[str | None] = mapped_column(String(256))
+    error_code: Mapped[str | None] = mapped_column(String(100))
+
+
 class IntegrationConnection(Base):
     __tablename__ = "integration_connections"
     __table_args__ = (
@@ -1133,6 +1148,50 @@ class IntegrationConnection(Base):
     scope_sha256: Mapped[str | None] = mapped_column(String(64))
     epoch: Mapped[int] = mapped_column(Integer)
     revoked: Mapped[bool] = mapped_column(Boolean)
+
+
+class GreenhouseQuestionReview(Base):
+    __tablename__ = "greenhouse_question_reviews"
+
+    posting_id: Mapped[str] = mapped_column(ForeignKey("job_postings.id", ondelete="CASCADE"), primary_key=True)
+    snapshot_id: Mapped[str] = mapped_column(ForeignKey("job_posting_snapshots.id", ondelete="CASCADE"))
+    form_sha256: Mapped[str] = mapped_column(String(64))
+    form: Mapped[dict[str, object]] = mapped_column(JSON)
+    answers: Mapped[dict[str, str]] = mapped_column(JSON)
+    revision: Mapped[int] = mapped_column(Integer)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class StandingLeverAuthority(Base):
+    __tablename__ = "standing_lever_authorities"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "subscription_id", name="uq_standing_lever_subscription"),
+        CheckConstraint("state IN ('ACTIVE', 'PAUSED', 'REVOKED') AND revision > 0", name="ck_standing_lever_state"),
+        CheckConstraint("daily_cap BETWEEN 1 AND 25 AND minimum_fit BETWEEN 0 AND 1", name="ck_standing_lever_limits"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspace_identity.id", ondelete="RESTRICT"))
+    subscription_id: Mapped[str] = mapped_column(ForeignKey("employer_subscriptions.id", ondelete="RESTRICT"))
+    connection_id: Mapped[str] = mapped_column(ForeignKey("integration_connections.id", ondelete="RESTRICT"))
+    connection_epoch: Mapped[int] = mapped_column(Integer)
+    site: Mapped[str] = mapped_column(String(128))
+    profile_revision: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String(12))
+    revision: Mapped[int] = mapped_column(Integer)
+    daily_cap: Mapped[int] = mapped_column(Integer)
+    minimum_fit: Mapped[float] = mapped_column(Float)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class StandingLeverUse(Base):
+    __tablename__ = "standing_lever_uses"
+    __table_args__ = (Index("ix_standing_lever_use_day", "authority_id", "day"),)
+
+    attempt_id: Mapped[str] = mapped_column(ForeignKey("delivery_attempts.id", ondelete="RESTRICT"), primary_key=True)
+    authority_id: Mapped[str] = mapped_column(ForeignKey("standing_lever_authorities.id", ondelete="RESTRICT"))
+    revision: Mapped[int] = mapped_column(Integer)
+    day: Mapped[str] = mapped_column(String(10))
 
 
 class DeliveryActionGrant(Base):
@@ -1211,6 +1270,9 @@ class LocalCampaign(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=sa.false())
     scheduled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=sa.false())
+    paused: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=sa.false())
+    schedule_hour: Mapped[int] = mapped_column(Integer, CheckConstraint("schedule_hour BETWEEN 0 AND 23", name="ck_local_campaign_hour"),
+                                              nullable=False, server_default="23")
     revision: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     candidate_limit: Mapped[int] = mapped_column(Integer, nullable=False, server_default="25")
     updated_at: Mapped[datetime] = mapped_column(
@@ -1349,3 +1411,68 @@ class BackgroundTaskRun(Base):
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+
+
+class RegisteredEvidenceSource(Base):
+    __tablename__ = "registered_evidence_sources"
+    __table_args__ = (
+        CheckConstraint("kind IN ('FOLDER', 'LOCAL_GIT', 'GITHUB_PUBLIC', 'GITHUB_PRIVATE')", name="ck_evidence_source_kind"),
+        Index("ix_evidence_source_due", "active", "next_sync_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    path_key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    extensions: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    selected_paths: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list, server_default=sa.text("'[]'"))
+    last_revision: Mapped[str | None] = mapped_column(String(64))
+    next_sync_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_full_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    task_id: Mapped[str | None] = mapped_column(String(36))
+
+
+class RegisteredEvidenceFile(Base):
+    __tablename__ = "registered_evidence_files"
+
+    source_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("registered_evidence_sources.id", ondelete="RESTRICT"), primary_key=True,
+    )
+    relative_path: Mapped[str] = mapped_column(String(700), primary_key=True)
+    signature: Mapped[str] = mapped_column(String(200), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    document_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("candidate_documents.id", ondelete="RESTRICT"))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class RegisteredEvidenceRun(Base):
+    __tablename__ = "registered_evidence_runs"
+    __table_args__ = (Index("ix_evidence_source_run_finished", "source_id", "finished_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source_id: Mapped[str] = mapped_column(String(36), ForeignKey("registered_evidence_sources.id", ondelete="RESTRICT"), nullable=False)
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    state: Mapped[str] = mapped_column(String(20), nullable=False)
+    revision: Mapped[str | None] = mapped_column(String(64))
+    imported: Mapped[int] = mapped_column(Integer, nullable=False)
+    removed: Mapped[int] = mapped_column(Integer, nullable=False)
+    unchanged: Mapped[int] = mapped_column(Integer, nullable=False)
+    errors: Mapped[int] = mapped_column(Integer, nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+
+
+class RegisteredEvidenceObservation(Base):
+    __tablename__ = "registered_evidence_observations"
+
+    version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("candidate_document_versions.id", ondelete="RESTRICT"), primary_key=True,
+    )
+    source_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("registered_evidence_sources.id", ondelete="RESTRICT"), nullable=False,
+    )
+    relative_path: Mapped[str] = mapped_column(String(700), nullable=False)
+    provider_revision: Mapped[str | None] = mapped_column(String(64))
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)

@@ -6,7 +6,7 @@ import type { EvidenceSourceClassification, ParsedDocumentResult } from '../type
 const MAX_FILES = 12;
 const MAX_FOLDER_ENTRIES = 5_000;
 const MIB = 1024 * 1024;
-const EXTENSIONS = '.pdf,.docx,.txt,.md,.csv,.xlsx';
+const EXTENSIONS = '.pdf,.docx,.txt,.md,.csv,.xlsx,.tex';
 
 type Classification = EvidenceSourceClassification | 'RESTRICTED' | '';
 type Phase = 'selecting' | 'checking' | 'checked' | 'importing' | 'done';

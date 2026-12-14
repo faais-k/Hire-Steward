@@ -623,9 +623,12 @@ class BackgroundWorker:
     def _register_default_handlers(self) -> None:
         from backend.app.services import browser_dispatch
         from backend.app.services.local_campaign import TASK_TYPE, run_campaign_task
+        from backend.app.services import standing_lever
 
         self._handlers[browser_dispatch.TASK_TYPE] = browser_dispatch.run_browser_task
+        self._handlers[browser_dispatch.INSPECT_TASK_TYPE] = browser_dispatch.run_candidate_inspection
         self._handlers[TASK_TYPE] = run_campaign_task
+        self._handlers[standing_lever.TASK_TYPE] = standing_lever.run_delivery
         self._handlers["DISCOVERY_POLL"] = self._poll_scheduled_discovery
         self._handlers["MAINTENANCE_CHECKPOINT"] = self._inspect_checkpoints
         self._handlers["MAINTENANCE_RUNS"] = self._inspect_run_history
@@ -649,6 +652,9 @@ class BackgroundWorker:
                 return {"status": "SKIPPED", "reason": "CAMPAIGN_SETTINGS_CHANGED"}
             revision = value
             campaign_request = partial(validate_campaign_discovery_request, revision=revision)
+            from backend.app.services.evidence_source_sync import await_campaign_evidence
+
+            await_campaign_evidence(session)
         saved_results = payload.get("discovery_results")
         saved_results = {
             board_id: counts

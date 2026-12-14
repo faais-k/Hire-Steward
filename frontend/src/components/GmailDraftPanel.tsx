@@ -1,0 +1,108 @@
+import { useEffect, useState } from 'react';
+import { api, type GmailDraftReview, type GmailDraftRecord } from '../api/client';
+
+export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipient }: {
+  planId?: string; onChanged?: () => void; disabled?: boolean; publishedRecipient?: string | null;
+}) {
+  const [connection, setConnection] = useState<{ enabled: boolean; state: string }>();
+  const [oauth, setOauth] = useState('');
+  const [recipient, setRecipient] = useState(publishedRecipient ?? '');
+  const [review, setReview] = useState<GmailDraftReview>();
+  const [draft, setDraft] = useState<GmailDraftRecord>();
+  const [consent, setConsent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [readback, setReadback] = useState('');
+
+  async function load() {
+    setConnection(await api.getGmailDraftConnection());
+    if (planId) setDraft((await api.getGmailDraft(planId)).draft ?? undefined);
+  }
+
+  useEffect(() => {
+    if (typeof api.getGmailDraftConnection !== 'function') return;
+    void load().catch(() => setError('Gmail draft status unavailable. Refresh before creating a draft.'));
+  }, [planId]);
+
+  async function run(action: () => Promise<void>) {
+    setError('');
+    setBusy(true);
+    try {
+      await action();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Gmail draft action failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const connected = connection?.state === 'connected' || connection?.state === 'expired';
+  if (!connection?.enabled && !draft && !error) return planId ? null : <p>Gmail drafts can be enabled in Manual mode with <code>-EnableGmailDrafts</code>.</p>;
+  return <section className="section-card" aria-label="Gmail draft handoff">
+    <h4>Gmail draft handoff</h4>
+    <p role="status">{connection?.state === 'not_configured' ? 'Gmail draft OAuth setup required.' :
+      connected ? 'Gmail draft account connected.' : (connection?.state || 'Checking Gmail connection…').replaceAll('_', ' ')}</p>
+    {!planId && <>
+      {connection?.enabled && !connected && connection.state !== 'not_configured' &&
+        <button type="button" className="btn-secondary" disabled={busy} onClick={() => void run(async () => {
+          setOauth((await api.connectGmailDrafts()).authorization_url);
+          await load();
+        })}>Prepare Google sign-in</button>}
+      {oauth && <a href={oauth} target="_blank" rel="noreferrer">Open Google consent</a>}
+      {connection?.enabled && <>
+        <button type="button" className="btn-secondary" disabled={busy} onClick={() => void run(load)}>Refresh connection</button>
+        {(connected || connection.state === 'revocation_pending') && <button type="button" className="btn-secondary"
+          disabled={busy} onClick={() => void run(async () => { await api.revokeGmailDrafts(); setOauth(''); await load(); })}>
+          Revoke draft connection
+        </button>}
+      </>}
+    </>}
+    {draft && <>
+      <p role="status">{draft.state === 'DRAFT_READY' ? 'Needs Action · Draft saved. Review and send it yourself in Gmail.'
+        : draft.state === 'PROVEN_NOT_SENT' ? 'Draft creation was rejected. Check the account and use the official handoff.'
+        : 'Draft outcome needs review. Check Gmail Drafts before taking another application action.'}</p>
+      {draft.draft_id && <p>Draft ID <code>{draft.draft_id}</code></p>}
+      {draft.draft_id && connected && planId === draft.plan_id && <button type="button" className="btn-secondary" disabled={busy}
+        onClick={() => void run(async () => {
+          const result = await api.checkGmailDraft(planId);
+          setReadback(result.status === 'PRESENT' ? 'Gmail still has this draft.' : result.status === 'NOT_FOUND'
+            ? 'Gmail no longer lists this draft. Check Sent and record the outcome yourself.' : 'Gmail draft status could not be verified.');
+        })}>Check draft in Gmail</button>}
+      {readback && <p role="status">{readback}</p>}
+      <a href={draft.gmail_url || 'https://mail.google.com/mail/u/0/#drafts'} target="_blank" rel="noreferrer">Open Gmail Drafts</a>
+    </>}
+    {planId && !draft && connected && <>
+      <label htmlFor="gmail-draft-recipient">Employer’s published application email</label>
+      <input id="gmail-draft-recipient" type="email" className="form-input" value={recipient} disabled={busy || disabled}
+        onChange={event => { setRecipient(event.target.value); setReview(undefined); setConsent(false); }} />
+      <button type="button" className="btn-secondary" disabled={busy || disabled || !recipient.trim()} onClick={() => void run(async () => {
+        setReview(await api.reviewGmailDraft(planId, recipient)); setConsent(false);
+      })}>Review Gmail draft</button>
+      {review && <>
+        <p><strong>To</strong> {review.recipient}</p>
+        <p><strong>Subject</strong> {review.subject}</p>
+        <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{review.body}</pre>
+        <p>Attachments · resume.docx and cover-letter.docx</p>
+        <details><summary>Attachment fingerprints</summary><ul>
+          <li><code>{review.resume_sha256}</code></li><li><code>{review.cover_letter_sha256}</code></li>
+        </ul></details>
+        <label><input type="checkbox" checked={consent} disabled={busy || disabled} onChange={event => setConsent(event.target.checked)} />
+          {' '}Save this reviewed message and both attachments to my Gmail Drafts folder</label>
+        <button type="button" className="btn-primary" disabled={busy || disabled || !consent} onClick={() => void run(async () => {
+          try {
+            setDraft(await api.createGmailDraft(planId, review.recipient, review.message_sha256));
+          } catch (failure) {
+            setReview(undefined);
+            setConsent(false);
+            await load();
+            throw failure;
+          } finally {
+            onChanged?.();
+          }
+        })}>Create Gmail draft</button>
+      </>}
+    </>}
+    {planId && connection?.enabled && !connected && !draft && <p>Connect your draft account in Settings &amp; Policy → Delivery connections.</p>}
+    {error && <p role="alert">{error}</p>}
+  </section>;
+}

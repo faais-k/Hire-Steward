@@ -9,6 +9,8 @@ import os
 import re
 from urllib.parse import quote
 
+from pydantic import SecretStr
+
 import httpx
 
 from backend.app.domain.candidate_evidence import CandidateEvidenceError, GitHubEvidenceSource, is_quarantined_evidence_name
@@ -79,6 +81,34 @@ class GitHubReadme:
         return name + ".txt"
 
 
+def registered_github_selection(repository: str, paths: list[str]) -> str:
+    """Normalize a candidate-approved owner/repository and exact paths."""
+    repository = repository.strip()
+    if (not re.fullmatch(REPOSITORY_PATTERN, repository) or repository.rsplit("/", 1)[1] in {".", ".."}
+            or is_quarantined_evidence_name(repository)):
+        raise CandidateEvidenceError("GITHUB_REPOSITORY_INVALID", 422)
+    if not 1 <= len(paths) <= 5 or len(set(paths)) != len(paths) or not all(
+        _README_PATH.fullmatch(path) or _selected_path(path) for path in paths
+    ):
+        raise CandidateEvidenceError("GITHUB_FILE_SELECTION_INVALID", 422)
+    return repository
+
+
+def private_repository_token(repository: str) -> SecretStr:
+    allowed = {name.strip().casefold() for name in os.getenv("EVIDENCE_GITHUB_PRIVATE_REPOSITORIES", "").split(",")}
+    value = os.getenv("EVIDENCE_GITHUB_PRIVATE_TOKEN", "").strip()
+    if repository.casefold() not in allowed or not re.fullmatch(r"github_pat_[0-9A-Za-z_]{32,250}", value):
+        raise CandidateEvidenceError("GITHUB_PRIVATE_AUTHORIZATION_REQUIRED", 403)
+    return SecretStr(value)
+
+
+@dataclass(frozen=True)
+class GitHubRevision:
+    commit: str
+    # None means the authorized default branch did not change.
+    files: dict[str, bytes] | None
+
+
 class GitHubEvidenceClient:
     def __init__(self, *, transport: httpx.BaseTransport | None = None) -> None:
         self.transport = transport
@@ -131,7 +161,45 @@ class GitHubEvidenceClient:
             raise CandidateEvidenceError("GITHUB_README_UNSUPPORTED", 422)
         return GitHubReadme(source, body)
 
-    def _read_tree_file(self, client: httpx.Client, root: str, selected_commit: dict, path: str) -> bytes:
+    def read_registered_revision(
+        self, repository: str, paths: list[str], *, private: bool, previous: str | None,
+    ) -> GitHubRevision:
+        repository = registered_github_selection(repository, paths)
+        headers = {"Accept": "application/vnd.github+json", "Accept-Encoding": "identity", "User-Agent": "hire-steward"}
+        if private:
+            secret = private_repository_token(repository)
+            headers["Authorization"] = f"Bearer {secret.get_secret_value()}"
+        root = f"/repos/{repository}"
+        with httpx.Client(
+            base_url="https://api.github.com", follow_redirects=False, trust_env=False,
+            timeout=5, headers=headers, transport=self.transport,
+        ) as client:
+            metadata = self._read_json(client, root)
+            if (not isinstance(metadata, dict) or not isinstance(metadata.get("full_name"), str)
+                    or metadata["full_name"].casefold() != repository.casefold()
+                    or metadata.get("private") is not private
+                    or metadata.get("visibility") != ("private" if private else "public")):
+                raise CandidateEvidenceError("GITHUB_VISIBILITY_NOT_AUTHORIZED", 403)
+            commits = self._read_json(client, f"{root}/commits", {"per_page": "1"})
+            latest = commits[0] if isinstance(commits, list) and commits and isinstance(commits[0], dict) else {}
+            commit = latest.get("sha")
+            if not isinstance(commit, str) or not re.fullmatch(COMMIT_SHA_PATTERN, commit):
+                raise CandidateEvidenceError("GITHUB_EVIDENCE_UNAVAILABLE", 502)
+            if previous == commit:
+                return GitHubRevision(commit, None)
+            files: dict[str, bytes] = {}
+            for path in paths:
+                try:
+                    files[path] = self._read_tree_file(client, root, latest, path, missing_code="GITHUB_SELECTED_FILE_REMOVED")
+                except CandidateEvidenceError as error:
+                    if error.code != "GITHUB_SELECTED_FILE_REMOVED":
+                        raise
+            return GitHubRevision(commit, files)
+
+    def _read_tree_file(
+        self, client: httpx.Client, root: str, selected_commit: dict, path: str,
+        *, missing_code: str = "GITHUB_EVIDENCE_NOT_FOUND",
+    ) -> bytes:
         commit = selected_commit.get("commit")
         tree = commit.get("tree") if isinstance(commit, dict) else None
         oid = tree.get("sha") if isinstance(tree, dict) else None
@@ -144,8 +212,10 @@ class GitHubEvidenceClient:
             if not isinstance(entries, list):
                 raise CandidateEvidenceError("GITHUB_EVIDENCE_UNAVAILABLE", 502)
             matches = [entry for entry in entries if isinstance(entry, dict) and entry.get("path") == part]
+            if not matches:
+                raise CandidateEvidenceError(missing_code, 404)
             if len(matches) != 1:
-                raise CandidateEvidenceError("GITHUB_EVIDENCE_NOT_FOUND", 404)
+                raise CandidateEvidenceError("GITHUB_EVIDENCE_UNAVAILABLE", 502)
             entry = matches[0]
             allowed = {("040000", "tree")} if index < len(parts) - 1 else {("100644", "blob"), ("100755", "blob")}
             if (entry.get("mode"), entry.get("type")) not in allowed:
