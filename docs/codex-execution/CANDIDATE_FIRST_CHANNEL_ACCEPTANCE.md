@@ -2,9 +2,9 @@
 
 **Date:** 2026-12-13
 **Verdict:** **NOT READY — SPECIFIC FUNCTIONAL GAPS** for daily real-world automatic application. Candidate-controlled official-site handoff remains available.
-**Branch / HEAD:** `codex/real-world-primary` / `ec21563a334e4c6d949f5361045a55a3ca61c52b`
+**Branch / HEAD:** `codex/real-world-primary` / `7130dfeefe08f8cb8ebe35eb227a492ca8ee1e19`
 **Latest source fingerprint:** `2d77e981571b918d35dba7938933a193fb757858971d423dcac45193ef13920b` (725 runtime, test and build paths; excludes documentation). Manifest: `test-results/autonomy-source.sha256`.
-**Git state:** candidate work was uncommitted when the initial report was written; this continuation is staged locally for exact review. No publication or external action occurred.
+**Git state:** the reviewed 119-path candidate is committed and pushed to `origin/codex/real-world-primary`. Remaining untracked owner files and the private architecture plan were excluded. No external application or email action occurred.
 
 ## Preservation
 
@@ -212,3 +212,20 @@ The isolated PostgreSQL cluster was stopped cleanly after verification. No owner
 **Verdict: NOT READY — SPECIFIC FUNCTIONAL GAPS.** Chrome packaging and isolated-profile installation are verified. Genuine employer form compatibility, managed-browser external integration, Gmail-hosted draft, durable unresolved-question resume, and campaign-to-authorized-submission journeys are not demonstrated. Do not use this candidate for unattended applications; use official-site manual completion and record candidate attestation accurately.
 
 No external job site was opened, no employer application was submitted, no email was drafted or sent, and no paid inference occurred.
+
+## Publication and hosted CI — December 14, 2026
+
+The reviewed implementation checkpoint was committed locally and pushed normally (no force push) to the feature branch:
+
+| Identity | Value |
+|---|---|
+| Branch | `codex/real-world-primary` |
+| Local and remote commit | `7130dfeefe08f8cb8ebe35eb227a492ca8ee1e19` |
+| Git tree | `af7eecad3fe2ceb3a6aeb5a28bb29e733815afa1` |
+| Runtime/test source fingerprint | `2d77e981571b918d35dba7938933a193fb757858971d423dcac45193ef13920b` (725-path SHA-256 manifest; documentation excluded) |
+| Hosted Actions run | [49213650707](https://github.com/faais-k/Hire-Steward/actions/runs/49213650707) |
+| Hosted run result | **SUCCESS**; both jobs checked out the exact commit above |
+
+The `compose-recovery` job passed its authenticated Docker Compose recovery step. The `backend` job passed runner checkout identity, locked Python and frontend setup, compilation, unit/SQLite/PostgreSQL tests, offline browser rehearsal, real loopback receiver delivery, and separate-database browser journeys. Every reported workflow step completed successfully. The GitHub REST job-log download returned HTTP 403 (`Must have admin rights to Repository`), and the run published no downloadable artifacts; therefore hosted per-suite test counts could not be independently read from logs. The local counts in the preceding table remain the available count evidence and are not substituted for hosted counts.
+
+The remote ref was read through the GitHub API and matched `7130dfeefe08f8cb8ebe35eb227a492ca8ee1e19`; the local branch tracks the remote with no ahead/behind commits. This successful hosted run verifies CI regression only. It does not change the real-employer, Gmail, durable browser-permission, or autonomous external-submission blockers above.
