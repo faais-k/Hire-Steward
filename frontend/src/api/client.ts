@@ -847,6 +847,18 @@ export const api = {
     });
   },
 
+  async getBrowserSitePermission(planId: string): Promise<import('../types').BrowserSitePermission> {
+    return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/site-permission`, { cache: 'no-store' });
+  },
+
+  async updateBrowserSitePermission(
+    planId: string, action: 'INSPECT' | 'SUBMIT' | 'REVOKE', minutes: number,
+  ): Promise<import('../types').BrowserSitePermission> {
+    return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/site-permission`, {
+      method: 'PUT', cache: 'no-store', body: JSON.stringify({ action, minutes, confirm: true }),
+    });
+  },
+
   async sendLeverApplication(planId: string, submissionSha256: string): Promise<LeverDelivery> {
     return request(`/api/v1/integrations/lever/plans/${encodeURIComponent(planId)}/send`, {
       method: 'POST', cache: 'no-store',

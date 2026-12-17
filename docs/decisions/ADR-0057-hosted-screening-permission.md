@@ -1,0 +1,7 @@
+# ADR-0057 — Candidate permission for hosted screening
+
+The `hosted-screening-v1` adapter requires two independent permissions. The operator supplies the exact observed destination, source and expiry after reviewing the employer's terms. The candidate grants inspection only or authorizes disclosure after reviewing the exact form. Inspection and form review use the normal current packet and eligibility checks. Every hosted submission still uses the existing durable claim, review token, daily cap and one-use write permit.
+
+The audit log records the permission decision with its expiry and an opaque scope digest. The digest binds the current packet and attachments, destination, source observation, and profile revision. Each new permission event changes the form review binding. Revocation works for queued jobs and the worker checks the current event before preparing the form and immediately before releasing the POST. The earlier static contract keeps its existing exact review policy. Chrome uses its separate candidate-invoked disclosure flow.
+
+The adapter uses the existing HTML inspection and offline browser context. Only the approved destination receives network requests. Form controls outside the supported contract stop the flow. Required screening answers must match a single currently consented frozen answer by label. The candidate can see an unmatched question in the local review. The durable intervention stores the reason code without the employer label. A qualifying employer still needs independent hosted compatibility review.

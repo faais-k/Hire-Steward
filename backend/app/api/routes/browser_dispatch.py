@@ -41,6 +41,7 @@ class BrowserActionNeeded(BaseModel):
     status: Literal["ACTION_NEEDED"]
     reason: str
     action_url: str | None = None
+    question: str | None = None
 
 
 class ChromePreviewAnswer(BaseModel):
@@ -71,6 +72,19 @@ class ChromeAssistanceRequest(StrictRequest):
 class ChromeFormProgress(StrictRequest):
     packet_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
     action: ChromeFormAction
+
+
+class SitePermissionUpdate(StrictRequest):
+    action: service.SiteAction
+    confirm: ExplicitConfirmation
+    minutes: int = Field(default=30, strict=True, ge=1, le=60)
+
+
+class SitePermissionView(BaseModel):
+    available: bool
+    destination: str | None
+    action: Literal["INSPECT", "SUBMIT"] | None
+    expires_at_ms: int | None
 
 
 class BrowserConfirm(StrictRequest):
@@ -172,3 +186,24 @@ def delivery(plan_id: str, response: Response,
     record = service.find_dispatch(session, plan_id)
     return BrowserDeliveryView(configured=service.configured_target(session) is not None,
                                delivery=_delivery(session, record, plan_id) if record else None)
+
+
+@router.get("/{plan_id}/site-permission", response_model=SitePermissionView, responses=_ERRORS)
+def site_permission(
+    plan_id: str, response: Response, session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> SitePermissionView:
+    response.headers["Cache-Control"] = "no-store"
+    return SitePermissionView.model_validate(service.site_permission_status(session, plan_id))
+
+
+@router.put("/{plan_id}/site-permission", response_model=SitePermissionView, responses=_ERRORS)
+def update_site_permission(
+    plan_id: str, payload: SitePermissionUpdate, response: Response, session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> SitePermissionView:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return SitePermissionView.model_validate(service.change_site_permission(session, plan_id, payload.action, payload.minutes))
+    except service.BrowserDispatchError as exc:
+        raise HTTPException(exc.http_status, exc.code) from None

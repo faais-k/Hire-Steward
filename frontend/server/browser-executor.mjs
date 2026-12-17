@@ -151,11 +151,11 @@ async function inspect(page, input, version, expectedFields) {
       const question = label.normalize('NFC').replace(/\s+/g, ' ').trim();
       const matches = input.screening_answers.filter((answer) =>
         answer.question.normalize('NFC').replace(/\s+/g, ' ').trim() === question);
-      if (matches.length !== 1 || usedQuestions.has(question)) return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED' };
+      if (matches.length !== 1 || usedQuestions.has(question)) return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED', question };
       usedQuestions.add(question);
       const value = matches[0].answer;
       if (type === 'select-one' && control.options.filter((option) => option.value === value && !option.disabled).length !== 1) {
-        return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED' };
+        return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED', question };
       }
       resolved[name] = { tag, type, value, source: 'Approved screening answer', screening: true };
     }
@@ -283,7 +283,7 @@ export async function executeForm(browser, input, authorize = async () => true) 
       if (!await openCoverLetterFields(page)) return { status: 'ACTION_NEEDED', reason: 'BROWSER_FORM_REVIEW_REQUIRED' };
     }
     const form = await inspect(page, input, version, expectedFields);
-    if (form?.reason) return { status: 'ACTION_NEEDED', reason: form.reason };
+    if (form?.reason) return { status: 'ACTION_NEEDED', reason: form.reason, question: form.question };
     const digest = form && (entry ? sha256(JSON.stringify([entry, form.digest])) : form.digest);
     if (!form || (input.form_sha256 && digest !== input.form_sha256)) {
       return { status: 'ACTION_NEEDED', reason: 'BROWSER_FORM_REVIEW_REQUIRED' };

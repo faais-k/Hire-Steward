@@ -226,12 +226,29 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
     assert client.get(handoff).json()["application_route"]["channel"] == "CHROME_ASSISTED"
     monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([managed]))
     assert client.post(progress_path, headers=headers, json=progress).status_code == 403
+    site_path = f"{browser_path}/site-permission"
+    if contract == "hosted-screening-v1":
+        assert client.get(site_path, headers=headers).json()["destination"] == data["url"]
+        before_grant = client.post(f"{browser_path}/review", headers=headers)
+        assert before_grant.json()["detail"] == "BROWSER_CANDIDATE_PERMISSION_REQUIRED"
+        assert client.put(site_path, headers=headers, json={"action": "INSPECT", "confirm": False}).status_code == 422
+        granted = client.put(site_path, headers=headers, json={"action": "INSPECT", "confirm": True})
+        assert granted.status_code == 200 and granted.json()["action"] == "INSPECT"
+        with factory.begin() as session:
+            stored = session.scalars(select(AuditEvent).where(
+                AuditEvent.event_type == "BROWSER_FORM_PERMISSION_CHANGED",
+            )).one()
+            stored.payload_json = {**stored.payload_json, "expires_at_ms": 0}
+        expired = client.post(f"{browser_path}/review", headers=headers)
+        assert expired.json()["detail"] == "BROWSER_CANDIDATE_PERMISSION_REQUIRED"
+        assert client.put(site_path, headers=headers, json={"action": "INSPECT", "confirm": True}).status_code == 200
 
     monkeypatch.setattr(browser_dispatch, "_run", lambda _: {
-        "status": "ACTION_NEEDED", "reason": "BROWSER_SCREENING_ANSWER_REQUIRED",
+        "status": "ACTION_NEEDED", "reason": "BROWSER_SCREENING_ANSWER_REQUIRED", "question": "Describe the project scope.",
     })
     action = client.post(f"{browser_path}/review", headers=headers)
     assert action.json()["reason"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
+    assert action.json()["question"] == "Describe the project scope."
     saved = client.get(application_path, headers=headers).json()
     assert saved["action_required"] == "MANAGED_FORM_REVIEW"
     assert saved["form_action_reason"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
@@ -248,11 +265,25 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
     assert review.status_code == 200, review.text
     assert client.get(application_path, headers=headers).json()["form_action_reason"] == "CHROME_REQUIRED_FIELDS"
     submit = {"confirm_send": True, "review_token": review.json()["review_token"]}
+    if contract == "hosted-screening-v1":
+        denied = client.post(f"{browser_path}/send", headers=headers, json={**submit, "background": True})
+        assert denied.json()["detail"] == "BROWSER_CANDIDATE_PERMISSION_REQUIRED"
+        granted = client.put(site_path, headers=headers, json={"action": "SUBMIT", "confirm": True, "minutes": 10})
+        assert granted.json()["action"] == "SUBMIT"
+        stale = client.post(f"{browser_path}/send", headers=headers, json={**submit, "background": True})
+        assert stale.json()["detail"] == "BROWSER_REVIEW_INVALID_OR_EXPIRED"
+        submit["review_token"] = client.post(f"{browser_path}/review", headers=headers).json()["review_token"]
     assert client.post(f"{browser_path}/send", headers=headers, json=submit).status_code == 403
     queued = client.post(f"{browser_path}/send", headers=headers, json={**submit, "background": True})
     assert queued.status_code == 200, queued.text
     assert queued.json()["status"] == "QUEUED"
-    monkeypatch.delenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS")
+    if contract == "hosted-screening-v1":
+        assert client.get(site_path, headers=headers).json()["action"] == "SUBMIT"
+        assert client.put(site_path, headers=headers, json={"action": "REVOKE", "confirm": True}).status_code == 200
+        expected_reason = "BROWSER_CANDIDATE_PERMISSION_REQUIRED"
+    else:
+        monkeypatch.delenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS")
+        expected_reason = "BROWSER_SUBMISSION_DISABLED"
 
     def forbid_execution(*_):
         pytest.fail("Revoked form permission reached the browser executor")
@@ -260,7 +291,9 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
     monkeypatch.setattr(browser_dispatch, "_run", forbid_execution)
     assert BackgroundWorker(factory).run_once()
     outcome = client.get(f"{browser_path}/delivery", headers=headers).json()["delivery"]
-    assert outcome["status"] == "REJECTED" and outcome["error_code"] == "BROWSER_SUBMISSION_DISABLED"
+    assert outcome["status"] == "REJECTED" and outcome["error_code"] == expected_reason
+    if contract == "hosted-screening-v1":
+        assert outcome["review_available"] is True
     with factory() as session:
         assert session.scalars(select(DeliveryAttempt)).one().state == "PROVEN_NOT_SENT"
         assert session.scalars(select(TrackedApplication)).one().applied_at is None

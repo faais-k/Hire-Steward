@@ -5,6 +5,7 @@ import { BrowserApplicationPanel } from '../components/BrowserApplicationPanel';
 
 vi.mock('../api/client', () => ({ api: {
   getBrowserDelivery: vi.fn(), reviewBrowserApplication: vi.fn(), sendBrowserApplication: vi.fn(), cancelTask: vi.fn(),
+  getBrowserSitePermission: vi.fn(), updateBrowserSitePermission: vi.fn(),
 } }));
 
 it('requires exact form approval and distinguishes a queued request from a receipt', async () => {
@@ -33,6 +34,29 @@ it('requires exact form approval and distinguishes a queued request from a recei
   fireEvent.click(screen.getByRole('button', { name: 'Refresh browser delivery' }));
   expect(await screen.findByText('The employer test form returned receipt verified-receipt')).toBeInTheDocument();
   expect(confirm).toHaveBeenCalledOnce();
+});
+
+it('requires a separate disclosure choice and lets the candidate revoke the scoped permission', async () => {
+  const destination = 'https://careers.example.test/apply';
+  const inactive = { available: true, destination, action: null, expires_at_ms: null };
+  vi.mocked(api.getBrowserSitePermission).mockResolvedValue(inactive);
+  vi.mocked(api.updateBrowserSitePermission).mockResolvedValueOnce({
+    ...inactive, action: 'SUBMIT', expires_at_ms: Date.now() + 600_000,
+  }).mockResolvedValueOnce(inactive);
+  render(<BrowserApplicationPanel planId="hosted-packet" controlled={false} onStarted={vi.fn()}
+    onSettled={vi.fn()} onConfirmed={vi.fn()} disabled={false} />);
+  const allow = await screen.findByRole('button', { name: 'Allow submission after review' });
+  expect(allow).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Inspect employer form' })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText('Permission duration'), { target: { value: '10' } });
+  fireEvent.click(screen.getByRole('checkbox', { name: /Allow release of my reviewed contact details/ }));
+  fireEvent.click(allow);
+  expect(await screen.findByText(/Inspect and submit after form review/)).toBeVisible();
+  expect(api.updateBrowserSitePermission).toHaveBeenCalledWith('hosted-packet', 'SUBMIT', 10);
+  expect(api.sendBrowserApplication).not.toHaveBeenCalledWith('hosted-packet', expect.anything());
+  fireEvent.click(screen.getByRole('button', { name: 'Revoke browser permission' }));
+  expect(await screen.findByText('No active permission for the current packet.')).toBeVisible();
+  expect(api.updateBrowserSitePermission).toHaveBeenCalledWith('hosted-packet', 'REVOKE', 10);
 });
 
 it('opens only the supplied assistance link and requires a new form approval after reinspecting', async () => {

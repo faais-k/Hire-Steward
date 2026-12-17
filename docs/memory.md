@@ -766,3 +766,5 @@ Chrome-assisted form progress can now be saved from the paired Handoff to Needs 
 Gmail draft recovery persists provider lookup outcomes, fences duplicate drafts when Gmail no longer lists an ID, and supports reconnection after a rejected refresh grant. Local contracts used a synthetic Google transport. [Gmail setup](gmail-connection.md).
 
 Auto Apply follows the candidate-first channel recommendation at packet approval. A blocked managed inspection appears as a per-job action and still permits opening the approved handoff. Chrome and Gmail handoff choices do not silently trigger a standing ATS delivery. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
+
+The hosted screening contract requires a candidate grant for the current packet and destination. The Handoff can persist separate inspection and submit permissions, revoke them while delivery is queued, and enforce exact form approval at dispatch. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).

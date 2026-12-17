@@ -646,10 +646,12 @@ def _description_review(days: int, application_id: str | None, status: str) -> C
 def evaluate_daily_application_cap(
     session: Session, *, as_of: datetime | None = None, exclude_gmail_dispatch_id: str | None = None,
     exclude_lever_dispatch_id: str | None = None, exclude_browser_dispatch_id: str | None = None,
+    default_limit: int | None = None,
 ) -> bool:
     """Check the workspace's daily limit. Dispatchers must hold the policy row lock."""
     settings = session.get(UserSettingsModel, "default", populate_existing=True)
-    if settings is None or settings.daily_application_cap is None:
+    limit = settings.daily_application_cap if settings and settings.daily_application_cap is not None else default_limit
+    if limit is None:
         return True
 
     now = as_of or datetime.now(timezone.utc)
@@ -686,7 +688,7 @@ def evaluate_daily_application_cap(
     if exclude_browser_dispatch_id is not None:
         browser = browser.where(BrowserDispatch.id != exclude_browser_dispatch_id)
     used = session.scalar(select(func.count()).select_from(applied.union(in_flight, gmail, lever, browser).subquery()))
-    return used is not None and used < settings.daily_application_cap
+    return used is not None and used < limit
 
 
 def evaluate_submission_eligibility(

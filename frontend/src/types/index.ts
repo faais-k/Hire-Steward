@@ -576,7 +576,7 @@ export interface ChromeFormPreview {
   approved_answers: Array<{ question: string; answer: string; category: string }>;
 }
 
-export type BrowserReview = { status: 'ACTION_NEEDED'; reason: string; action_url?: string } | {
+export type BrowserReview = { status: 'ACTION_NEEDED'; reason: string; action_url?: string; question?: string } | {
   status: 'PREVIEW';
   review_token: string;
   form_sha256: string;
@@ -592,6 +592,13 @@ export type BrowserReview = { status: 'ACTION_NEEDED'; reason: string; action_ur
 };
 
 export type ChromeFormAction = 'CHROME_REQUIRED_FIELDS' | 'CHROME_FORM_CHANGED' | 'CHROME_REVIEW_AND_COMPLETE';
+
+export interface BrowserSitePermission {
+  available: boolean;
+  destination: string | null;
+  action: 'INSPECT' | 'SUBMIT' | null;
+  expires_at_ms: number | null;
+}
 
 export interface EmployerApplicationQuestions {
   posting_id: string;

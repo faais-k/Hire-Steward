@@ -17,14 +17,14 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Thread
 import time
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 from uuid import uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import (
-    BackgroundTask, BrowserDispatch, CandidateProfile, CompensationPreference, EmployerSubscription, GmailDispatch, JobPosting, JobSource,
+    AuditEvent, BackgroundTask, BrowserDispatch, CandidateProfile, CompensationPreference, EmployerSubscription, GmailDispatch, JobPosting, JobSource,
     LeverDispatch, SubmissionPlanModel, TrackedApplication,
 )
 from backend.app.domain.application_tracking import SubmissionConfirmRequest
@@ -38,6 +38,7 @@ from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import SimulationError, SimulationNotFoundError, load_authorized_packet
+from backend.app.services.submission_eligibility import evaluate_daily_application_cap
 from backend.app.services.submission_orchestrator import (
     SubmissionLedgerError, close_unstarted_browser_claim, delivery_history, issue_permit, lock_submission_workspace,
     reserve_delivery, settle_delivery,
@@ -68,7 +69,8 @@ _ASSISTANCE_REASONS = frozenset({
 _REVIEW_AGAIN_REASONS = _ASSISTANCE_REASONS | {
     "BROWSER_FORM_REVIEW_REQUIRED", "BROWSER_FORM_VALIDATION_FAILED", "BROWSER_FORM_UNAVAILABLE",
     "BROWSER_EXECUTOR_UNAVAILABLE", "BROWSER_FORM_TIMEOUT", "BROWSER_WORKER_INTERRUPTED_BEFORE_POST",
-    "SUBMISSION_PERMIT_UNAVAILABLE", "BROWSER_SCREENING_ANSWER_REQUIRED",
+    "SUBMISSION_PERMIT_UNAVAILABLE", "BROWSER_SCREENING_ANSWER_REQUIRED", "BROWSER_CANDIDATE_PERMISSION_REQUIRED",
+    "DAILY_APPLICATION_CAP_REACHED",
 }
 _CHROME_ANSWER_CATEGORIES = frozenset({"general", "situational", "behavioral", "technical", "experience", "skills", "projects", "project"})
 _CHROME_SENSITIVE_QUESTION = re.compile(
@@ -81,6 +83,9 @@ _CHROME_SENSITIVE_QUESTION = re.compile(
 TASK_TYPE = "BROWSER_APPLICATION_DISPATCH"
 INSPECT_TASK_TYPE = "CANDIDATE_FORM_INSPECTION"
 INSPECT_TASK_PREFIX = "hire-steward:candidate-form:"
+_SCREENING_CONTRACT = "hosted-screening-v1"
+_CANDIDATE_PERMISSION_EVENT = "BROWSER_FORM_PERMISSION_CHANGED"
+SiteAction = Literal["INSPECT", "SUBMIT", "REVOKE"]
 
 
 class BrowserDispatchError(Exception):
@@ -121,6 +126,7 @@ class BrowserPacket:
 
 def _prepare(
     session: Session, plan_id: str, *, claim_id: str | None = None, channel: FormChannel = "MANAGED_BROWSER",
+    site_action: Literal["INSPECT", "SUBMIT"] | None = "INSPECT",
 ) -> BrowserPacket:
     target = configured_target(session) if channel == "MANAGED_BROWSER" else None
     if target is None and not os.getenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS"):
@@ -150,7 +156,7 @@ def _prepare(
         if contract is None or contract.expires_at.timestamp() <= time.time() + _POST_BUDGET:
             raise BrowserDispatchError("BROWSER_POSTING_NOT_AUTHORIZED", 403)
         target = contract.url
-    screening = contract is not None and channel == "MANAGED_BROWSER" and contract.contract == "hosted-screening-v1"
+    screening = contract is not None and channel == "MANAGED_BROWSER" and contract.contract == _SCREENING_CONTRACT
     if plan.answers_json and channel != "CHROME_ASSISTED" and not screening:
         raise BrowserDispatchError("BROWSER_QUESTIONS_REQUIRE_HANDOFF")
     for model in (GmailDispatch, LeverDispatch):
@@ -177,12 +183,86 @@ def _prepare(
         if screening:
             transport["screening_answers"] = _chrome_approved_answers(plan.answers_json, include=True)
     fingerprint = sha256(json.dumps(binding).encode()).hexdigest()
+    deadline = int(contract.expires_at.timestamp() * 1000) if contract else None
+    if screening and site_action is not None:
+        grant = _current_site_permission(session, plan_id, fingerprint)
+        if grant is None or (site_action == "SUBMIT" and grant.payload_json["action"] != "SUBMIT"):
+            raise BrowserDispatchError("BROWSER_CANDIDATE_PERMISSION_REQUIRED", 403)
+        if site_action == "SUBMIT" and not evaluate_daily_application_cap(
+            session, exclude_browser_dispatch_id=claim_id, default_limit=5,
+        ):
+            raise BrowserDispatchError("DAILY_APPLICATION_CAP_REACHED")
+        assert deadline is not None
+        deadline = min(deadline, grant.payload_json["expires_at_ms"])
+        fingerprint = sha256(f"{fingerprint}:{grant.id}".encode()).hexdigest()
     return BrowserPacket(
         posting.id, tracked.id, tracked.version, target, fingerprint, plan.resume_markdown, plan.cover_letter_markdown,
         {"url": target, "employer": subscription.employer_handle, "posting": posting.posting_id, "name": profile.name,
          "email": email, "resume": b64encode(resume).decode(), "cover_letter": b64encode(cover).decode(), **transport},
-        int(contract.expires_at.timestamp() * 1000) if contract else None,
+        deadline,
     )
+
+
+def _latest_site_permission(session: Session, plan_id: str) -> AuditEvent | None:
+    return session.scalar(select(AuditEvent).where(
+        AuditEvent.entity_type == "SUBMISSION_PLAN", AuditEvent.entity_id == plan_id,
+        AuditEvent.event_type == _CANDIDATE_PERMISSION_EVENT,
+    ).order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc()).limit(1))
+
+
+def _current_site_permission(session: Session, plan_id: str, scope: str) -> AuditEvent | None:
+    grant = _latest_site_permission(session, plan_id)
+    details = grant.payload_json if grant else {}
+    expiry = details.get("expires_at_ms")
+    if (details.get("scope") == scope and details.get("action") in {"INSPECT", "SUBMIT"}
+            and type(expiry) is int and expiry > int((time.time() + _POST_BUDGET) * 1000)):
+        return grant
+    return None
+
+
+def site_permission_status(session: Session, plan_id: str) -> dict:
+    latest = _latest_site_permission(session, plan_id)
+    existing = find_dispatch(session, plan_id)
+    own_claim = existing.id if existing and existing.plan_id == plan_id and existing.status in {"QUEUED", "CLAIMED"} else None
+    # A queued claim can block a new review. Still expose the stop control.
+    try:
+        packet = _prepare(session, plan_id, claim_id=own_claim, site_action=None)
+    except BrowserDispatchError:
+        return {"available": latest is not None, "action": None, "destination": None, "expires_at_ms": None}
+    if packet.inputs.get("contract") != _SCREENING_CONTRACT:
+        return {"available": False, "action": None, "destination": None, "expires_at_ms": None}
+    grant = _current_site_permission(session, plan_id, packet.fingerprint)
+    return {"available": True, "destination": packet.target,
+            "action": grant.payload_json["action"] if grant else None,
+            "expires_at_ms": grant.payload_json["expires_at_ms"] if grant else None}
+
+
+def change_site_permission(session: Session, plan_id: str, action: SiteAction, minutes: int) -> dict:
+    try:
+        lock_submission_workspace(session)
+    except SubmissionLedgerError as error:
+        raise BrowserDispatchError(error.code) from None
+    if action == "REVOKE":
+        if _latest_site_permission(session, plan_id) is not None:
+            record_audit_event(session, _CANDIDATE_PERMISSION_EVENT, "SUBMISSION_PLAN", plan_id, {"action": "REVOKE"})
+        session.commit()
+        return site_permission_status(session, plan_id)
+    packet = _prepare(session, plan_id, site_action=None)
+    if packet.inputs.get("contract") != _SCREENING_CONTRACT or packet.permission_deadline_ms is None:
+        raise BrowserDispatchError("BROWSER_SITE_PERMISSION_UNAVAILABLE", 403)
+    expires_at_ms = min(packet.permission_deadline_ms, int((time.time() + minutes * 60) * 1000))
+    event = record_audit_event(session, _CANDIDATE_PERMISSION_EVENT, "SUBMISSION_PLAN", plan_id, {
+        "action": action, "scope": packet.fingerprint, "expires_at_ms": expires_at_ms,
+    })
+    if event is None:
+        raise BrowserDispatchError("BROWSER_SITE_PERMISSION_UNAVAILABLE", 503)
+    session.flush()
+    plan = session.get(SubmissionPlanModel, plan_id)
+    posting = session.get(JobPosting, packet.posting_id)
+    assert plan is not None and posting is not None
+    schedule_candidate_inspection(session, plan, posting)
+    session.commit()
+    return {"available": True, "destination": packet.target, "action": action, "expires_at_ms": expires_at_ms}
 
 
 def _drain_test_stderr(stream: BinaryIO, captured: bytearray) -> None:
@@ -390,6 +470,10 @@ def review(session: Session, plan_id: str) -> dict:
         raise BrowserDispatchError(error.code) from None
     if not ready:
         response = {"status": "ACTION_NEEDED", "reason": reason}
+        question = result.get("question")
+        if reason == "BROWSER_SCREENING_ANSWER_REQUIRED" and isinstance(question, str) and 0 < len(question) <= 250 and question.isprintable():
+            # The label is for the current candidate display only. Persist just the reason code.
+            response["question"] = question
         if reason in _ASSISTANCE_REASONS and result.get("action_url") == f"{packet.target}?step=assistance":
             response["action_url"] = result["action_url"]
         return response
@@ -487,8 +571,13 @@ def schedule_candidate_inspection(session: Session, plan: SubmissionPlanModel, p
         return False
     observation = get_recent_public_observation(session, posting)
     permission = permitted_form("MANAGED_BROWSER", posting, observation[0], observation[1]) if observation else None
-    if permission is None or (plan.answers_json and permission.contract != "hosted-screening-v1"):
+    if permission is None or (plan.answers_json and permission.contract != _SCREENING_CONTRACT):
         return False
+    if permission.contract == _SCREENING_CONTRACT:
+        try:
+            _prepare(session, plan.id)
+        except BrowserDispatchError:
+            return False
     enqueue_task(session, INSPECT_TASK_TYPE, {"plan_id": plan.id, "packet_sha256": plan.packet_sha256},
                  idempotency_key=f"{INSPECT_TASK_PREFIX}{plan.id}", priority=105, max_attempts=1, revive_existing=False)
     return True
@@ -505,7 +594,7 @@ def run_candidate_inspection(payload: dict, session: Session) -> dict[str, str]:
     except BrowserDispatchError as error:
         session.rollback()
         return {"status": "ACTION_NEEDED", "reason": error.code}
-    if packet.inputs.get("contract") not in {"hosted-static-v1", "hosted-screening-v1"}:
+    if packet.inputs.get("contract") not in {"hosted-static-v1", _SCREENING_CONTRACT}:
         return {"status": "ACTION_NEEDED", "reason": "BROWSER_POSTING_NOT_AUTHORIZED"}
     session.rollback()
     # Never supply a send digest or a write permit to the executor for an inspection.
@@ -538,7 +627,7 @@ def send(session: Session, plan_id: str, token: str, *, background: bool = False
             return existing
         if not can_reinspect(existing, plan_id):
             raise BrowserDispatchError("BROWSER_POSTING_ALREADY_CLAIMED")
-    packet = _prepare(session, plan_id)
+    packet = _prepare(session, plan_id, site_action="SUBMIT")
     if packet.permission_deadline_ms is not None and not background:
         raise BrowserDispatchError("BROWSER_HOSTED_WORKER_REQUIRED", 403)
     expiry, form, _ = token.split(".")
@@ -600,7 +689,7 @@ def _execute_claim(session: Session, claim_id: str, *, lease: tuple[str, str] | 
     reference = _delivery_ref(claim_id, approval_sha256)
 
     def revalidate(locked: BrowserDispatch) -> BrowserPacket:
-        packet = _prepare(session, plan_id, claim_id=claim_id)
+        packet = _prepare(session, plan_id, claim_id=claim_id, site_action="SUBMIT")
         if locked.packet_fingerprint != packet.fingerprint:
             raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
         return packet
