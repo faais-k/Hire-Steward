@@ -16,7 +16,7 @@ const DELIVERY_LABELS: Record<NonNullable<CampaignCandidate['delivery_state']>, 
   EXECUTING: 'Approved delivery in progress',
   RECONCILE: 'Delivery outcome needs review',
   TRACKING: 'Application in Pipeline',
-  ACTION_NEEDED: 'Delivery stopped before confirmation',
+  ACTION_NEEDED: 'Needs Action',
   STOPPED: 'Autopilot stopped for this opportunity.',
 };
 
@@ -53,6 +53,11 @@ const PACKET_ACTIONS: Record<string, string> = {
   GMAIL_DRAFT_NEEDS_ACTION: 'Review the Gmail draft and record the actual outcome.',
   CAMPAIGN_DELIVERY_STOPPED: 'The campaign stopped or changed. Review a fresh packet before delivery.',
   JOB_POSTING_CONTENT_DRIFT: ERRORS.CAMPAIGN_DRAFT_STALE,
+  BROWSER_SCREENING_ANSWER_REQUIRED: 'Open Handoff to review the employer’s screening questions.',
+  BROWSER_FORM_REVIEW_REQUIRED: 'Open Handoff and inspect the current employer form.',
+  CHROME_REQUIRED_FIELDS: 'Complete the unanswered employer fields and review the attachments.',
+  CHROME_FORM_CHANGED: 'Pair again to inspect the current form, or finish manually on the employer site.',
+  CHROME_REVIEW_AND_COMPLETE: 'Review the prepared fields and finish the application in Chrome.',
 };
 
 function scanStatus(run: NonNullable<CampaignStatus['latest_run']>) {
@@ -312,7 +317,8 @@ export function AutopilotView({ active, candidateMode = false, onOpenPreparation
                         {dispatchStatus(dispatch)} {dispatch.provider_id && <code>{dispatch.provider_id}</code>}
                       </li>)}
                     </ul>}
-                    {validation.state === 'VALIDATED' && validation.application_id && validation.plan_id &&
+                    {(validation.state === 'VALIDATED' || (validation.state === 'ACTION_NEEDED' && validation.packet_sha256))
+                      && validation.application_id && validation.plan_id &&
                       <button type="button" className="btn-secondary" disabled={busy}
                         onClick={event => openHandoff(validation, event.currentTarget)}>Open approved handoff</button>}
                     {validation.state === 'RECONCILE' && validation.application_id &&
@@ -342,7 +348,7 @@ export function AutopilotView({ active, candidateMode = false, onOpenPreparation
       {active && handoff?.application_id && <ManualHandoffModal
         key={`${handoff.application_id}:${handoff.plan_id}:${handoff.state}`}
         applicationId={handoff.application_id}
-        expectedPlanId={handoff.state === 'VALIDATED' ? handoff.plan_id ?? undefined : undefined}
+        expectedPlanId={handoff.state === 'VALIDATED' || handoff.packet_sha256 ? handoff.plan_id ?? undefined : undefined}
         reconciliationOnly={handoff.state === 'RECONCILE'}
         rejectedGmailPlanId={handoff.dispatches.find(dispatch => dispatch.channel === 'GMAIL' && dispatch.status === 'REJECTED')?.plan_id}
         rejectedLeverPlanId={handoff.dispatches.find(dispatch => dispatch.channel === 'LEVER' && dispatch.status === 'REJECTED')?.plan_id}

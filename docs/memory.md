@@ -764,3 +764,5 @@ The exact hosted screening contract can use current consented packet answers in 
 Chrome-assisted form progress can now be saved from the paired Handoff to Needs Action. The saved record cannot establish a submission and is scoped to the currently reviewed application packet. The rebuilt extension was reloaded in isolated Chrome and its actual worker handled Disconnect. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
 
 Gmail draft recovery persists provider lookup outcomes, fences duplicate drafts when Gmail no longer lists an ID, and supports reconnection after a rejected refresh grant. Local contracts used a synthetic Google transport. [Gmail setup](gmail-connection.md).
+
+Auto Apply follows the candidate-first channel recommendation at packet approval. A blocked managed inspection appears as a per-job action and still permits opening the approved handoff. Chrome and Gmail handoff choices do not silently trigger a standing ATS delivery. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).

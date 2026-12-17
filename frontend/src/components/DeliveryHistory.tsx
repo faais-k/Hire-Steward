@@ -24,6 +24,8 @@ export function DeliveryHistory({ delivery }: { delivery: History }) {
           <li key={attempt.id}>
             <strong>{channels[attempt.channel]}</strong>{' '}
             <span>{states[attempt.state]}</span>{' '}
+            {attempt.channel === 'GMAIL_DRAFT' && ['DRAFT_READY', 'DRAFT_OUTCOME_UNKNOWN'].includes(attempt.state) &&
+              <a href="https://mail.google.com/mail/u/0/#drafts" target="_blank" rel="noreferrer">Open Gmail Drafts</a>}{' '}
             <time dateTime={attempt.created_at}>{new Date(attempt.created_at).toLocaleString()}</time>
             {attempt.proof_sha256 && <details><summary>Evidence hash</summary><code style={{ overflowWrap: 'anywhere' }}>{attempt.proof_sha256}</code></details>}
           </li>

@@ -253,3 +253,9 @@ Gmail draft creation now checks token freshness before reserving the attempt. An
 Local verification passed 94 Gmail and mounted API tests, 12 frontend tests and TypeScript. The provider transport was synthetic and checked OAuth state, the refresh failure and reconnection, both attachment hashes, and a missing draft that kept its duplicate hold.
 
 Live acceptance still needs one approved OAuth Desktop client, one named test mailbox, one verified application recipient, and authorization for one `users.drafts.create` call plus readback of that exact ID. The call discloses the reviewed recipient, subject, body, résumé and cover letter to Google and creates a saved draft in that mailbox. The expected evidence is the provider draft ID, matching attachments, a retained Needs Action state after restart and no outgoing message. No Gmail access occurred during this checkpoint.
+
+## December 17 Auto Apply channel checkpoint
+
+Auto Apply uses the authorized packet and channel decision when scheduling work after approval. Managed forms queue a read-only inspection. A preferred Chrome or Gmail handoff no longer falls through to an optional standing Lever send. Inspection interruptions surface as Needs Action for that application's approved packet, and the candidate can open Handoff directly to resolve them. The pipeline retains the existing worker leases, exact review, external write fence and duplicate hold. Pending draft outcomes retain their Gmail review link.
+
+The 85-case local backend selection passed. The three-case follow-up verified the Chrome preference, a completed inspection and a screening interruption with no delivery intent. This checkpoint does not demonstrate autonomous hosted submission.

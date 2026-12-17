@@ -7,7 +7,7 @@ from typing import Any, Literal, cast, overload
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import literal, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -30,6 +30,7 @@ from backend.app.services.application_preparation import freeze_submission_packe
 from backend.app.services.audit import record_audit_event
 from backend.app.services.background_worker import enqueue_task
 from backend.app.services.candidate_evidence import facts_with_active_sources
+from backend.app.services.form_intervention import current_form_intervention
 from backend.app.services.job_matching import evaluate_snapshot_match, load_candidate_evidence
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import (
@@ -544,9 +545,15 @@ def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPa
     inspection = session.scalar(select(BackgroundTask).where(BackgroundTask.idempotency_key == f"{INSPECT_TASK_PREFIX}{plan.id}"))
     if inspection and inspection.status in {"PENDING", "RUNNING"}:
         return replace(packet, state="EXECUTING", reason_code="CANDIDATE_FORM_INSPECTION_QUEUED")
+    for channel in ("MANAGED_BROWSER", "CHROME_ASSISTED"):
+        if reason := current_form_intervention(session, plan.id, channel):
+            return replace(packet, reason_code=reason, packet_sha256=plan.packet_sha256)
     if inspection:
-        return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256,
-                       reason_code=(inspection.result_json or {}).get("reason") or "BROWSER_FORM_REVIEW_REQUIRED")
+        result = inspection.result_json or {}
+        if result.get("status") != "PREVIEW_READY":
+            return replace(packet, reason_code=result.get("reason") or "BROWSER_FORM_REVIEW_REQUIRED",
+                           packet_sha256=plan.packet_sha256)
+        return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256, reason_code="CANDIDATE_FORM_REVIEW_REQUIRED")
     return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256)
 
 
@@ -573,9 +580,18 @@ def campaign_delivery_states(
         if previous is None or precedence[outcome] > precedence[previous]:
             states[attempt.posting_id] = outcome
     from backend.app.services.standing_lever import tasks_for_postings
+    from backend.app.services.browser_dispatch import INSPECT_TASK_PREFIX
 
     for posting_id, task in tasks_for_postings(session, posting_ids).items():
         if task.status not in {"PENDING", "RUNNING"}:
+            states.setdefault(posting_id, "ACTION_NEEDED")
+    inspections = session.execute(select(TrackedApplication.job_posting_id, BackgroundTask.status, BackgroundTask.result_json)
+        .join(BackgroundTask, BackgroundTask.idempotency_key == literal(INSPECT_TASK_PREFIX) + TrackedApplication.approved_submission_plan_id)
+        .where(TrackedApplication.job_posting_id.in_(posting_ids)))
+    for posting_id, status, result in inspections:
+        if status in {"PENDING", "RUNNING"}:
+            states.setdefault(posting_id, "EXECUTING")
+        elif (result or {}).get("status") != "PREVIEW_READY":
             states.setdefault(posting_id, "ACTION_NEEDED")
     for posting_id in session.scalars(select(TrackedApplication.job_posting_id).where(
         TrackedApplication.job_posting_id.in_(posting_ids), TrackedApplication.applied_at.is_not(None),

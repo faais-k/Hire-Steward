@@ -283,7 +283,9 @@ def test_chrome_assistance_releases_only_explicitly_consented_non_sensitive_answ
     }]
 
 
-@pytest.mark.parametrize("outcome", ["campaign-candidate-form-inspection"])
+@pytest.mark.parametrize("outcome", [
+    "campaign-candidate-form-inspection", "campaign-candidate-screening-interruption", "campaign-chrome-handoff",
+])
 def test_campaign_form_inspection_is_durable_and_cannot_submit(controlled_lever_plan, monkeypatch, outcome):
     client, factory, path, _ = controlled_lever_plan
     plan_id = path.rsplit("/", 1)[-1]
@@ -291,17 +293,37 @@ def test_campaign_form_inspection_is_durable_and_cannot_submit(controlled_lever_
         posting = session.scalars(select(JobPosting)).one()
         snapshot = session.scalars(select(JobPostingSnapshot)).one()
         candidate_id = session.scalars(select(CampaignCandidate.id)).one()
-        posting.public_snapshot_observation = {**posting.public_snapshot_observation, "hosted_form_url": snapshot.apply_url}
+        posting.public_snapshot_observation = {
+            **posting.public_snapshot_observation, "hosted_form_url": snapshot.apply_url, "lever_application_url": snapshot.apply_url,
+        }
         permission = {
             "channel": "MANAGED_BROWSER", "source": "lever", "board": "fixture-lever-board", "posting": posting.posting_id,
             "url": snapshot.apply_url, "snapshot_sha256": posting.current_raw_hash, "terms_reference": "Fixture terms",
             "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
         }
+    if outcome == "campaign-chrome-handoff":
+        from backend.app.services import standing_lever
+
+        permission["channel"] = "CHROME_ASSISTED"
+        monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([permission]))
+
+        def forbid_standing(*_):
+            pytest.fail("The preferred Chrome handoff must not queue a Lever write.")
+
+        monkeypatch.setattr(standing_lever, "schedule_after_approval", forbid_standing)
+        assert client.post(f"/api/v1/preparation/plan/{plan_id}/approve", headers=local_headers()).status_code == 200
+        response = client.get(f"/api/v1/campaign?validate_candidate_id={candidate_id}", headers=local_headers()).json()
+        assert response["candidates"][0]["application_route"]["channel"] == "CHROME_ASSISTED"
+        assert response["packet_validation"]["state"] == "VALIDATED"
+        assert not BackgroundWorker(factory).run_once()
+        return
     monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([permission]))
     calls = []
 
     def preview_only(packet):
         calls.append(packet.target)
+        if outcome.endswith("interruption"):
+            return {"status": "ACTION_NEEDED", "reason": "BROWSER_SCREENING_ANSWER_REQUIRED"}
         return {"status": "PREVIEW", "form_sha256": "e" * 64, "disclosure": "Not persisted", "fields": []}
 
     monkeypatch.setattr(browser_dispatch, "_run", preview_only)
@@ -311,14 +333,23 @@ def test_campaign_form_inspection_is_durable_and_cannot_submit(controlled_lever_
     status_path = f"/api/v1/campaign?validate_candidate_id={candidate_id}"
     validation = client.get(status_path, headers=headers).json()["packet_validation"]
     assert validation["reason_code"] == "CANDIDATE_FORM_INSPECTION_QUEUED"
+    assert client.get(status_path, headers=headers).json()["candidates"][0]["delivery_state"] == "EXECUTING"
     assert BackgroundWorker(factory).run_once()
     assert not BackgroundWorker(factory).run_once()
     validation = client.get(status_path, headers=headers).json()["packet_validation"]
-    assert validation["state"] == "VALIDATED" and validation["reason_code"] == "CANDIDATE_FORM_REVIEW_REQUIRED"
+    if outcome.endswith("interruption"):
+        assert validation["state"] == "ACTION_NEEDED" and validation["reason_code"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
+        assert validation["packet_sha256"] and validation["application_id"]
+        assert client.get(status_path, headers=headers).json()["candidates"][0]["delivery_state"] == "ACTION_NEEDED"
+    else:
+        assert validation["state"] == "VALIDATED" and validation["reason_code"] == "CANDIDATE_FORM_REVIEW_REQUIRED"
     assert calls == [permission["url"]]
     with factory() as session:
         task = session.scalars(select(BackgroundTask).where(BackgroundTask.task_type == browser_dispatch.INSPECT_TASK_TYPE)).one()
-        assert task.result_json == {"status": "PREVIEW_READY", "reason": "CANDIDATE_FORM_REVIEW_REQUIRED"}
+        assert task.result_json == {
+            "status": "ACTION_NEEDED" if outcome.endswith("interruption") else "PREVIEW_READY",
+            "reason": validation["reason_code"],
+        }
         assert session.scalars(select(DeliveryAttempt)).first() is None
 
 

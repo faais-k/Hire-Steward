@@ -1396,10 +1396,14 @@ def approve_submission_plan_and_application(
         app.approved_submission_plan_id = plan.id
     # An opted-in channel can queue delivery only after the exact packet is approved.
     session.flush()
+    from backend.app.services.application_router import recommend_channel
     from backend.app.services.browser_dispatch import schedule_candidate_inspection
     from backend.app.services.standing_lever import schedule_after_approval
 
-    if not schedule_candidate_inspection(session, plan, posting):
+    route = recommend_channel(session, posting, has_packet_answers=bool(plan.answers_json))
+    if route.channel == "MANAGED_BROWSER":
+        schedule_candidate_inspection(session, plan, posting)
+    elif route.channel == "AUTHORIZED_ATS_API":
         schedule_after_approval(session, plan, posting)
     session.commit()
     return _review_response(plan, app, "Candidate authorization recorded for the reviewed packet.")
