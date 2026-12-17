@@ -91,6 +91,7 @@ class _StoredTokens(BaseModel):
     expires_at: datetime
     binding_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{32,64}$", repr=False)
     revocation_pending: bool = False
+    reauthorization_required: bool = False
 
 
 class _TokenStore:
@@ -176,6 +177,7 @@ class _Pending:
     expires_at: float
     settings: GmailOAuthSettings = field(repr=False)
     claimed: bool = False
+    replaces_binding: str | None = field(default=None, repr=False)
 
 
 class _CallbackServer(HTTPServer):
@@ -228,6 +230,8 @@ class GmailConnection:
                 return {"state": "connect_failed" if self._error else "disconnected", "error": self._error}
             if tokens.revocation_pending:
                 return {"state": "revocation_pending", "error": self._error}
+            if tokens.reauthorization_required:
+                return {"state": "reauthorization_required", "error": "GMAIL_REAUTHORIZATION_REQUIRED"}
             expires = tokens.expires_at
             if expires.tzinfo is None:
                 return {"state": "unavailable", "error": "GMAIL_TOKEN_STORAGE_UNAVAILABLE"}
@@ -240,7 +244,8 @@ class GmailConnection:
                 raise GmailConnectionError("GMAIL_NOT_CONFIGURED")
             if self._pending is not None or self._revoking:
                 raise GmailConnectionError("GMAIL_CONNECTION_PENDING", 409)
-            if self._store(settings).read() is not None:
+            current = self._store(settings).read()
+            if current is not None and not (self._draft_only and current.reauthorization_required and not current.revocation_pending):
                 raise GmailConnectionError("GMAIL_REVOKE_EXISTING_CONNECTION_FIRST", 409)
             state, verifier = token_urlsafe(32), token_urlsafe(48)
             challenge = urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -249,7 +254,8 @@ class GmailConnection:
             except OSError:
                 raise GmailConnectionError("GMAIL_CALLBACK_UNAVAILABLE") from None
             redirect_uri = f"http://127.0.0.1:{listener.server_port}/"
-            pending = _Pending(sha256(state.encode()).digest(), verifier, redirect_uri, monotonic() + _FLOW_SECONDS, settings)
+            pending = _Pending(sha256(state.encode()).digest(), verifier, redirect_uri, monotonic() + _FLOW_SECONDS, settings,
+                               replaces_binding=self._binding(settings, current) if current is not None else None)
             self._pending = pending
             self._error = None
             try:
@@ -330,7 +336,14 @@ class GmailConnection:
             if code is None or not 0 < len(code) <= 4096 or not code.isascii():
                 return False
             tokens = self._exchange(pending, code)
-            self._store(pending.settings).write(tokens, create_only=True)
+            with self._lock:
+                store = self._store(pending.settings)
+                if pending.replaces_binding is not None:
+                    current = store.read()
+                    if (current is None or not current.reauthorization_required or current.revocation_pending
+                            or not compare_digest(pending.replaces_binding, self._binding(pending.settings, current))):
+                        raise GmailConnectionError("GMAIL_CONNECTION_CHANGED", 409)
+                store.write(tokens, create_only=pending.replaces_binding is None)
             error = None
             return True
         except GmailConnectionError as failure:
@@ -356,6 +369,9 @@ class GmailConnection:
                     "client_id": settings.client_id, "client_secret": settings.client_secret, **form,
                 }) as response:
                     if response.status_code != 200:
+                        if (self._draft_only and previous_refresh is not None and response.status_code == 400
+                                and _read_provider_object(response).get("error") == "invalid_grant"):
+                            raise GmailConnectionError("GMAIL_REAUTHORIZATION_REQUIRED", 409)
                         raise ValueError
                     data = _read_provider_object(response)
             # An omitted refresh scope inherits the exact scope accepted on exchange.
@@ -388,6 +404,8 @@ class GmailConnection:
             raise GmailConnectionError("GMAIL_NOT_CONNECTED", 409)
         if tokens.revocation_pending:
             raise GmailConnectionError("GMAIL_REVOCATION_PENDING", 409)
+        if tokens.reauthorization_required:
+            raise GmailConnectionError("GMAIL_REAUTHORIZATION_REQUIRED", 409)
         if tokens.expires_at.tzinfo is None:
             raise GmailConnectionError("GMAIL_TOKEN_STORAGE_UNAVAILABLE")
         return settings, store, tokens
@@ -403,15 +421,22 @@ class GmailConnection:
     def _scope(cls, settings: GmailOAuthSettings, tokens: _StoredTokens) -> str:
         return sha256(f"{settings.client_id}:{cls._binding(settings, tokens)}".encode()).hexdigest()
 
-    def authority_scope(self) -> str:
+    def authority_scope(self, *, refresh_if_needed: bool = False) -> str:
         with self._lock:
-            settings, _, tokens = self._active_connection()
+            settings, store, tokens = self._active_connection()
+            if refresh_if_needed and tokens.expires_at - datetime.now(timezone.utc) <= _REFRESH_BEFORE_EXPIRY:
+                tokens = self._refresh(settings, store, tokens)
             return self._scope(settings, tokens)
 
     def _refresh(self, settings: GmailOAuthSettings, store: _TokenStore, tokens: _StoredTokens) -> _StoredTokens:
-        refreshed = self._request_tokens(settings, {
-            "grant_type": "refresh_token", "refresh_token": tokens.refresh_token,
-        }, previous_refresh=tokens.refresh_token).model_copy(update={"binding_id": self._binding(settings, tokens)})
+        try:
+            refreshed = self._request_tokens(settings, {
+                "grant_type": "refresh_token", "refresh_token": tokens.refresh_token,
+            }, previous_refresh=tokens.refresh_token).model_copy(update={"binding_id": self._binding(settings, tokens)})
+        except GmailConnectionError as error:
+            if error.code == "GMAIL_REAUTHORIZATION_REQUIRED":
+                store.write(tokens.model_copy(update={"reauthorization_required": True}))
+            raise
         store.write(refreshed)
         return refreshed
 

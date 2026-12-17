@@ -1,7 +1,5 @@
 """Scoped controls for Gmail draft handoff."""
 
-from typing import Literal
-
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -37,6 +35,7 @@ class DraftOutcome(BaseModel):
     resume_sha256: str
     cover_letter_sha256: str
     gmail_url: str | None
+    last_check: gmail_drafts.DraftCheck | None = None
 
 
 class DraftStatus(BaseModel):
@@ -44,7 +43,7 @@ class DraftStatus(BaseModel):
 
 
 class GmailDraftCheck(BaseModel):
-    status: Literal["PRESENT", "NOT_FOUND", "UNKNOWN"]
+    status: gmail_drafts.DraftCheck
 
 
 class ReviewDraft(StrictRequest):
@@ -129,15 +128,9 @@ def create(plan_id: str, payload: CreateDraft, response: Response,
 def check(plan_id: str, response: Response, session: Session = Depends(get_session),
           _guard: None = Depends(require_local_same_origin)) -> GmailDraftCheck:
     response.headers["Cache-Control"] = "no-store"
-    _require_enabled()
-    row = gmail_drafts.find_draft(session, plan_id)
-    if row is None or row.plan_id != plan_id or not row.provider_draft_id:
-        raise HTTPException(409, "GMAIL_DRAFT_LOOKUP_UNAVAILABLE")
-    draft_id, scope = row.provider_draft_id, row.connection_sha256
-    session.rollback()
     try:
-        return GmailDraftCheck(status=connection.check_draft(draft_id, expected_scope=scope))
-    except GmailConnectionError as error:
+        return GmailDraftCheck(status=gmail_drafts.check(session, connection, plan_id))
+    except (GmailConnectionError, GmailDispatchError) as error:
         raise _error(error) from None
 
 

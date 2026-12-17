@@ -34,6 +34,10 @@ In the reviewed and approved packet's Handoff, enter the exact recipient publish
 
 **Check draft in Gmail** verifies whether the known ID still exists. A missing draft could have been deleted or sent. Check Gmail Sent and use candidate confirmation when appropriate. The compose grant cannot search Sent through the Gmail messages-list API. The application keeps the hold after a lost response and does not make a second draft automatically. [Draft lifecycle](https://developers.google.com/workspace/gmail/api/guides/drafts) · [Messages list authorization](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list).
 
+Hire-Steward saves the last successful check request's outcome with the delivery attempt so it remains visible after reload. Google may reject an expired refresh grant. When Settings shows **Reconnect the draft account**, start a fresh consent flow. Requests with unusable credentials stop before reserving a new draft attempt. Existing draft IDs and their duplicate holds remain tied to their original connection.
+
+For a single owner, Google documents Personal mode, which limits access to the creator's account. In an External project in Testing, add the approved mailbox as a test user and expect Gmail refresh tokens to expire after seven days. Public distribution with restricted Gmail scopes has separate verification requirements. Google can require a security assessment for restricted data handled on a server. [Personal-use and testing exceptions](https://support.google.com/cloud/answer/13464323?hl=en) · [Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration) · [Gmail scope requirements](https://developers.google.com/workspace/gmail/api/auth/scopes).
+
 ## Confirmed application email
 
 Launch with `-EnableGmailSend` and set `HIRE_STEWARD_GMAIL_RECIPIENTS` to an exact comma-separated list of operator-approved addresses in the private launcher shell. Set `HIRE_STEWARD_GMAIL_DAILY_CAP` to a whole number from 1 to 20 if the default of 5 is unsuitable. Omit `-EnableGmailSend` during verification, restore, or ordinary operation that does not require external mail.

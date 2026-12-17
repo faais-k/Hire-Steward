@@ -162,6 +162,34 @@ def test_gmail_connection_refuses_overbroad_scope_and_provider_denial(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_draft_oauth_invalid_grant_requires_reconnection_even_after_restart(tmp_path):
+    responses = iter([
+        _authorized_tokens(scope=gmail_service.GMAIL_COMPOSE_SCOPE, expires_in=1),
+        {"error": "invalid_grant"},
+        _authorized_tokens(scope=gmail_service.GMAIL_COMPOSE_SCOPE, refresh_token="synthetic-reconnected"),
+    ])
+
+    def provider(request):
+        assert request.method == "POST" and str(request.url) == GOOGLE_TOKEN_ENDPOINT
+        payload = next(responses)
+        return httpx.Response(400 if "error" in payload else 200, json=payload)
+
+    settings = _settings(tmp_path)
+    transport = httpx.MockTransport(provider)
+    connection = GmailConnection(settings=settings, transport=transport, draft_only=True)
+    _connect(connection)
+    scope = connection.authority_scope()
+    with pytest.raises(GmailConnectionError, match="GMAIL_REAUTHORIZATION_REQUIRED"):
+        connection.authority_scope(refresh_if_needed=True)
+    restarted = GmailConnection(settings=settings, transport=transport, draft_only=True)
+    assert restarted.status()["state"] == "reauthorization_required"
+    with pytest.raises(GmailConnectionError, match="GMAIL_REAUTHORIZATION_REQUIRED"):
+        restarted.authority_scope()
+    _connect(restarted)
+    assert restarted.status()["state"] == "connected"
+    assert restarted.authority_scope() != scope
+
+
 def test_local_routes_report_revocation_pending_and_retry_without_relinking(tmp_path, monkeypatch):
     status_codes = iter((503, 200))
     requests = []

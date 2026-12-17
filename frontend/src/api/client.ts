@@ -197,6 +197,7 @@ export interface GmailDraftRecord {
   draft_id: string | null;
   error: string | null;
   gmail_url: string | null;
+  last_check?: 'PRESENT' | 'NOT_FOUND' | 'UNKNOWN' | null;
 }
 
 export interface EvidenceSource {

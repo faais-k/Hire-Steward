@@ -47,6 +47,6 @@ it('creates the exact approved draft and keeps a disappeared draft in Needs Acti
   fireEvent.click(screen.getByRole('button', { name: 'Check draft in Gmail' }));
   expect(await screen.findByText(/check Sent and record the outcome yourself/i)).toBeVisible();
   expect(check).toHaveBeenCalledWith(planId);
-  expect(screen.getByText(/Needs Action · Draft saved/)).toBeVisible();
+  expect(screen.queryByText(/Needs Action · Draft saved/)).not.toBeInTheDocument();
   expect(create).toHaveBeenCalledTimes(1);
 });

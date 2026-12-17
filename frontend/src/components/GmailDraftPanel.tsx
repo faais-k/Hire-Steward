@@ -12,7 +12,6 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
   const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [readback, setReadback] = useState('');
 
   async function load() {
     setConnection(await api.getGmailDraftConnection());
@@ -40,7 +39,8 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
   if (!connection?.enabled && !draft && !error) return planId ? null : <p>Gmail drafts can be enabled in Manual mode with <code>-EnableGmailDrafts</code>.</p>;
   return <section className="section-card" aria-label="Gmail draft handoff">
     <h4>Gmail draft handoff</h4>
-    <p role="status">{connection?.state === 'not_configured' ? 'Gmail draft OAuth setup required.' :
+    <p role="status">{connection?.state === 'reauthorization_required' ? 'Google ended the draft authorization. Reconnect the draft account.' :
+      connection?.state === 'not_configured' ? 'Gmail draft OAuth setup required.' :
       connected ? 'Gmail draft account connected.' : (connection?.state || 'Checking Gmail connection…').replaceAll('_', ' ')}</p>
     {!planId && <>
       {connection?.enabled && !connected && connection.state !== 'not_configured' &&
@@ -58,17 +58,19 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
       </>}
     </>}
     {draft && <>
-      <p role="status">{draft.state === 'DRAFT_READY' ? 'Needs Action · Draft saved. Review and send it yourself in Gmail.'
+      <p role="status">{draft.state === 'DRAFT_READY' && draft.last_check === 'NOT_FOUND'
+        ? 'Needs Action · Gmail no longer lists this draft. Check Sent and record the outcome yourself.'
+        : draft.state === 'DRAFT_READY' ? 'Needs Action · Draft saved. Review and send it yourself in Gmail.'
         : draft.state === 'PROVEN_NOT_SENT' ? 'Draft creation was rejected. Check the account and use the official handoff.'
         : 'Draft outcome needs review. Check Gmail Drafts before taking another application action.'}</p>
       {draft.draft_id && <p>Draft ID <code>{draft.draft_id}</code></p>}
       {draft.draft_id && connected && planId === draft.plan_id && <button type="button" className="btn-secondary" disabled={busy}
         onClick={() => void run(async () => {
           const result = await api.checkGmailDraft(planId);
-          setReadback(result.status === 'PRESENT' ? 'Gmail still has this draft.' : result.status === 'NOT_FOUND'
-            ? 'Gmail no longer lists this draft. Check Sent and record the outcome yourself.' : 'Gmail draft status could not be verified.');
+          setDraft(current => current ? { ...current, last_check: result.status } : undefined);
         })}>Check draft in Gmail</button>}
-      {readback && <p role="status">{readback}</p>}
+      {draft.last_check === 'PRESENT' && <p role="status">The last check found this draft in Gmail.</p>}
+      {draft.last_check === 'UNKNOWN' && <p role="status">The last check could not verify this draft in Gmail.</p>}
       <a href={draft.gmail_url || 'https://mail.google.com/mail/u/0/#drafts'} target="_blank" rel="noreferrer">Open Gmail Drafts</a>
     </>}
     {planId && !draft && connected && <>
@@ -103,6 +105,10 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
       </>}
     </>}
     {planId && connection?.enabled && !connected && !draft && <p>Connect your draft account in Settings &amp; Policy → Delivery connections.</p>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert">{error.includes('GMAIL_REAUTHORIZATION_REQUIRED')
+      ? 'Reconnect the Gmail draft account in Settings & Policy.'
+      : error.includes('GMAIL_TOKEN_REFRESH_FAILED')
+      ? 'Google could not refresh the draft connection. Check the connection before trying again.'
+      : error}</p>}
   </section>;
 }

@@ -7,12 +7,14 @@ from email.message import EmailMessage
 from hashlib import sha256
 import json
 import os
+from typing import Literal
 from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app.db.models import DeliveryAttempt, GmailDraft, SubmissionPlanModel
+from backend.app.db.models import AuditEvent, DeliveryAttempt, GmailDraft, SubmissionPlanModel
+from backend.app.services.audit import record_audit_event
 from backend.app.services.gmail_connection import GMAIL_MAX_MESSAGE_BYTES, GmailConnection, GmailConnectionError
 from backend.app.services.gmail_dispatch import GmailDispatchError, normalize_recipient, review_packet_recipient
 from backend.app.services.packet_docx import DOCX_MEDIA_TYPE, render_packet_docx
@@ -30,6 +32,9 @@ class DraftReview:
     resume_sha256: str
     cover_letter_sha256: str
     mime: bytes
+
+
+DraftCheck = Literal["PRESENT", "NOT_FOUND", "UNKNOWN"]
 
 
 def enabled() -> bool:
@@ -84,11 +89,29 @@ def create(session: Session, connection: GmailConnection, plan_id: str, recipien
         raise GmailDispatchError("GMAIL_DRAFTS_DISABLED", 403)
     recipient = normalize_recipient(recipient)
     scope = connection.authority_scope()
-    lock_submission_workspace(session)
-    if existing := find_draft(session, plan_id):
-        if (existing.plan_id != plan_id or existing.message_sha256 != digest or existing.recipient != recipient
-                or existing.connection_sha256 != scope):
+
+    def existing_for_review() -> GmailDraft | None:
+        existing = find_draft(session, plan_id)
+        if existing and (
+            existing.plan_id != plan_id or existing.message_sha256 != digest or existing.recipient != recipient
+            or existing.connection_sha256 != scope
+        ):
             raise GmailDispatchError("GMAIL_DRAFT_ALREADY_RESERVED")
+        return existing
+
+    lock_submission_workspace(session)
+    if existing := existing_for_review():
+        return existing
+    # Validate the requested data before refreshing OAuth. Do not reserve a draft
+    # attempt when an expired access token cannot be refreshed.
+    _, preview = review(session, plan_id, recipient)
+    if preview.message_sha256 != digest:
+        raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
+    session.rollback()
+    if connection.authority_scope(refresh_if_needed=True) != scope:
+        raise GmailDispatchError("INTEGRATION_CONNECTION_CONFIGURATION_CHANGED")
+    lock_submission_workspace(session)
+    if existing := existing_for_review():
         return existing
     posting_id, prepared = review(session, plan_id, recipient, lock=True)
     if prepared.message_sha256 != digest:
@@ -134,8 +157,31 @@ def create(session: Session, connection: GmailConnection, plan_id: str, recipien
 def status(session: Session, row: GmailDraft) -> dict[str, str | None]:
     attempt = session.get(DeliveryAttempt, row.attempt_id)
     assert attempt is not None
+    last_check = session.scalar(select(AuditEvent).where(
+        AuditEvent.entity_type == "DELIVERY_ATTEMPT",
+        AuditEvent.entity_id == row.attempt_id,
+        AuditEvent.event_type == "GMAIL_DRAFT_CHECKED",
+    ).order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc()).limit(1))
     return {
         "plan_id": row.plan_id, "state": visible_state(attempt), "draft_id": row.provider_draft_id, "error": row.error_code,
         "resume_sha256": row.resume_sha256, "cover_letter_sha256": row.cover_letter_sha256,
         "gmail_url": ("https://mail.google.com/mail/u/0/#drafts" if row.provider_draft_id else None),
+        "last_check": last_check.payload_json.get("status") if last_check else None,
     }
+
+
+def check(session: Session, connection: GmailConnection, plan_id: str) -> DraftCheck:
+    if not enabled():
+        raise GmailDispatchError("GMAIL_DRAFTS_DISABLED", 403)
+    row = find_draft(session, plan_id)
+    if row is None or row.plan_id != plan_id or not row.provider_draft_id:
+        raise GmailDispatchError("GMAIL_DRAFT_LOOKUP_UNAVAILABLE")
+    attempt_id, draft_id, scope, posting_id = row.attempt_id, row.provider_draft_id, row.connection_sha256, row.posting_id
+    session.rollback()
+    outcome = connection.check_draft(draft_id, expected_scope=scope)
+    current = session.get(GmailDraft, posting_id, with_for_update=True, populate_existing=True)
+    if current is None or (current.attempt_id, current.provider_draft_id, current.connection_sha256) != (attempt_id, draft_id, scope):
+        raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
+    record_audit_event(session, "GMAIL_DRAFT_CHECKED", "DELIVERY_ATTEMPT", attempt_id, {"status": outcome})
+    session.commit()
+    return outcome

@@ -245,3 +245,11 @@ The managed browser checkpoint `53693cfaf1861840f75b6743706dc1975d8849dc` passed
 The candidate can inspect or fill the exact paired Lever form, return to the open Hire-Steward Handoff and select **Save form progress**. The report moves only a bounded reason code from the workbench-bound extension session. The backend checks the current packet, duplicate hold and Chrome permission again before recording Needs Action. Finish the required fields and attach the reviewed PDFs manually, then record the outcome only after submitting personally. A disconnected or expired extension session requires a fresh pairing.
 
 The rebuilt package reloaded successfully in the existing isolated Chrome profile through the Extensions screen. Chrome rendered the extension page and its Disconnect control returned confirmation from the installed worker. Four Node contracts, the package build, TypeScript, and 14 handoff and tracker Vitest cases passed. A real employer tab and its contents remain outside this check.
+
+## December 17 Gmail recovery checkpoint
+
+Gmail draft creation now checks token freshness before reserving the attempt. An explicit Google `invalid_grant` on the draft refresh flow survives restart as a reconnect prompt. A fresh grant rotates the connection identity. Draft checks persist the last presence result against the exact attempt and keep the duplicate hold when the ID disappears. The candidate can reconcile from Gmail Sent and record their own confirmation. The draft integration does not send email.
+
+Local verification passed 94 Gmail and mounted API tests, 12 frontend tests and TypeScript. The provider transport was synthetic and checked OAuth state, the refresh failure and reconnection, both attachment hashes, and a missing draft that kept its duplicate hold.
+
+Live acceptance still needs one approved OAuth Desktop client, one named test mailbox, one verified application recipient, and authorization for one `users.drafts.create` call plus readback of that exact ID. The call discloses the reviewed recipient, subject, body, résumé and cover letter to Google and creates a saved draft in that mailbox. The expected evidence is the provider draft ID, matching attachments, a retained Needs Action state after restart and no outgoing message. No Gmail access occurred during this checkpoint.
