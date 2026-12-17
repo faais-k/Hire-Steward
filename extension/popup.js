@@ -48,6 +48,10 @@ async function currentPreview() {
   return preview?.expires > Date.now() ? preview : null;
 }
 
+async function saveProgress(preview, action) {
+  await chrome.runtime.sendMessage({ type: 'save-form-progress', fingerprint: preview.fingerprint, action });
+}
+
 async function render() {
   const preview = await currentPreview();
   ui.open.hidden = !preview;
@@ -103,10 +107,12 @@ ui.inspect.addEventListener('click', async () => {
       } }],
     });
     if (!result?.result || !result.documentId) {
-      ui.status.textContent = 'This form needs manual completion. No fields were changed.';
+      await saveProgress(preview, 'CHROME_FORM_CHANGED');
+      ui.status.textContent = 'This form needs manual completion. Use Save form progress in Hire-Steward to track it.';
       return;
     }
     inspected = { ...result.result, documentId: result.documentId, tabId: tab.id, fingerprint: preview.fingerprint };
+    await saveProgress(preview, inspected.required.length ? 'CHROME_REQUIRED_FIELDS' : 'CHROME_REVIEW_AND_COMPLETE');
     const contact = document.createElement('p');
     contact.textContent = `Name: ${preview.name} · Email: ${preview.email}`;
     const proposals = document.createElement('p');
@@ -146,11 +152,13 @@ ui.fill.addEventListener('click', async () => {
         target: { tabId: tab.id, documentIds: [checked.documentId] }, func: readLeverContactForm,
         args: [{ destination: preview.destination, approved: { ...taken.preview, schema: checked.schema } }],
       });
+      await saveProgress(preview, !result?.result?.filled ? 'CHROME_FORM_CHANGED'
+        : result.result.required.length || result.result.validation_errors.length ? 'CHROME_REQUIRED_FIELDS' : 'CHROME_REVIEW_AND_COMPLETE');
       ui.status.textContent = result.result?.filled
         ? `${result.result.filled_fields.length} supported field(s) filled. ${result.result.validation_errors.length
           ? `Review validation for: ${result.result.validation_errors.join(', ')}. ` : ''}${result.result.required.length
           ? `Complete: ${result.result.required.join(', ')}. ` : ''}${result.result.attachments.length
-          ? `Choose files: ${result.result.attachments.join(', ')}. ` : ''}Review and submit yourself.`
+          ? `Choose files: ${result.result.attachments.join(', ')}. ` : ''}Review and submit yourself. Save form progress in Hire-Steward.`
         : 'The form changed or contains conflicting values. Review it personally or pair again.';
       return;
     }

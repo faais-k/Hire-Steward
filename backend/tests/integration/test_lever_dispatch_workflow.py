@@ -210,18 +210,28 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
     assert preview.status_code == 200, preview.text
     assert preview.json()["status"] == "CHROME_PREVIEW" and preview.json()["destination"] == data["url"]
     assert "review_token" not in preview.json()
+    progress_path = f"{browser_path}/chrome-progress"
+    progress = {"packet_fingerprint": preview.json()["packet_fingerprint"], "action": "CHROME_REQUIRED_FIELDS"}
+    assert client.post(progress_path, json=progress).status_code == 403
+    assert client.post(progress_path, headers=headers, json={**progress, "action": "APPLIED"}).status_code == 422
+    assert client.post(progress_path, headers=headers, json={**progress, "packet_fingerprint": "0" * 64}).status_code == 409
+    for _ in range(2):
+        assert client.post(progress_path, headers=headers, json=progress).status_code == 204
+    application_path = handoff.removesuffix("/handoff")
+    assert client.get(application_path, headers=headers).json()["action_required"] == "CHROME_FORM_REVIEW"
     with factory() as session:
         assert session.scalars(select(DeliveryAttempt)).first() is None
+        assert len(session.scalars(select(AuditEvent).where(AuditEvent.event_type == "CHROME_FORM_INTERVENTION")).all()) == 1
     monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([chrome]))
     assert client.get(handoff).json()["application_route"]["channel"] == "CHROME_ASSISTED"
     monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([managed]))
+    assert client.post(progress_path, headers=headers, json=progress).status_code == 403
 
     monkeypatch.setattr(browser_dispatch, "_run", lambda _: {
         "status": "ACTION_NEEDED", "reason": "BROWSER_SCREENING_ANSWER_REQUIRED",
     })
     action = client.post(f"{browser_path}/review", headers=headers)
     assert action.json()["reason"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
-    application_path = handoff.removesuffix("/handoff")
     saved = client.get(application_path, headers=headers).json()
     assert saved["action_required"] == "MANAGED_FORM_REVIEW"
     assert saved["form_action_reason"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
@@ -236,7 +246,7 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
     monkeypatch.setattr(browser_dispatch, "_run", inspect_without_network)
     review = client.post(f"{browser_path}/review", headers=headers)
     assert review.status_code == 200, review.text
-    assert client.get(application_path, headers=headers).json()["form_action_reason"] is None
+    assert client.get(application_path, headers=headers).json()["form_action_reason"] == "CHROME_REQUIRED_FIELDS"
     submit = {"confirm_send": True, "review_token": review.json()["review_token"]}
     assert client.post(f"{browser_path}/send", headers=headers, json=submit).status_code == 403
     queued = client.post(f"{browser_path}/send", headers=headers, json={**submit, "background": True})

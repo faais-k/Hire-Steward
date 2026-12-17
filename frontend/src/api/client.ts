@@ -834,6 +834,12 @@ export const api = {
     });
   },
 
+  async saveChromeFormProgress(planId: string, fingerprint: string, action: import('../types').ChromeFormAction): Promise<void> {
+    return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/chrome-progress`, {
+      method: 'POST', cache: 'no-store', body: JSON.stringify({ packet_fingerprint: fingerprint, action }),
+    });
+  },
+
   async sendBrowserApplication(planId: string, token: string): Promise<BrowserDelivery> {
     return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/send`, {
       method: 'POST', cache: 'no-store', body: JSON.stringify({ confirm_send: true, review_token: token, background: true }),

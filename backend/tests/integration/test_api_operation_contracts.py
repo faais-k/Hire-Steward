@@ -126,7 +126,7 @@ def assert_operation_access_guards(contract_app):
     }
     assert routes.keys() == contract.keys()
     assert Counter(method for method, _ in contract) == {
-        "GET": 58, "POST": 70, "PATCH": 8, "PUT": 6, "DELETE": 2,
+        "GET": 58, "POST": 71, "PATCH": 8, "PUT": 6, "DELETE": 2,
     }
     assert len({operation["operationId"] for operation in contract.values()}) == len(contract)
 
@@ -198,7 +198,7 @@ def assert_operation_input_validation(contract_app):
                     method, path, parameter["name"],
                 )
                 exercised["query"] += 1
-    assert exercised == {"body": 61, "query": 13}
+    assert exercised == {"body": 62, "query": 13}
 
 
 def test_validation_error_openapi_matches_the_redacted_wire_response(contract_app):
@@ -921,6 +921,8 @@ def exercise_campaign(probe):
     browser = "/integrations/browser/plans/{plan_id}"
     assert call("GET", browser + "/delivery", path_params=plan) == {"configured": False, "delivery": None}
     call("POST", browser + "/review", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED")
+    call("POST", browser + "/chrome-progress", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED",
+         json={"packet_fingerprint": "0" * 64, "action": "CHROME_REQUIRED_FIELDS"})
     call("POST", browser + "/send", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED",
          json={"confirm_send": True, "review_token": "1." + "0" * 64 + "." + "0" * 64})
 
@@ -954,6 +956,7 @@ def assert_all_operation_outcomes(contract_app):
         ("PUT", "/api/v1/integrations/lever/standing"),
         ("POST", "/api/v1/integrations/lever/standing/{authority_id}/state"),
         ("POST", "/api/v1/integrations/browser/plans/{plan_id}/review"),
+        ("POST", "/api/v1/integrations/browser/plans/{plan_id}/chrome-progress"),
         ("POST", "/api/v1/integrations/browser/plans/{plan_id}/send"),
         ("POST", "/api/v1/ai/approve-hosted-draft"),
         ("POST", "/api/v1/system/worker/pause"),

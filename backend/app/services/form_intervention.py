@@ -9,6 +9,7 @@ from backend.app.db.models import AuditEvent
 from backend.app.services.audit import record_audit_event
 
 FormChannel = Literal["MANAGED_BROWSER", "CHROME_ASSISTED"]
+ChromeFormAction = Literal["CHROME_REQUIRED_FIELDS", "CHROME_FORM_CHANGED", "CHROME_REVIEW_AND_COMPLETE"]
 _EVENTS = {"MANAGED_BROWSER": "MANAGED_FORM_INTERVENTION", "CHROME_ASSISTED": "CHROME_FORM_INTERVENTION"}
 
 

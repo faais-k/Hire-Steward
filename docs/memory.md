@@ -760,3 +760,5 @@ The 119-path local checkpoint `7130dfeefe08f8cb8ebe35eb227a492ca8ee1e19` was pus
 ### 2026-12-17 Managed screening and intervention
 
 The exact hosted screening contract can use current consented packet answers in supported multi-step HTML forms. Missing answers pause the reviewed packet and surface in Applications. A fresh inspection rechecks the witness and authorization before clearing the intervention or issuing a new review token. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
+
+Chrome-assisted form progress can now be saved from the paired Handoff to Needs Action. The saved record cannot establish a submission and is scoped to the currently reviewed application packet. The rebuilt extension was reloaded in isolated Chrome and its actual worker handled Disconnect. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).

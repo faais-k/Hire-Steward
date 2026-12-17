@@ -10,6 +10,7 @@ from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import ExplicitConfirmation, StrictRequest, error_response
 from backend.app.db.models import BackgroundTask, BrowserDispatch
 from backend.app.services import browser_dispatch as service
+from backend.app.services.form_intervention import ChromeFormAction
 
 router = APIRouter(prefix="/api/v1/integrations/browser/plans", tags=["Browser submission"])
 
@@ -65,6 +66,11 @@ class ChromePreview(BaseModel):
 class ChromeAssistanceRequest(StrictRequest):
     confirm_disclosure: ExplicitConfirmation
     include_approved_answers: StrictBool = False
+
+
+class ChromeFormProgress(StrictRequest):
+    packet_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    action: ChromeFormAction
 
 
 class BrowserConfirm(StrictRequest):
@@ -145,6 +151,18 @@ def send(plan_id: str, payload: BrowserConfirm, response: Response,
         return _delivery(session, service.send(session, plan_id, payload.review_token, background=payload.background), plan_id)
     except service.BrowserDispatchError as exc:
         raise HTTPException(status_code=exc.http_status, detail=exc.code) from None
+
+
+@router.post("/{plan_id}/chrome-progress", status_code=204, responses=_ERRORS)
+def chrome_progress(
+    plan_id: str, payload: ChromeFormProgress, session: Session = Depends(get_session),
+    _guard: None = Depends(require_local_same_origin),
+) -> Response:
+    try:
+        service.save_chrome_form_progress(session, plan_id, payload.packet_fingerprint, payload.action)
+    except service.BrowserDispatchError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=exc.code) from None
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/{plan_id}/delivery", response_model=BrowserDeliveryView)

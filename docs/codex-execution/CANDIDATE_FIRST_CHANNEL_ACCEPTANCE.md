@@ -237,3 +237,11 @@ The managed executor accepts the opt-in `hosted-screening-v1` contract on an exa
 The candidate can find the interruption in Applications under Needs Action. Reinspect through Handoff after obtaining the answer and approving a new packet, or complete the official form manually. This is a bounded HTML contract for a cooperating destination. A real hosted employer form and real submission remain unverified. Chrome assistance can now be recommended when a packet has approved screening answers and the exact Chrome permission applies.
 
 Six Node browser and extension contracts, three focused native PostgreSQL cases, 125 Vitest tests, TypeScript and the frontend production build passed locally. The controlled loopback receiver verified both reviewed PDF byte streams and the screening values. The unknown answer, changed question and invalid required input cases produced zero POSTs. Lock validation and compilation passed. The Alembic head remains `0036_unicode_job_lexemes`. The full Windows selection was still running at this checkpoint.
+
+## December 17 Chrome progress checkpoint
+
+The managed browser checkpoint `53693cfaf1861840f75b6743706dc1975d8849dc` passed the full Windows offline selection with 1,794 passes, three documented skips and 152 PostgreSQL deselections. [Hosted run](https://github.com/faais-k/Hire-Steward/actions/runs/50107373388)
+
+The candidate can inspect or fill the exact paired Lever form, return to the open Hire-Steward Handoff and select **Save form progress**. The report moves only a bounded reason code from the workbench-bound extension session. The backend checks the current packet, duplicate hold and Chrome permission again before recording Needs Action. Finish the required fields and attach the reviewed PDFs manually, then record the outcome only after submitting personally. A disconnected or expired extension session requires a fresh pairing.
+
+The rebuilt package reloaded successfully in the existing isolated Chrome profile through the Extensions screen. Chrome rendered the extension page and its Disconnect control returned confirmation from the installed worker. Four Node contracts, the package build, TypeScript, and 14 handoff and tracker Vitest cases passed. A real employer tab and its contents remain outside this check.

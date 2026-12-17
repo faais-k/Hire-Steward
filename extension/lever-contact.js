@@ -28,15 +28,17 @@ export function readLeverContactForm({ destination, candidate, approved } = {}) 
   };
   const normalize = (value) => String(value ?? '').normalize('NFKD').toLowerCase()
     .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
-  const sensitive = /citizenship|work authori[sz]ation|visa|sponsor|disabilit|gender|race|ethnic|veteran|date of birth|\bage\b|criminal|conviction|background check|legal|terms|agreement|salary history|social security|\bssn\b|national id|marital|medical|religion|agree to|consent to|certify that|legally/i;
+  const sensitive = /citizenship|work authori[sz]ation|authori[sz]ed to work|visa|sponsor|disabilit|gender|race|ethnic|veteran|date of birth|\bage\b|criminal|conviction|background check|legal|terms|agreement|salary history|social security|\bssn\b|national id|marital|medical|religion|agree to|consent to|certify that|legally/i;
   const fieldControls = controls.filter((field) => field instanceof HTMLInputElement
     ? !['hidden', 'submit', 'button', 'reset', 'image'].includes(field.type)
     : field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement);
   if (fieldControls.some((field) => field.name && field.name.length > 128)) return null;
   const schema = JSON.stringify([form.action, form.method, form.enctype, fieldControls.map((field) => [
-    field.tagName, field.type ?? 'textarea', field.name, label(field), Boolean(field.required), field.disabled,
+    field.tagName, field.type ?? 'textarea', field.name, label(field), Boolean(field.required), field.matches(':disabled'),
     Boolean(field.readOnly), visible(field), field.getAttribute('maxlength'), field.getAttribute('pattern'),
-    field.getAttribute('accept'), Array.from(field.options ?? [], (option) => [option.value, option.label, option.disabled]),
+    field.getAttribute('minlength'), field.getAttribute('min'), field.getAttribute('max'), field.getAttribute('step'),
+    field.getAttribute('accept'), field.getAttribute('value'), field.multiple ?? false,
+    Array.from(field.options ?? [], (option) => [option.value, option.label, option.matches(':disabled')]),
   ])]);
   if (schema.length > 24_000) return null;
 
@@ -53,7 +55,7 @@ export function readLeverContactForm({ destination, candidate, approved } = {}) 
   const contactNames = new Set(['name', 'email']);
   function addProposal(field, value, kind = 'value', group = [field], displayLabel = label(field)) {
     const fieldName = field.name;
-    if (!fieldName || used.has(fieldName) || group.some((item) => item.disabled || !visible(item) || item.readOnly)) return;
+    if (!fieldName || used.has(fieldName) || group.some((item) => item.matches(':disabled') || !visible(item) || item.readOnly)) return;
     used.add(fieldName);
     proposals.push({ name: fieldName, label: displayLabel, type: field.type ?? field.tagName.toLowerCase(), value, kind,
       options: group.map((item) => item.value).filter(Boolean) });
@@ -77,14 +79,17 @@ export function readLeverContactForm({ destination, candidate, approved } = {}) 
     const answer = matchingAnswer(fieldLabel);
     if (answer === null) continue;
     if (field instanceof HTMLSelectElement) {
-      const option = Array.from(field.options).find((item) => !item.disabled
+      if (field.multiple) continue;
+      const options = Array.from(field.options).filter((item) => !item.matches(':disabled') && item.value
         && [item.value, item.label, item.textContent].some((value) => normalize(value) === normalize(answer)));
-      if (option) addProposal(field, option.value, 'value', [field], fieldLabel);
+      if (options.length === 1) addProposal(field, options[0].value, 'value', [field], fieldLabel);
     } else if (field instanceof HTMLInputElement && field.type === 'radio') {
       const group = fieldControls.filter((item) => item instanceof HTMLInputElement && item.type === 'radio'
         && item.name === field.name && visible(item) && !item.disabled);
-      const selected = group.find((item) => [item.value, label(item)].some((value) => normalize(value) === normalize(answer)));
-      if (selected) addProposal(selected, selected.value, 'radio', group, fieldLabel);
+      const choices = group.filter((item) => [item.value, label(item)].some((value) => normalize(value) === normalize(answer)));
+      if (choices.length === 1 && group.filter((item) => item.value === choices[0].value).length === 1) {
+        addProposal(choices[0], choices[0].value, 'radio', group, fieldLabel);
+      }
     } else if (field instanceof HTMLInputElement && field.type === 'checkbox') {
       const group = fieldControls.filter((item) => item instanceof HTMLInputElement && item.type === 'checkbox'
         && item.name === field.name && visible(item) && !item.disabled);

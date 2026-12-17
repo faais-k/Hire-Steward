@@ -33,7 +33,7 @@ from backend.app.services.application_tracking import confirm_application_submis
 from backend.app.services.audit import record_audit_event
 from backend.app.services.background_worker import _get_db_wall_clock, _lease_is_current, enqueue_task
 from backend.app.services.browser_process import fence_browser_process
-from backend.app.services.form_intervention import record_form_intervention
+from backend.app.services.form_intervention import ChromeFormAction, record_form_intervention
 from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
 from backend.app.services.preferences import get_minimum_compensation
@@ -461,6 +461,24 @@ def review_chrome_assistance(
         "cover_letter_sha256": sha256(b64decode(packet.inputs["cover_letter"])).hexdigest(),
         "approved_answers": approved_answers,
     }
+
+
+def save_chrome_form_progress(session: Session, plan_id: str, fingerprint: str, action: ChromeFormAction) -> None:
+    """Record a candidate handoff update. A report grants no delivery authority."""
+    try:
+        lock_submission_workspace(session)
+    except SubmissionLedgerError as error:
+        raise BrowserDispatchError(error.code) from None
+    packet = _prepare(session, plan_id, channel="CHROME_ASSISTED")
+    if not hmac.compare_digest(packet.fingerprint, fingerprint):
+        raise BrowserDispatchError("CHROME_PREVIEW_CHANGED")
+    application = session.get(TrackedApplication, packet.application_id)
+    assert application is not None
+    delivery = delivery_history(session, application)
+    if delivery.related_hold or any(row.channel != "SIMULATION" and row.state != "PROVEN_NOT_SENT" for row in delivery.attempts):
+        raise BrowserDispatchError("SUBMISSION_ALREADY_RESERVED")
+    record_form_intervention(session, plan_id, "CHROME_ASSISTED", action)
+    session.commit()
 
 
 def schedule_candidate_inspection(session: Session, plan: SubmissionPlanModel, posting: JobPosting) -> bool:

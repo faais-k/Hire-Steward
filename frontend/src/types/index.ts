@@ -213,7 +213,7 @@ export interface TrackedApplication {
   job_title?: string | null;
   employer_name?: string | null;
   job?: JobPosting;
-  action_required?: 'GMAIL_DRAFT_READY' | 'GMAIL_DRAFT_REVIEW' | 'MANAGED_FORM_REVIEW' | null;
+  action_required?: 'GMAIL_DRAFT_READY' | 'GMAIL_DRAFT_REVIEW' | 'MANAGED_FORM_REVIEW' | 'CHROME_FORM_REVIEW' | null;
   form_action_reason?: string | null;
 }
 
@@ -590,6 +590,8 @@ export type BrowserReview = { status: 'ACTION_NEEDED'; reason: string; action_ur
   resume_sha256: string;
   cover_letter_sha256: string;
 };
+
+export type ChromeFormAction = 'CHROME_REQUIRED_FIELDS' | 'CHROME_FORM_CHANGED' | 'CHROME_REVIEW_AND_COMPLETE';
 
 export interface EmployerApplicationQuestions {
   posting_id: string;

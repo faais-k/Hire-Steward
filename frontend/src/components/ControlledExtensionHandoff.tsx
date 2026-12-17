@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { api } from '../api/client';
-import type { BrowserReview, ChromeFormPreview } from '../types';
+import type { BrowserReview, ChromeFormAction, ChromeFormPreview } from '../types';
 
 type Preview = Extract<BrowserReview, { status: 'PREVIEW' }>;
-type ExtensionReply = { ok: boolean; reason?: string };
+type ExtensionReply = { ok: boolean; reason?: string; action?: ChromeFormAction };
 
 function extensionRuntime() {
   return (window as Window & { chrome?: { runtime?: {
@@ -82,11 +82,14 @@ export function ControlledExtensionHandoff({ planId, preview }: { planId: string
   </details>;
 }
 
-export function CandidateExtensionHandoff({ planId, disabled }: { planId: string; disabled: boolean }) {
+export function CandidateExtensionHandoff({ planId, disabled, onProgressSaved }: {
+  planId: string; disabled: boolean; onProgressSaved: () => void;
+}) {
   const [code, setCode] = useState('');
   const [consent, setConsent] = useState(false);
   const [includeApprovedAnswers, setIncludeApprovedAnswers] = useState(false);
   const [review, setReview] = useState<ChromeFormPreview>();
+  const [paired, setPaired] = useState<{ id: string; fingerprint: string }>();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const localOrigin = isLoopbackWorkbenchOrigin(window.location.origin);
@@ -126,6 +129,7 @@ export function CandidateExtensionHandoff({ planId, disabled }: { planId: string
       const reply = await sendPairing(runtime, match[1], { type: 'hire-steward-lever-contact-v1', nonce: match[2], packet });
       setMessage(reply.ok ? 'Paired for one review. Activate the extension in the exact employer tab and inspect the form.' : reply.reason ?? 'Pairing failed.');
       if (reply.ok) {
+        setPaired({ id: match[1], fingerprint: packet.packet_fingerprint });
         setCode('');
         setConsent(false);
         setIncludeApprovedAnswers(false);
@@ -133,6 +137,28 @@ export function CandidateExtensionHandoff({ planId, disabled }: { planId: string
       }
     } catch (failure) {
       setMessage(failure instanceof Error ? failure.message : 'Could not revalidate the reviewed packet.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveProgress() {
+    const runtime = extensionRuntime();
+    if (!runtime || !paired || busy || disabled) return;
+    setBusy(true);
+    try {
+      const reply = await sendPairing(runtime, paired.id, {
+        type: 'hire-steward-form-progress-v1', fingerprint: paired.fingerprint,
+      });
+      if (!reply.ok || !reply.action) {
+        setMessage(reply.reason ?? 'Inspect the paired employer form first.');
+        return;
+      }
+      await api.saveChromeFormProgress(planId, paired.fingerprint, reply.action);
+      setMessage('Saved in Applications under Needs Action. Finish and submit on the employer site yourself.');
+      onProgressSaved();
+    } catch (failure) {
+      setMessage(failure instanceof Error ? failure.message : 'Could not save form progress.');
     } finally {
       setBusy(false);
     }
@@ -162,6 +188,8 @@ export function CandidateExtensionHandoff({ planId, disabled }: { planId: string
       <button type="button" className="btn-secondary" disabled={disabled || busy || !code.trim()}
         onClick={() => void pair()}>{busy ? 'Rechecking packet…' : 'Pair and share these reviewed fields'}</button>
     </div>}
+    {paired && <button type="button" className="btn-secondary" disabled={disabled || busy}
+      onClick={() => void saveProgress()}>Save form progress</button>}
     {message && <p role="status">{message}</p>}
   </details>;
 }

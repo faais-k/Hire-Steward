@@ -496,6 +496,10 @@ def build_application_view(session: Session, app: TrackedApplication) -> Tracked
             form_action_reason = current_form_intervention(session, app.approved_submission_plan_id, "MANAGED_BROWSER")
             if form_action_reason:
                 action = "MANAGED_FORM_REVIEW"
+            else:
+                form_action_reason = current_form_intervention(session, app.approved_submission_plan_id, "CHROME_ASSISTED")
+                if form_action_reason:
+                    action = "CHROME_FORM_REVIEW"
     return TrackedApplicationView(
         id=app.id,
         action_required=action,

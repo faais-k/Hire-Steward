@@ -2,7 +2,7 @@
 
 ## Current mounted API inventory
 
-The application exposes 144 mounted OpenAPI operations, comprising 58 GET, 70 POST, eight PATCH, six PUT and two DELETE. The 86 modifying operations declare `require_local_same_origin`. Sensitive reads such as standing authorizations and saved form answers use the same guard.
+The application exposes 145 mounted OpenAPI operations, comprising 58 GET, 71 POST, eight PATCH, six PUT and two DELETE. The 87 modifying operations declare `require_local_same_origin`. Sensitive reads such as standing authorizations and saved form answers use the same guard.
 
 The checked-in workbench is compiled before serving. A missing build returns HTTP 503 at the workbench entry, leaving health probes available. Worker lifecycle controls return HTTP 503 when the current process has no running worker. The detailed 2026-11-16 listing below is historical.
 

@@ -519,7 +519,8 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
               )}
               {!reconciliationOnly && !reconciliation && !confirmSuccess && packet.handoff_plan_id
                 && packet.application_route?.channel === 'CHROME_ASSISTED' &&
-                <CandidateExtensionHandoff planId={packet.handoff_plan_id} disabled={isConfirming || Boolean(dispatchChannel)} />}
+                <CandidateExtensionHandoff key={packet.handoff_plan_id} planId={packet.handoff_plan_id}
+                  onProgressSaved={finishDispatch} disabled={isConfirming || Boolean(dispatchChannel)} />}
               {dispatchChannel && <p role="status">Close Handoff and refresh the delivery outcome before using another application channel.</p>}
               {!reconciliationOnly && !reconciliation && !delivery?.related_hold && (!expectedPlanId || !confirmSuccess) && gmailPlanId && (!dispatchChannel || dispatchChannel === 'GMAIL') && (
                 <GmailApplicationPanel key={`gmail:${gmailPlanId}`} planId={gmailPlanId}
