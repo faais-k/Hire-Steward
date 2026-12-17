@@ -31,7 +31,7 @@ const challenges = new Map([
 
 function permittedUrl(value, contract) {
   const url = new URL(value);
-  if (contract === 'hosted-static-v1') {
+  if (contract === 'hosted-static-v1' || contract === 'hosted-screening-v1') {
     const labels = url.hostname.split('.');
     if (url.href === value && url.protocol === 'https:' && labels.length > 1
         && labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
@@ -102,7 +102,7 @@ async function readHtml(response) {
 }
 
 async function inspect(page, input, version, expectedFields) {
-  const inspection = await page.evaluate((contractVersion) => {
+  const inspection = await page.evaluate(({ contractVersion, screening }) => {
     const root = document.querySelector(`main[data-hire-steward-form="${contractVersion}"]`);
     const form = root?.querySelector('form');
     if (!form || document.forms.length !== 1 || document.querySelector('iframe, frame, dialog[open], [data-human-verification]')) {
@@ -118,16 +118,24 @@ async function inspect(page, input, version, expectedFields) {
           value: option.value, label: option.label, disabled: option.matches(':disabled'),
         })),
         condition: control.closest('details[data-hire-steward-when]')?.dataset.hireStewardWhen,
-        label: [...(control.labels ?? [])].map((item) => item.textContent.trim()).join(' ') || control.textContent.trim(),
+        label: [...(control.labels ?? [])].map((item) => {
+          if (!screening) return item.textContent.trim();
+          const copy = item.cloneNode(true);
+          copy.querySelectorAll('input, select, textarea').forEach((field) => field.remove());
+          return copy.textContent.trim();
+        }).join(' ') || (screening && control.getAttribute('aria-label')) || control.textContent.trim(),
         visible: Boolean(control.getClientRects().length && getComputedStyle(control).visibility === 'visible'),
         disabled: control.matches(':disabled'), readOnly: Boolean(control.readOnly),
       })),
     };
-  }, version);
+  }, { contractVersion: version, screening: Array.isArray(input.screening_answers) });
   if (!inspection || inspection.posting !== input.posting || inspection.employer !== input.employer
       || inspection.action !== input.url || inspection.method !== 'post' || inspection.enctype !== 'multipart/form-data'
-      || 'target' in inspection.attributes || 'novalidate' in inspection.attributes || inspection.disclosure.length > 8000) return null;
+      || 'target' in inspection.attributes || 'novalidate' in inspection.attributes || inspection.disclosure.length > 8000
+      || inspection.fields.length > 80) return null;
   const seen = new Set();
+  const usedQuestions = new Set();
+  const resolved = { ...expectedFields };
   for (const control of inspection.fields) {
     const { tag, name, type, label, visible, disabled, readOnly, attributes } = control;
     if (!visible || disabled || readOnly || !label || label.length > 250 || ['form', 'formaction', 'formmethod', 'formenctype', 'formtarget', 'formnovalidate', 'multiple']
@@ -136,17 +144,34 @@ async function inspect(page, input, version, expectedFields) {
       seen.add('submit');
       continue;
     }
-    const field = Object.hasOwn(expectedFields, name) && expectedFields[name];
-    if (!field || seen.has(name) || field.tag !== tag || field.type !== type) return null;
+    if (seen.has(name)) return null;
+    if (!Object.hasOwn(expectedFields, name)) {
+      if (!Array.isArray(input.screening_answers) || !/^question_[a-z0-9_]{1,64}$/.test(name)
+          || control.condition !== undefined || !['text', 'tel', 'date', 'number', 'textarea', 'select-one'].includes(type)) return null;
+      const question = label.normalize('NFC').replace(/\s+/g, ' ').trim();
+      const matches = input.screening_answers.filter((answer) =>
+        answer.question.normalize('NFC').replace(/\s+/g, ' ').trim() === question);
+      if (matches.length !== 1 || usedQuestions.has(question)) return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED' };
+      usedQuestions.add(question);
+      const value = matches[0].answer;
+      if (type === 'select-one' && control.options.filter((option) => option.value === value && !option.disabled).length !== 1) {
+        return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED' };
+      }
+      resolved[name] = { tag, type, value, source: 'Approved screening answer', screening: true };
+    }
+    const field = resolved[name];
+    if (field.tag !== tag || field.type !== type) return null;
     if (control.condition !== undefined && (version !== '2' || name !== 'cover_letter' || control.condition !== 'include_cover_letter')) return null;
     if (field.value && (type === 'radio' || type === 'checkbox') && attributes.value !== field.value) return null;
-    if (field.value && (type === 'select-one' || type === 'text')
+    if (field.value && !field.screening && (type === 'select-one' || type === 'text')
         && control.options.filter((option) => option.value === field.value && !option.disabled).length !== 1) return null;
     seen.add(name);
   }
-  if (seen.size !== Object.keys(expectedFields).length + 1) return null;
-  return { digest: sha256(JSON.stringify(inspection)), disclosure: inspection.disclosure,
-    fields: inspection.fields.filter(({ name }) => name).map(({ name, label }) => ({ name, label, source: expectedFields[name].source })) };
+  if (seen.size !== Object.keys(resolved).length + 1) return null;
+  return { digest: sha256(JSON.stringify(inspection)), disclosure: inspection.disclosure, resolved,
+    fields: inspection.fields.filter(({ name }) => name).map(({ name, label }) => ({
+      name, label, source: resolved[name].source, ...(resolved[name].screening ? { answer: resolved[name].value } : {}),
+    })) };
 }
 
 async function openCoverLetterFields(page) {
@@ -201,7 +226,7 @@ export async function executeForm(browser, input, authorize = async () => true) 
   let sent = false;
   let denied = false;
   try {
-    const transport = input.contract === 'hosted-static-v1' ? await hostedTransport(destination) : fetch;
+    const transport = destination.protocol === 'https:' ? await hostedTransport(destination) : fetch;
     const page = await context.newPage();
     page.setDefaultTimeout(timeout);
     await context.routeWebSocket('**/*', (socket) => socket.close());
@@ -258,20 +283,23 @@ export async function executeForm(browser, input, authorize = async () => true) 
       if (!await openCoverLetterFields(page)) return { status: 'ACTION_NEEDED', reason: 'BROWSER_FORM_REVIEW_REQUIRED' };
     }
     const form = await inspect(page, input, version, expectedFields);
+    if (form?.reason) return { status: 'ACTION_NEEDED', reason: form.reason };
     const digest = form && (entry ? sha256(JSON.stringify([entry, form.digest])) : form.digest);
     if (!form || (input.form_sha256 && digest !== input.form_sha256)) {
       return { status: 'ACTION_NEEDED', reason: 'BROWSER_FORM_REVIEW_REQUIRED' };
     }
     if (!input.form_sha256) return { status: 'PREVIEW', form_sha256: digest, fields: form.fields,
       disclosure: entry ? `${entry.disclosure}\n\n${form.disclosure}` : form.disclosure };
-    for (const [name, field] of Object.entries(expectedFields)) {
+    for (const [name, field] of Object.entries(form.resolved)) {
       if (field.type === 'file') continue;
       const element = page.locator(`form [name="${name}"]`);
       const value = field.value ?? input[name];
       if (field.type === 'checkbox' || field.type === 'radio') await element.check();
       else if (field.type === 'select-one') await element.selectOption({ value });
       else await element.fill(value);
-      if (await element.inputValue() !== value) throw new Error('Mismatched field');
+      if (await element.inputValue() !== value) {
+        return { status: 'ACTION_NEEDED', reason: 'BROWSER_FORM_VALIDATION_FAILED' };
+      }
       textValues[name] = value;
     }
     for (const [name, buffer] of Object.entries(uploads)) {

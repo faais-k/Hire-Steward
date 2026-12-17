@@ -43,6 +43,7 @@ from backend.app.domain.application_tracking import (
     verify_snapshot_hashes,
 )
 from backend.app.services.submission_orchestrator import delivery_history, lock_submission_workspace, record_attestation
+from backend.app.services.form_intervention import current_form_intervention
 
 
 def _schedule_time_in_utc(value: datetime | None) -> datetime | None:
@@ -482,17 +483,23 @@ def build_application_view(session: Session, app: TrackedApplication) -> Tracked
             location = snapshot.location
             apply_url = snapshot.apply_url or snapshot.canonical_url
 
-    draft_action = None
+    action = None
+    form_action_reason = None
     if application_can_be_confirmed(app):
         draft = session.scalar(select(DeliveryAttempt).where(
             DeliveryAttempt.application_id == app.id, DeliveryAttempt.channel == "GMAIL_DRAFT",
             DeliveryAttempt.state != "PROVEN_NOT_SENT",
         ).order_by(DeliveryAttempt.created_at.desc()).limit(1))
         if draft is not None:
-            draft_action = "GMAIL_DRAFT_READY" if draft.state == "DRAFT_READY" else "GMAIL_DRAFT_REVIEW"
+            action = "GMAIL_DRAFT_READY" if draft.state == "DRAFT_READY" else "GMAIL_DRAFT_REVIEW"
+        elif app.approved_submission_plan_id:
+            form_action_reason = current_form_intervention(session, app.approved_submission_plan_id, "MANAGED_BROWSER")
+            if form_action_reason:
+                action = "MANAGED_FORM_REVIEW"
     return TrackedApplicationView(
         id=app.id,
-        action_required=draft_action,
+        action_required=action,
+        form_action_reason=form_action_reason,
         job_posting_id=app.job_posting_id,
         status=app.status,
         notes=app.notes,

@@ -18,6 +18,7 @@ class BrowserField(BaseModel):
     name: str
     label: str
     source: str
+    answer: str | None = None
 
 
 class BrowserReview(BaseModel):

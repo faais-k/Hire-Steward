@@ -172,7 +172,8 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
             engine.dispose()
 
 
-def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(controlled_lever_plan, monkeypatch):
+@pytest.mark.parametrize("contract", ["hosted-static-v1", "hosted-screening-v1"])
+def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(controlled_lever_plan, monkeypatch, contract):
     client, factory, path, _ = controlled_lever_plan
     plan_id = path.rsplit("/", 1)[-1]
     browser_path = f"/api/v1/integrations/browser/plans/{plan_id}"
@@ -193,7 +194,7 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
     assert client.get(handoff).json()["application_route"]["channel"] == "MANUAL_HANDOFF"
     assert client.post(chrome_path, headers=headers, json={"confirm_disclosure": True}).status_code == 403
     chrome = {**data, "channel": "CHROME_ASSISTED"}
-    managed = {**data, "channel": "MANAGED_BROWSER"}
+    managed = {**data, "channel": "MANAGED_BROWSER", "contract": contract}
     monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([chrome, managed]))
     # A locally configured permission cannot mint a missing source observation.
     assert client.post(chrome_path, headers=headers, json={"confirm_disclosure": True}).status_code == 403
@@ -215,14 +216,27 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
     assert client.get(handoff).json()["application_route"]["channel"] == "CHROME_ASSISTED"
     monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([managed]))
 
+    monkeypatch.setattr(browser_dispatch, "_run", lambda _: {
+        "status": "ACTION_NEEDED", "reason": "BROWSER_SCREENING_ANSWER_REQUIRED",
+    })
+    action = client.post(f"{browser_path}/review", headers=headers)
+    assert action.json()["reason"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
+    application_path = handoff.removesuffix("/handoff")
+    saved = client.get(application_path, headers=headers).json()
+    assert saved["action_required"] == "MANAGED_FORM_REVIEW"
+    assert saved["form_action_reason"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
+    assert saved["status"] == "READY_FOR_REVIEW"
+
     def inspect_without_network(packet):
-        assert packet.inputs["contract"] == "hosted-static-v1"
+        assert packet.inputs["contract"] == contract
+        assert packet.inputs.get("screening_answers") == ([] if contract == "hosted-screening-v1" else None)
         assert packet.target == data["url"]
         return {"status": "PREVIEW", "form_sha256": "e" * 64, "fields": [], "disclosure": "Fixture"}
 
     monkeypatch.setattr(browser_dispatch, "_run", inspect_without_network)
     review = client.post(f"{browser_path}/review", headers=headers)
     assert review.status_code == 200, review.text
+    assert client.get(application_path, headers=headers).json()["form_action_reason"] is None
     submit = {"confirm_send": True, "review_token": review.json()["review_token"]}
     assert client.post(f"{browser_path}/send", headers=headers, json=submit).status_code == 403
     queued = client.post(f"{browser_path}/send", headers=headers, json={**submit, "background": True})

@@ -213,7 +213,8 @@ export interface TrackedApplication {
   job_title?: string | null;
   employer_name?: string | null;
   job?: JobPosting;
-  action_required?: 'GMAIL_DRAFT_READY' | 'GMAIL_DRAFT_REVIEW' | null;
+  action_required?: 'GMAIL_DRAFT_READY' | 'GMAIL_DRAFT_REVIEW' | 'MANAGED_FORM_REVIEW' | null;
+  form_action_reason?: string | null;
 }
 
 export type HostedRankingProvider = 'groq' | 'gemini' | 'openai' | 'anthropic';
@@ -583,7 +584,7 @@ export type BrowserReview = { status: 'ACTION_NEEDED'; reason: string; action_ur
   employer: string;
   posting_id: string;
   disclosure: string;
-  fields: Array<{ name: string; label: string; source: string }>;
+  fields: Array<{ name: string; label: string; source: string; answer?: string }>;
   name: string;
   email: string;
   resume_sha256: string;

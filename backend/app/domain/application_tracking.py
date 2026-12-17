@@ -290,7 +290,8 @@ class TrackedApplicationView(BaseModel):
     reviewed_cover_letter_sha256: str | None = None
     review_approval_state: str = "UNREVIEWED"
     approved_submission_plan_id: str | None = None
-    action_required: Literal["GMAIL_DRAFT_READY", "GMAIL_DRAFT_REVIEW"] | None = None
+    action_required: Literal["GMAIL_DRAFT_READY", "GMAIL_DRAFT_REVIEW", "MANAGED_FORM_REVIEW"] | None = None
+    form_action_reason: str | None = None
 
 
 class DeliveryAttemptView(BaseModel):

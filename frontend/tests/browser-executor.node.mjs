@@ -161,6 +161,41 @@ test('reviews both interactive steps, resumes the employer draft, and sends only
   extraField = '';
   assert.equal(records.length, 0);
 
+  extraField = '<label>Preferred technology <select name="question_technology" required>'
+    + '<option value="">Choose</option><option value="Python">Python</option></select></label>'
+    + '<label>Describe your experience <textarea name="question_experience" required minlength="8"></textarea></label>';
+  const screening = { ...input, screening_answers: [] };
+  assert.equal((await executeForm(browser, screening)).reason, 'BROWSER_SCREENING_ANSWER_REQUIRED');
+  assert.equal(records.length, 0);
+  const answered = { ...screening, screening_answers: [
+    { question: 'Preferred technology', answer: 'Python' },
+    { question: 'Describe your experience', answer: 'Built internal tools.' },
+  ] };
+  const screeningReview = await executeForm(browser, answered);
+  assert.equal(screeningReview.status, 'PREVIEW');
+  assert.deepEqual(screeningReview.fields.filter((field) => field.answer).map((field) => field.answer),
+    ['Python', 'Built internal tools.']);
+  const screeningDispatch = { ...answered, form_sha256: screeningReview.form_sha256 };
+  extraField = extraField.replace('Describe your experience', 'Describe your management experience');
+  assert.equal((await executeForm(browser, screeningDispatch)).status, 'ACTION_NEEDED');
+  assert.equal(records.length, 0);
+  extraField = extraField.replace('Describe your management experience', 'Describe your experience');
+  const invalidInput = { ...answered, screening_answers: [
+    answered.screening_answers[0], { question: 'Describe your experience', answer: '' },
+  ] };
+  const invalidReview = await executeForm(browser, invalidInput);
+  assert.equal((await executeForm(browser, { ...invalidInput, form_sha256: invalidReview.form_sha256 })).reason,
+    'BROWSER_FORM_VALIDATION_FAILED');
+  assert.equal(records.length, 0);
+  const screened = await executeForm(browser, screeningDispatch);
+  assert.equal(screened.status, 'CONFIRMED');
+  assert.equal(records[0].question_technology, 'Python');
+  assert.equal(records[0].question_experience, 'Built internal tools.');
+  assert.deepEqual(records[0].resume, pdf);
+  assert.deepEqual(records[0].cover_letter, pdf);
+  records.length = 0;
+  extraField = '';
+
   const sent = await executeForm(browser, dispatch);
   assert.equal(sent.status, 'CONFIRMED');
   assert.equal(sent.receipt, 'interactive-123');

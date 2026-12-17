@@ -71,7 +71,9 @@ export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled
     {error && <p role="alert">{error}</p>}
     {busy && <p role="status">{attempted ? 'Checking delivery…' : 'Inspecting form…'}</p>}
     {review?.status === 'ACTION_NEEDED' && <div>
-      <p role="status">The form requires manual review. <code>{review.reason}</code></p>
+      <p role="status">{review.reason === 'BROWSER_SCREENING_ANSWER_REQUIRED'
+        ? 'This form asks a screening question without an exact approved answer. Review the question and approve a fresh packet before trying again, or finish on the employer site.'
+        : <>The form requires manual review. <code>{review.reason}</code></>}</p>
       {review.action_url && <p><a href={review.action_url} target="_blank" rel="noopener noreferrer">Open the employer draft to continue</a>. After completing the employer step, inspect the form again to review its current contents.</p>}
     </div>}
     {delivery && <p role="status">{delivery.phase === 'FILLING' ? 'The worker is filling and validating the reviewed form.'
@@ -92,7 +94,7 @@ export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled
       <p>{review.employer} · {review.posting_id}<br />{review.destination}</p>
       <p>{review.name} · {review.email}</p>
       <details><summary>Fields and attachments</summary>
-        <ul>{review.fields.map(field => <li key={field.name}>{field.label} → {field.source}</li>)}</ul>
+        <ul>{review.fields.map(field => <li key={field.name}>{field.label} → {field.answer ?? field.source}</li>)}</ul>
         <p>Résumé PDF <code>{review.resume_sha256}</code></p>
         <p>Cover letter PDF <code>{review.cover_letter_sha256}</code></p>
       </details>

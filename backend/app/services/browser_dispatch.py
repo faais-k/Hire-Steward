@@ -33,6 +33,7 @@ from backend.app.services.application_tracking import confirm_application_submis
 from backend.app.services.audit import record_audit_event
 from backend.app.services.background_worker import _get_db_wall_clock, _lease_is_current, enqueue_task
 from backend.app.services.browser_process import fence_browser_process
+from backend.app.services.form_intervention import record_form_intervention
 from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
 from backend.app.services.preferences import get_minimum_compensation
@@ -67,7 +68,7 @@ _ASSISTANCE_REASONS = frozenset({
 _REVIEW_AGAIN_REASONS = _ASSISTANCE_REASONS | {
     "BROWSER_FORM_REVIEW_REQUIRED", "BROWSER_FORM_VALIDATION_FAILED", "BROWSER_FORM_UNAVAILABLE",
     "BROWSER_EXECUTOR_UNAVAILABLE", "BROWSER_FORM_TIMEOUT", "BROWSER_WORKER_INTERRUPTED_BEFORE_POST",
-    "SUBMISSION_PERMIT_UNAVAILABLE",
+    "SUBMISSION_PERMIT_UNAVAILABLE", "BROWSER_SCREENING_ANSWER_REQUIRED",
 }
 _CHROME_ANSWER_CATEGORIES = frozenset({"general", "situational", "behavioral", "technical", "experience", "skills", "projects", "project"})
 _CHROME_SENSITIVE_QUESTION = re.compile(
@@ -114,7 +115,7 @@ class BrowserPacket:
     fingerprint: str
     resume: str = field(repr=False)
     cover_letter: str = field(repr=False)
-    inputs: dict[str, str] = field(repr=False)
+    inputs: dict[str, object] = field(repr=False)
     permission_deadline_ms: int | None = None
 
 
@@ -149,7 +150,8 @@ def _prepare(
         if contract is None or contract.expires_at.timestamp() <= time.time() + _POST_BUDGET:
             raise BrowserDispatchError("BROWSER_POSTING_NOT_AUTHORIZED", 403)
         target = contract.url
-    if plan.answers_json and channel != "CHROME_ASSISTED":
+    screening = contract is not None and channel == "MANAGED_BROWSER" and contract.contract == "hosted-screening-v1"
+    if plan.answers_json and channel != "CHROME_ASSISTED" and not screening:
         raise BrowserDispatchError("BROWSER_QUESTIONS_REQUIRE_HANDOFF")
     for model in (GmailDispatch, LeverDispatch):
         if session.scalar(select(model.id).where(model.posting_id == posting.id, model.status != "REJECTED")):
@@ -167,10 +169,13 @@ def _prepare(
         plan.id, plan.packet_sha256, tracked.id, tracked.version, witness, subscription.id, subscription.employer_handle,
         posting.posting_id, target, profile.revision, profile.name, email, sha256(resume).hexdigest(), sha256(cover).hexdigest(),
     ]
-    transport = {}
+    transport: dict[str, object] = {}
     if contract is not None:
-        binding.append(contract.model_dump(mode="json"))
-        transport = {"contract": "hosted-static-v1"} if channel == "MANAGED_BROWSER" else {}
+        binding.append(contract.model_dump(mode="json", exclude_defaults=True))
+        if channel == "MANAGED_BROWSER":
+            transport["contract"] = contract.contract
+        if screening:
+            transport["screening_answers"] = _chrome_approved_answers(plan.answers_json, include=True)
     fingerprint = sha256(json.dumps(binding).encode()).hexdigest()
     return BrowserPacket(
         posting.id, tracked.id, tracked.version, target, fingerprint, plan.resume_markdown, plan.cover_letter_markdown,
@@ -366,8 +371,24 @@ def review(session: Session, plan_id: str) -> dict:
     session.rollback()
     result = _run(packet)
     form = result.get("form_sha256")
-    if result.get("status") != "PREVIEW" or not isinstance(form, str) or not _DIGEST.fullmatch(form):
-        reason = result.get("reason", "BROWSER_FORM_REVIEW_REQUIRED")
+    ready = result.get("status") == "PREVIEW" and isinstance(form, str) and _DIGEST.fullmatch(form)
+    reason = result.get("reason")
+    if not isinstance(reason, str) or reason not in _REVIEW_AGAIN_REASONS:
+        reason = "BROWSER_FORM_REVIEW_REQUIRED"
+    try:
+        lock_submission_workspace(session)
+        if _prepare(session, plan_id).fingerprint != packet.fingerprint:
+            raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
+        current = find_dispatch(session, plan_id)
+        current_binding = packet.fingerprint if current is None else f"{packet.fingerprint}:{current.approval_sha256}"
+        if current_binding != binding or (current is not None and not can_reinspect(current, plan_id)):
+            raise BrowserDispatchError("BROWSER_POSTING_ALREADY_CLAIMED")
+        record_form_intervention(session, plan_id, "MANAGED_BROWSER", None if ready else reason)
+        session.commit()
+    except SubmissionLedgerError as error:
+        session.rollback()
+        raise BrowserDispatchError(error.code) from None
+    if not ready:
         response = {"status": "ACTION_NEEDED", "reason": reason}
         if reason in _ASSISTANCE_REASONS and result.get("action_url") == f"{packet.target}?step=assistance":
             response["action_url"] = result["action_url"]
@@ -444,10 +465,11 @@ def review_chrome_assistance(
 
 def schedule_candidate_inspection(session: Session, plan: SubmissionPlanModel, posting: JobPosting) -> bool:
     if (not os.getenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS")
-            or (plan.review_evidence or {}).get("prepared_by_campaign") is not True or plan.answers_json):
+            or (plan.review_evidence or {}).get("prepared_by_campaign") is not True):
         return False
     observation = get_recent_public_observation(session, posting)
-    if observation is None or permitted_form("MANAGED_BROWSER", posting, observation[0], observation[1]) is None:
+    permission = permitted_form("MANAGED_BROWSER", posting, observation[0], observation[1]) if observation else None
+    if permission is None or (plan.answers_json and permission.contract != "hosted-screening-v1"):
         return False
     enqueue_task(session, INSPECT_TASK_TYPE, {"plan_id": plan.id, "packet_sha256": plan.packet_sha256},
                  idempotency_key=f"{INSPECT_TASK_PREFIX}{plan.id}", priority=105, max_attempts=1, revive_existing=False)
@@ -465,7 +487,7 @@ def run_candidate_inspection(payload: dict, session: Session) -> dict[str, str]:
     except BrowserDispatchError as error:
         session.rollback()
         return {"status": "ACTION_NEEDED", "reason": error.code}
-    if packet.inputs.get("contract") != "hosted-static-v1":
+    if packet.inputs.get("contract") not in {"hosted-static-v1", "hosted-screening-v1"}:
         return {"status": "ACTION_NEEDED", "reason": "BROWSER_POSTING_NOT_AUTHORIZED"}
     session.rollback()
     # Never supply a send digest or a write permit to the executor for an inspection.
@@ -655,6 +677,8 @@ def _execute_claim(session: Session, claim_id: str, *, lease: tuple[str, str] | 
             record.status = "CONFIRMATION_UNKNOWN"
     record.completed_at = datetime.now(timezone.utc)
     record.error_code = None if confirmed else result.get("reason", "BROWSER_RECEIPT_UNVERIFIED")
+    if record.status == "REJECTED" and record.error_code in _REVIEW_AGAIN_REASONS:
+        record_form_intervention(session, plan_id, "MANAGED_BROWSER", record.error_code)
     record_audit_event(session, "BROWSER_APPLICATION_OUTCOME", "BROWSER_DISPATCH", claim_id, {"status": record.status})
     if confirmed:
         assert current is not None

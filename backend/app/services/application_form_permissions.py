@@ -24,6 +24,7 @@ class FormPermission(BaseModel):
     url: str = Field(max_length=512)
     terms_reference: str = Field(min_length=1, max_length=256)
     expires_at: datetime
+    contract: Literal["hosted-static-v1", "hosted-screening-v1"] = "hosted-static-v1"
 
 
 def permitted_form(

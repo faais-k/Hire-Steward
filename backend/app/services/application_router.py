@@ -35,11 +35,11 @@ def recommend_channel(
         if not has_packet_answers and controlled_url and browser_dispatch.controlled_posting_matches(posting):
             return ApplicationRoute(channel="MANAGED_BROWSER", reason="CONTROLLED_FORM_REVIEW_REQUIRED",
                                     destination=controlled_url, controlled=True)
-        if not has_packet_answers:
-            if managed := permitted_form("MANAGED_BROWSER", posting, snapshot, subscription):
-                return ApplicationRoute(channel="MANAGED_BROWSER", reason="EXACT_FORM_REVIEW_REQUIRED", destination=managed.url)
-            if assisted := permitted_form("CHROME_ASSISTED", posting, snapshot, subscription):
-                return ApplicationRoute(channel="CHROME_ASSISTED", reason="CANDIDATE_TAB_REVIEW_REQUIRED", destination=assisted.url)
+        managed = permitted_form("MANAGED_BROWSER", posting, snapshot, subscription)
+        if managed and (not has_packet_answers or managed.contract == "hosted-screening-v1"):
+            return ApplicationRoute(channel="MANAGED_BROWSER", reason="EXACT_FORM_REVIEW_REQUIRED", destination=managed.url)
+        if assisted := permitted_form("CHROME_ASSISTED", posting, snapshot, subscription):
+            return ApplicationRoute(channel="CHROME_ASSISTED", reason="CANDIDATE_TAB_REVIEW_REQUIRED", destination=assisted.url)
         addresses = witnessed_application_addresses(snapshot)
         if len(addresses) == 1 and gmail_drafts.enabled():
             connection_state = GmailConnection(draft_only=True).status()["state"]
