@@ -273,3 +273,22 @@ The final focused route and campaign selection passed five cases. The native Pos
 Both hosted jobs verified checkout `521214f195db9135be91e7e4059ee61edfee4170` before testing. The backend job reported 1,931 passed and 23 skipped. Vitest passed 126 cases, the browser rehearsal passed 14, the controlled loopback browser delivered and verified two cases, and Chromium passed 577 cases. The authenticated Compose job passed all seven recovery cases. A subsequent `pg_ctl status` check confirmed the separate Windows launcher smoke cluster had stopped. [GitHub Actions run 50112901535](https://github.com/faais-k/Hire-Steward/actions/runs/50112901535)
 
 The previously local Chrome extension contract now runs as a dedicated CI step. It covers custom-port pairing, one-use preview, progress replay and origin checks, disconnection, and form drift on a controlled fixture. Python also lists skip reasons in the hosted log. These workflow changes keep the same application source and test selections.
+
+## December 18 runtime acceptance
+
+Both hosted jobs checked out `c2f8de44425693878155a678a89dcc34b564ddf3` (tree `cf62b270da79f36f0ae540e1677b35a58487b3af`). The application and test files are identical to `521214f195db9135be91e7e4059ee61edfee4170`. The database head remains `0036_unicode_job_lexemes`. [GitHub Actions run 50200289538](https://github.com/faais-k/Hire-Steward/actions/runs/50200289538)
+
+| Check | Result | Evidence |
+|---|---|---|
+| Windows offline Python | 1,797 passed, three skipped, 154 PostgreSQL selections omitted, exit 0 in 354.83 seconds | `uv run --offline --locked --no-env-file pytest -m 'not postgres' -q -rs --durations=10`. The local log records two Redis skips and one POSIX-only skip. |
+| Native PostgreSQL 18 | 146 passed, eight skipped, 1,800 other cases deselected, exit 0 in 427.73 seconds | `uv run --offline --locked --no-env-file pytest -m postgres -q -rs --durations=10` against the dedicated `jobpilot_test` database. Three SQLite variants require PostgreSQL and five cases require Redis. The native variants ran. The test cluster stopped afterward. |
+| Hosted backend and frontend | 1,931 Python passed, 23 skipped, 126 Vitest passed, typecheck and build passed | Hosted job includes PostgreSQL 17.11 and Redis 7.4. The 23 skips are 20 Windows-specific cases and three SQLite variants of PostgreSQL-only tests. |
+| Hosted browser and extension | 14 browser rehearsals, two synthetic HTTP loopback cases, four Chrome contracts, 577 Chromium cases passed | The new extension step ran and returned exit 0. |
+| Hosted Compose recovery | Seven passed | Authenticated PostgreSQL 17.11 and Redis 7.4, with persistence, AOF restart, worker recovery and reconciliation. |
+| Actual installed Chrome extension | Controlled pairing, form opening, field fill and disconnect verified | Approved disposable Chrome profile against a new isolated Controlled workspace. The Auto Apply worker generated the packet. The workbench accepted the pairing code on its exact loopback origin. The extension filled the synthetic name and email, left both file inputs empty and disconnected. The receiver reported zero submissions. Stop was confirmed and the isolated Chrome window and database were stopped. |
+
+The managed browser supports the approved two-step HTML contract. A scoped inspection or release grant is tied to the approved packet and current destination. Resolve an unknown question and approve the updated packet before reinspecting. A permitted hosted test of the exact employer form and its receipt remains outstanding.
+
+Chrome screening-field behavior is contract-tested. The installed-extension smoke exercised the controlled contact form. Live Lever page compatibility needs read-only inspection of an exact permitted posting, followed by a separately approved field disclosure if needed. Attachment selection and final submission remain candidate actions.
+
+Gmail OAuth and a Gmail-hosted draft still require the named approved mailbox, verified recipient and one draft creation plus exact-ID readback described above. Auto Apply can schedule safe work and route an approved packet into inspection or Needs Action. Genuine external submission and receipt recovery remain unverified. The results support candidate-reviewed preparation and handoff. Daily unattended real submissions remain unaccepted.

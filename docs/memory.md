@@ -772,3 +772,5 @@ The hosted screening contract requires a candidate grant for the current packet 
 ### 2026-12-18 Candidate channel hosted regression
 
 The published candidate permission checkpoint passed the hosted backend, Vitest, Chromium and authenticated Compose recovery jobs. Added the Chrome extension contract to the hosted workflow and enabled explicit Python skip reasons. Employer and Gmail live acceptance remain gated by authorization. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
+
+The extension CI checkpoint passed both hosted jobs. The Windows offline and native PostgreSQL selections passed locally. The installed Chrome extension paired, filled the controlled receiver's contact fields and disconnected. The receiver recorded zero submissions. The playbook now explains the supported Lever screening fields and manual attachment steps. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
