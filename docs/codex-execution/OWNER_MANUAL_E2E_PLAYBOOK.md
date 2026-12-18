@@ -117,6 +117,8 @@ Under **Settings & Policy → Standing authorization for Lever**, enter the appr
 
 For a permitted Greenhouse posting, choose **Load employer questions** in Preparation. Save an ordinary text answer or select an offered choice locally for that posting. Review consent, sensitive questions, attachments and unsupported fields on the official site. Reopening the same posting restores the checkpoint. After thirty minutes, load the current form again. A different posting snapshot, option schema or consent metadata invalidates old answers. The **Answer Bank** remains a separate explicit reuse decision. This Greenhouse path prepares user-controlled handoff.
 
+When an approved campaign packet has a verified application email, validate it in **My Job Agent** and open **Handoff**. The workbench shows the published recipient and indicates when a Gmail connection is needed. If you have an approved Gmail account and exact draft authorization, connect it through **Delivery connections** and review the mailbox and packet before creating the draft. [Gmail setup](../gmail-connection.md)
+
 ## Stop and restart
 
 Use **Stop Autopilot** to disable pending campaign work before closing. Use **Ctrl+C** in the launcher terminal to stop the workbench and its dedicated cluster. Restart with the same mode and workspace name to recover the profile. Uncertain attempts require reconciliation after restart. A separate owner approval is required for installed Fieldwork migration, credential rotation or production use.

@@ -782,3 +782,5 @@ The Greenhouse public form adapter accepts null optional question groups and the
 Managed and Chrome interventions can retain a private question and candidate answer for the exact form review. Reuse and delivery still require the existing separate approval. Successful reinspection clears stale campaign interruption status. [ADR-0059](decisions/ADR-0059-browser-question-review.md).
 
 Changing the configured Gmail draft mailbox now preserves the previous verified grant until the candidate explicitly revokes it. Settings indicates the previous mailbox and blocks new consent in the same token store until revocation. [Gmail setup](gmail-connection.md).
+
+An approved Auto Apply packet with a published email channel now exposes Gmail setup or draft review as Needs Action. A three-job controlled campaign retained one loopback receipt, a Chrome question handoff and a Gmail setup handoff across app recreation. The public Greenhouse HTML comparison confirms the existing metadata and manual handoff remain the supported path. [Channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).

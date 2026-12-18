@@ -42,6 +42,10 @@ from backend.tests.trusted_compensation_fixtures import review_frozen_test_packe
 from backend.tests.unit.test_local_campaign import add_python_skill
 
 
+_CAMPAIGN_SCREENING_JOB = "88715232-2405-4df3-8009-dd063437e39f"
+_CAMPAIGN_EMAIL_JOB = "88715232-2405-4df3-8009-dd063437e3a0"
+
+
 @pytest.fixture(scope="module")
 def isolated_browser_employer():
     # Approval binds the form digest to the exact URL and posting. Keep both stable
@@ -66,24 +70,30 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
     else:
         engine = create_migrated_sqlite_engine()
         factory = sessionmaker(bind=engine, expire_on_commit=False)
-    campaign_case = request.node.callspec.params.get("outcome", "").startswith("campaign-")
+    outcome = request.node.callspec.params.get("outcome", "")
+    campaign_case = outcome.startswith("campaign-")
+    multiple = outcome == "campaign-three-channels"
     title = "AI Engineer" if campaign_case else "Python Backend Engineer"
     description = "Requirements:\n- Python\n\nResponsibilities:\n- Maintain APIs." if campaign_case else "Maintain Python APIs."
     board, provider_id = "fixture-lever-board", "88715232-2405-4df3-8009-dd063437e39e"
-    url = f"https://jobs.lever.co/{board}/{provider_id}"
     salary = {"min": 400_000, "max": 500_000, "currency": "INR", "interval": "per-year-salary"}
+    postings = {provider_id: description}
+    if multiple:
+        postings[_CAMPAIGN_SCREENING_JOB] = description + " Build monitoring tools."
+        postings[_CAMPAIGN_EMAIL_JOB] = description + "\n\nTo apply, email hiring@example.test"
 
     def public_board(request):
         assert request.method == "GET" and request.url.host == "api.lever.co"
         assert request.url.path == f"/v0/postings/{board}"
         return httpx.Response(200, json=[{
-            "id": provider_id, "text": title, "descriptionPlain": description,
+            "id": native_id, "text": title, "descriptionPlain": description_text,
             **({
                 "categories": {"location": "Remote"},
                 "lists": [{"text": "Requirements", "content": "<li>Python</li>"}],
             } if campaign_case else {}),
-            "workplaceType": "remote", "hostedUrl": url, "applyUrl": f"{url}/apply", "salaryRange": salary,
-        }])
+            "workplaceType": "remote", "hostedUrl": f"https://jobs.lever.co/{board}/{native_id}",
+            "applyUrl": f"https://jobs.lever.co/{board}/{native_id}/apply", "salaryRange": salary,
+        } for native_id, description_text in postings.items()])
 
     monkeypatch.setenv("LIVE_DISCOVERY_ENABLED", "true")
     monkeypatch.setenv("HIRE_STEWARD_LIVE_DISCOVERY_BOARDS", f"lever/{board}")
@@ -107,21 +117,22 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
             discovery = client.post("/api/v1/sources/lever/sync", headers=headers, json={"subscription_id": subscription_id})
             assert discovery.status_code == 200, discovery.text
             with factory.begin() as db:
-                job = db.scalars(select(JobPosting).where(JobPosting.posting_id == provider_id)).one()
-                snapshot = db.scalars(select(JobPostingSnapshot).where(JobPostingSnapshot.posting_id == job.id)).one()
-                # Tests mint their own evidence. Injected transports cannot mint real source attestations.
-                assert job.compensation_provenance is None and job.public_snapshot_observation is None
-                job.compensation_provenance = capture_lever_compensation(
-                    board=board, posting_id=provider_id, job_url=url, raw_hash=snapshot.source_raw_hash,
-                    title=snapshot.title, description=snapshot.description_plain, compensation=salary,
-                    observed_at=datetime.now(timezone.utc),
-                )
-                job.public_snapshot_observation = {"run_id": job.last_seen_run_id, "digest": public_job_digest(
-                    source="lever", board=board, posting_id=provider_id, raw_hash=snapshot.source_raw_hash,
-                    title=snapshot.title, description=snapshot.description_plain, lists=snapshot.lists_json,
-                    canonical_url=url, additional_plain=snapshot.additional_plain,
-                )}
-                job_id, raw_hash = job.id, snapshot.source_raw_hash
+                for job in db.scalars(select(JobPosting).where(JobPosting.posting_id.in_(postings))):
+                    snapshot = db.scalars(select(JobPostingSnapshot).where(JobPostingSnapshot.posting_id == job.id)).one()
+                    # Injected transports cannot mint real source attestations.
+                    assert job.compensation_provenance is None and job.public_snapshot_observation is None
+                    job.compensation_provenance = capture_lever_compensation(
+                        board=board, posting_id=job.posting_id, job_url=snapshot.canonical_url, raw_hash=snapshot.source_raw_hash,
+                        title=snapshot.title, description=snapshot.description_plain, compensation=salary,
+                        observed_at=datetime.now(timezone.utc),
+                    )
+                    job.public_snapshot_observation = {"run_id": job.last_seen_run_id, "digest": public_job_digest(
+                        source="lever", board=board, posting_id=job.posting_id, raw_hash=snapshot.source_raw_hash,
+                        title=snapshot.title, description=snapshot.description_plain, lists=snapshot.lists_json,
+                        canonical_url=snapshot.canonical_url, additional_plain=snapshot.additional_plain,
+                    )}
+                    if job.posting_id == provider_id:
+                        job_id, raw_hash = job.id, snapshot.source_raw_hash
             detail = client.get(f"/api/v1/jobs/{job_id}")
             assert detail.status_code == 200
             assert detail.json()["snapshot"]["lever_submission_fingerprint"] == f"{provider_id}:{raw_hash}"
@@ -141,15 +152,15 @@ def controlled_lever_plan(request, tmp_path, monkeypatch):
                     add_python_skill(session)
                     assert enqueue_discovered_campaign_scan(session, enabled.json()["revision"], datetime.now(timezone.utc).date())
                 worker = BackgroundWorker(factory)
-                for index in range(4):
+                for index in range(1 + 3 * len(postings)):
                     if not worker.run_once():
                         with factory() as session:
                             stages = session.execute(select(CampaignCandidate.stage, CampaignCandidate.reason_code)).all()
-                        pytest.fail(f"Expected four campaign steps. Missing step {index + 1}. Stored stages: {stages}")
+                        pytest.fail(f"Missing campaign step {index + 1}. Stored stages: {stages}")
                 with factory() as session:
-                    candidate = session.scalars(select(CampaignCandidate)).one()
+                    candidate = session.scalars(select(CampaignCandidate).where(CampaignCandidate.posting_id == job_id)).one()
                     assert candidate.stage == "READY_FOR_REVIEW", candidate.reason_code
-                    frozen = session.scalars(select(SubmissionPlanModel)).one()
+                    frozen = session.scalars(select(SubmissionPlanModel).where(SubmissionPlanModel.job_posting_id == job_id)).one()
                     assert frozen.review_evidence.get("prepared_by_campaign") is True
                     assert frozen.review_evidence.get("campaign_candidate_id") == candidate.id
                     packet = {"plan_id": frozen.id, "plan_hash": frozen.packet_sha256}
@@ -340,6 +351,87 @@ def test_chrome_assistance_releases_only_explicitly_consented_non_sensitive_answ
     }]
 
 
+def _start_campaign_handoffs(client, factory, monkeypatch, tmp_path):
+    """Put two other campaign jobs into candidate handoff while the loopback job can execute."""
+    headers = local_headers()
+    plans = {}
+    with factory.begin() as session:
+        for native_id in (_CAMPAIGN_SCREENING_JOB, _CAMPAIGN_EMAIL_JOB):
+            posting = session.scalar(select(JobPosting).where(JobPosting.posting_id == native_id))
+            candidate = session.scalar(select(CampaignCandidate).where(CampaignCandidate.posting_id == posting.id))
+            plan = session.scalar(select(SubmissionPlanModel).where(SubmissionPlanModel.job_posting_id == posting.id))
+            assert candidate.stage == "READY_FOR_REVIEW" and plan.review_evidence["campaign_candidate_id"] == candidate.id
+            plans[native_id] = (candidate.id, plan.id, plan.packet_sha256, plan.application_id)
+            if native_id == _CAMPAIGN_SCREENING_JOB:
+                snapshot = session.get(JobPostingSnapshot, candidate.snapshot_id)
+                posting.public_snapshot_observation = {**posting.public_snapshot_observation, "lever_application_url": snapshot.apply_url}
+                permission = {
+                    "channel": "CHROME_ASSISTED", "source": "lever", "board": "fixture-lever-board", "posting": native_id,
+                    "url": snapshot.apply_url, "snapshot_sha256": posting.current_raw_hash, "terms_reference": "Controlled Chrome fixture",
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                }
+    monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([permission]))
+    monkeypatch.setenv("HIRE_STEWARD_ENABLE_GMAIL_DRAFTS", "true")
+    for key in ("CLIENT_ID", "CLIENT_SECRET", "TOKEN_KEY", "TOKEN_DIR", "MAILBOX"):
+        monkeypatch.delenv(f"HIRE_STEWARD_GMAIL_DRAFT_{key}", raising=False)
+    for _, plan_id, digest, _ in plans.values():
+        assert review_frozen_test_packet(client, {"plan_id": plan_id, "plan_hash": digest}, headers=headers).status_code == 200
+        assert client.post(f"/api/v1/preparation/plan/{plan_id}/approve", headers=headers).status_code == 200
+
+    screen_candidate, screen_plan, _, screen_application = plans[_CAMPAIGN_SCREENING_JOB]
+    email_candidate, email_plan, _, email_application = plans[_CAMPAIGN_EMAIL_JOB]
+    screen_path = f"/api/v1/integrations/browser/plans/{screen_plan}"
+    screen = client.post(f"{screen_path}/review?mode=chrome", headers=headers, json={"confirm_disclosure": True})
+    assert screen.status_code == 200, screen.text
+    fingerprint = screen.json()["packet_fingerprint"]
+    assert client.post(f"{screen_path}/chrome-progress", headers=headers, json={
+        "packet_fingerprint": fingerprint, "action": "CHROME_REQUIRED_FIELDS",
+        "form_sha256": "e" * 64, "question": "Which schedule suits you?",
+    }).status_code == 204
+
+    def validation(workbench, candidate_id):
+        response = workbench.get("/api/v1/campaign", params={"validate_candidate_id": candidate_id}, headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()["packet_validation"]
+
+    assert validation(client, screen_candidate)["reason_code"] == "CHROME_REQUIRED_FIELDS"
+    email = validation(client, email_candidate)
+    assert (email["state"], email["reason_code"], email["plan_id"]) == ("ACTION_NEEDED", "GMAIL_CONNECTION_REQUIRED", email_plan)
+    email_handoff = client.get(f"/api/v1/applications/{email_application}/handoff", headers=headers).json()
+    assert email_handoff["application_route"]["recipient"] == "hiring@example.test"
+    assert client.get(f"/api/v1/integrations/gmail/drafts/plans/{email_plan}", headers=headers).json()["draft"] is None
+
+    def verify_after_restart(completed_candidate, browser_path, approved_send):
+        app = create_app(session_factory=factory, evidence_settings=EvidenceSettings(storage_root=tmp_path / "evidence"),
+                         enable_background_services=False)
+        with TestClient(app, base_url="http://localhost") as restarted:
+            assert validation(restarted, completed_candidate)["state"] == "TRACKING"
+            assert validation(restarted, email_candidate)["reason_code"] == "GMAIL_CONNECTION_REQUIRED"
+            assert validation(restarted, screen_candidate)["reason_code"] == "CHROME_REQUIRED_FIELDS"
+            [question] = restarted.get(f"{screen_path}/delivery", headers=headers).json()["question_reviews"]
+            assert question["question"] == "Which schedule suits you?"
+            saved = restarted.put(f"{screen_path}/question-review", headers=headers, json={
+                "channel": "CHROME_ASSISTED", "form_sha256": question["form_sha256"], "revision": question["revision"],
+                "answer": "Weekdays",
+            })
+            assert saved.status_code == 200, saved.text
+            assert restarted.get(f"{screen_path}/delivery", headers=headers).json()["question_reviews"][0]["answer"] == "Weekdays"
+            # The candidate resolves the question in their own tab and rechecks the form.
+            assert restarted.post(f"{screen_path}/chrome-progress", headers=headers, json={
+                "packet_fingerprint": fingerprint, "action": "CHROME_REVIEW_AND_COMPLETE",
+            }).status_code == 204
+            assert validation(restarted, screen_candidate)["reason_code"] == "CHROME_REVIEW_AND_COMPLETE"
+            assert restarted.get(f"{screen_path}/delivery", headers=headers).json()["question_reviews"] == []
+            assert restarted.get(f"/api/v1/applications/{screen_application}", headers=headers).json()["applied_at"] is None
+            assert restarted.post(f"{browser_path}/send", headers=headers, json=approved_send).json()["status"] == "CONFIRMED"
+            assert not BackgroundWorker(factory).run_once()
+        with factory() as session:
+            [delivery] = session.scalars(select(DeliveryAttempt)).all()
+            assert delivery.channel == "BROWSER" and delivery.state == "CONFIRMED"
+
+    return verify_after_restart
+
+
 @pytest.mark.parametrize("outcome", [
     "campaign-candidate-form-inspection", "campaign-candidate-screening-interruption", "campaign-chrome-handoff",
 ])
@@ -427,7 +519,7 @@ def test_campaign_form_inspection_is_durable_and_cannot_submit(controlled_lever_
     "confirmed", "lost-receipt", "authorization-revoked", "cancelled", "commit-failure", "materials-changed",
     "interactive-resume", "interactive-revoked", "interactive-cancelled", "interactive-form-change",
     "interactive-reopen", "reaped-before-intent",
-    "interactive-expired-lease", "storage-unavailable", "campaign-stopped", "campaign-confirmed",
+    "interactive-expired-lease", "storage-unavailable", "campaign-stopped", "campaign-confirmed", "campaign-three-channels",
 ])
 def test_browser_executor_persists_loopback_employer_receipt(
     controlled_lever_plan, isolated_browser_employer, monkeypatch, tmp_path, outcome, capsys,
@@ -444,11 +536,11 @@ def test_browser_executor_persists_loopback_employer_receipt(
         monkeypatch.setattr(browser_dispatch, "confirm_application_submission", fail_settlement)
     plan_id = path.rsplit("/", 1)[-1]
     candidate_id = None
-    if outcome in {"campaign-stopped", "campaign-confirmed"}:
+    if outcome in {"campaign-stopped", "campaign-confirmed", "campaign-three-channels"}:
         with factory() as session:
             candidate_id = session.get(SubmissionPlanModel, plan_id).review_evidence["campaign_candidate_id"]
     with factory() as session:
-        job = session.scalars(select(JobPosting)).one()
+        job = session.get(JobPosting, session.get(SubmissionPlanModel, plan_id).job_posting_id)
         posting_id = job.posting_id
         job_id = job.id
         monkeypatch.setenv("HIRE_STEWARD_BROWSER_TEST_POSTING", f"{posting_id}:{job.current_raw_hash}")
@@ -543,6 +635,9 @@ def test_browser_executor_persists_loopback_employer_receipt(
     monkeypatch.setenv("HIRE_STEWARD_BROWSER_TEST_TARGET", target)
     base = f"/api/v1/integrations/browser/plans/{plan_id}"
     executor = browser_dispatch._run
+    finish_handoffs = None
+    if outcome == "campaign-three-channels":
+        finish_handoffs = _start_campaign_handoffs(client, factory, monkeypatch, tmp_path)
     inspection_key = (interactive, target, posting_id)
     diagnostics = [] if os.getenv("HIRE_STEWARD_TEST_BROWSER_DIAGNOSTICS") == "true" else None
 
@@ -645,10 +740,11 @@ def test_browser_executor_persists_loopback_employer_receipt(
             "interactive-form-change": "REJECTED",
             "interactive-reopen": "CONFIRMED", "reaped-before-intent": "REJECTED",
             "interactive-expired-lease": "REJECTED", "storage-unavailable": "REJECTED",
-            "campaign-stopped": "REJECTED", "campaign-confirmed": "CONFIRMED",
+            "campaign-stopped": "REJECTED", "campaign-confirmed": "CONFIRMED", "campaign-three-channels": "CONFIRMED",
         }[outcome]
         assert first.json()["provider_application_id"] == (
-            "test-app-12345" if outcome in {"confirmed", "interactive-resume", "interactive-reopen", "campaign-confirmed"} else None
+            "test-app-12345" if outcome in {"confirmed", "interactive-resume", "interactive-reopen", "campaign-confirmed",
+                                           "campaign-three-channels"} else None
         )
         if outcome in {"interactive-revoked", "interactive-cancelled"}:
             assert first.json()["error_code"] == ("CANDIDATE_PLAN_APPROVAL_REQUIRED" if outcome == "interactive-revoked" else "BROWSER_DISPATCH_CANCELLED")
@@ -672,7 +768,7 @@ def test_browser_executor_persists_loopback_employer_receipt(
     )])
     pipeline = client.get("/api/v1/applications", params={"status": "APPLIED"}, headers=local_headers())
     assert pipeline.status_code == 200
-    confirmed = outcome in {"confirmed", "interactive-resume", "interactive-reopen", "campaign-confirmed"}
+    confirmed = outcome in {"confirmed", "interactive-resume", "interactive-reopen", "campaign-confirmed", "campaign-three-channels"}
     assert [row["job_posting_id"] for row in pipeline.json()] == ([job_id] if confirmed else [])
     if candidate_id:
         campaign = client.get("/api/v1/campaign", headers=local_headers()).json()
@@ -680,7 +776,7 @@ def test_browser_executor_persists_loopback_employer_receipt(
         assert result["delivery_state"] == ("TRACKING" if confirmed else "STOPPED")
         assert campaign["packet_validation"] is None
     with factory() as session:
-        app = session.scalars(select(TrackedApplication)).one()
+        app = session.scalars(select(TrackedApplication).where(TrackedApplication.job_posting_id == job_id)).one()
         assert (app.status == "APPLIED" and app.applied_at is not None) is confirmed
         events = list(session.scalars(select(AuditEvent.event_type).where(AuditEvent.entity_type == "BROWSER_DISPATCH")))
         assert set(events) == {
@@ -700,7 +796,10 @@ def test_browser_executor_persists_loopback_employer_receipt(
             "storage-unavailable": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
             "campaign-stopped": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_OUTCOME"},
             "campaign-confirmed": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_CLAIMED", "BROWSER_APPLICATION_OUTCOME"},
+            "campaign-three-channels": {"BROWSER_APPLICATION_QUEUED", "BROWSER_APPLICATION_CLAIMED", "BROWSER_APPLICATION_OUTCOME"},
         }[outcome]
+    if finish_handoffs:
+        finish_handoffs(candidate_id, base, approval)
 
 
 @pytest.mark.parametrize("change", ["exact", "unwitnessed", "other_site", "eu", "query", "pending_dispatch"])

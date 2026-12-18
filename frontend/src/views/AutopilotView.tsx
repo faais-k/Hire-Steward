@@ -51,6 +51,8 @@ const PACKET_ACTIONS: Record<string, string> = {
   FACT_VERIFICATION_INVALID: 'Check the cited facts and active evidence before reviewing a fresh packet.',
   CAMPAIGN_DRAFT_STALE: ERRORS.CAMPAIGN_DRAFT_STALE,
   GMAIL_DRAFT_NEEDS_ACTION: 'Review the Gmail draft and record the actual outcome.',
+  GMAIL_DRAFT_REVIEW_REQUIRED: 'Open Handoff to review and approve the Gmail draft.',
+  GMAIL_CONNECTION_REQUIRED: 'Open Handoff for the published application address. Connect an approved Gmail draft account in Settings to create a draft.',
   CAMPAIGN_DELIVERY_STOPPED: 'The campaign stopped or changed. Review a fresh packet before delivery.',
   JOB_POSTING_CONTENT_DRIFT: ERRORS.CAMPAIGN_DRAFT_STALE,
   BROWSER_SCREENING_ANSWER_REQUIRED: 'Open Handoff to review the employer’s screening questions.',

@@ -126,12 +126,12 @@ it('shows an action-needed result from checking the exact linked packet', async 
   expect(screen.queryByText('The exact frozen packet passed current local checks.')).not.toBeInTheDocument();
 });
 
-it('opens the exact approved handoff from Autopilot without sending', async () => {
+it.each(['VALIDATED', 'ACTION_NEEDED'] as const)('opens the exact approved handoff from Autopilot in %s', async state => {
   vi.spyOn(api, 'getCampaign').mockResolvedValue({
     ...readyCampaign,
     packet_validation: {
-      candidate_id: 'candidate-01', plan_id: 'plan-01', packet_sha256: null,
-      state: 'VALIDATED', reason_code: null,
+      candidate_id: 'candidate-01', plan_id: 'plan-01', packet_sha256: 'a'.repeat(64),
+      state, reason_code: state === 'ACTION_NEEDED' ? 'GMAIL_CONNECTION_REQUIRED' : null,
       application_id: 'app-1', application_status: 'READY_FOR_REVIEW', dispatches: [],
     },
   });
@@ -145,15 +145,18 @@ it('opens the exact approved handoff from Autopilot without sending', async () =
   vi.spyOn(api, 'getLeverDelivery').mockResolvedValue({ configured: false, delivery: null });
   const sendGmail = vi.spyOn(api, 'sendGmailApplication');
   const sendLever = vi.spyOn(api, 'sendLeverApplication');
+  const createDraft = vi.spyOn(api, 'createGmailDraft');
   render(<AutopilotView active onOpenPreparation={() => {}} />);
 
   const opener = await screen.findByRole('button', { name: 'Open approved handoff' });
+  if (state === 'ACTION_NEEDED') expect(screen.getByText(/published application address/)).toBeVisible();
   expect(handoff).not.toHaveBeenCalled();
   fireEvent.click(opener);
   expect(await screen.findByText('# Approved résumé')).toBeVisible();
   expect(handoff).toHaveBeenCalledWith('app-1');
   expect(sendGmail).not.toHaveBeenCalled();
   expect(sendLever).not.toHaveBeenCalled();
+  expect(createDraft).not.toHaveBeenCalled();
 });
 
 it('shows durable Gmail acceptance and refreshes tracking after historical confirmation', async () => {

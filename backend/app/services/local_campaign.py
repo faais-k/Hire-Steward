@@ -525,7 +525,7 @@ def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPa
         return replace(packet, reason_code="CAMPAIGN_PACKET_NOT_FROZEN")
 
     try:
-        plan, _, _ = load_authorized_packet(session, plan_id)
+        plan, _, posting = load_authorized_packet(session, plan_id)
     except SimulationError as exc:
         return replace(packet, reason_code=exc.code)
 
@@ -554,6 +554,12 @@ def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPa
             return replace(packet, reason_code=result.get("reason") or "BROWSER_FORM_REVIEW_REQUIRED",
                            packet_sha256=plan.packet_sha256)
         return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256, reason_code="CANDIDATE_FORM_REVIEW_REQUIRED")
+    from backend.app.services.application_router import recommend_channel
+
+    route = recommend_channel(session, posting, has_packet_answers=bool(plan.answers_json))
+    if route.channel == "GMAIL_DRAFT" or route.reason == "GMAIL_CONNECTION_REQUIRED":
+        reason = "GMAIL_DRAFT_REVIEW_REQUIRED" if route.channel == "GMAIL_DRAFT" else route.reason
+        return replace(packet, reason_code=reason, packet_sha256=plan.packet_sha256)
     return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256)
 
 
