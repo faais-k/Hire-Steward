@@ -316,3 +316,9 @@ Managed inspection and Chrome progress save the unanswered question and current 
 Campaign inspection retains its independent job boundary. A successful reinspection clears the previous question intervention. A queued or ambiguous write still follows the existing delivery ledger. Browser submissions still require the separate exact form review and the current write permission. Chrome still leaves attachments and final submission to the candidate. Live DOM acceptance for the bounded managed contract and the exact Lever form remains **BLOCKED_BY_CREDENTIALS_OR_EXTERNAL_POLICY** pending a permitted destination. The real Greenhouse metadata handoff is independently verified above.
 
 Local verification passed 66 focused Python cases, 127 Vitest cases and six Node browser or extension contracts. The production build, unpacked extension build, compilation and lock check passed. Final regression and native migration results are verified separately against the published candidate.
+
+### Gmail account changes
+
+Changing the configured mailbox previously allowed a fresh consent flow to replace the stored grant for another verified account. Settings now identifies the original mailbox and requires explicit revocation. The old encrypted grant survives restart and is used only for that explicit revocation. Reconnection to the same mailbox still handles an expired grant. The isolated Gmail suite passed 35 cases. The Gmail panel test and TypeScript passed.
+
+The launch environment had none of the five Gmail draft settings configured. No Google account was accessed. Hosted acceptance still requires the exact mailbox, approved Desktop client, published recipient, reviewed packet, and approval for one draft creation and exact-ID readback. [Google draft creation](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/create) · [Google draft readback](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/get)

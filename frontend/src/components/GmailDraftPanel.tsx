@@ -39,7 +39,8 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
   if (!connection?.enabled && !draft && !error) return planId ? null : <p>Gmail drafts can be enabled in Manual mode with <code>-EnableGmailDrafts</code>.</p>;
   return <section className="section-card" aria-label="Gmail draft handoff">
     <h4>Gmail draft handoff</h4>
-    <p role="status">{connection?.state === 'reauthorization_required' ? 'Reconnect the draft account to verify the current mailbox.' :
+    <p role="status">{connection?.state === 'revocation_required' ? `Revoke the existing draft grant for ${connection.mailbox} before connecting the new mailbox.` :
+      connection?.state === 'reauthorization_required' ? 'Reconnect the draft account to verify the current mailbox.' :
       connection?.error === 'GMAIL_DRAFT_MAILBOX_REQUIRED' ? 'Set the exact Gmail draft mailbox in the private launcher configuration.' :
       connection?.error === 'GMAIL_DRAFT_MAILBOX_MISMATCH' ? 'Google authorized a different mailbox. Restart sign-in and select the configured account.' :
       connection?.state === 'not_configured' ? 'Gmail draft OAuth setup required.' :
@@ -53,7 +54,7 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
       {oauth && <a href={oauth} target="_blank" rel="noreferrer">Open Google consent</a>}
       {connection?.enabled && <>
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => void run(load)}>Refresh connection</button>
-        {(connected || connection.state === 'revocation_pending' || connection.state === 'reauthorization_required') && <button type="button" className="btn-secondary"
+        {(connected || ['revocation_pending', 'revocation_required', 'reauthorization_required'].includes(connection.state)) && <button type="button" className="btn-secondary"
           disabled={busy} onClick={() => void run(async () => { await api.revokeGmailDrafts(); setOauth(''); await load(); })}>
           Revoke draft connection
         </button>}

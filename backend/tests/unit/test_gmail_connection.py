@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -223,6 +224,39 @@ def test_draft_oauth_invalid_grant_requires_reconnection_even_after_restart(tmp_
     _connect(restarted)
     assert restarted.status()["state"] == "connected"
     assert restarted.authority_scope() != scope
+
+
+def test_switching_draft_mailbox_preserves_the_existing_grant_until_explicit_revocation(tmp_path):
+    calls = []
+
+    def provider(request):
+        calls.append(str(request.url))
+        if str(request.url) == GOOGLE_TOKEN_ENDPOINT:
+            return httpx.Response(200, json=_authorized_tokens(scope=gmail_service.GMAIL_DRAFT_SCOPES))
+        if str(request.url) == gmail_service.GOOGLE_USERINFO_ENDPOINT:
+            return httpx.Response(200, json={"email": MAILBOX, "email_verified": True})
+        assert str(request.url) == GOOGLE_REVOKE_ENDPOINT
+        assert parse_qs(request.content.decode())["token"] == ["synthetic-refresh"]
+        return httpx.Response(200)
+
+    settings = _settings(tmp_path)
+    transport = httpx.MockTransport(provider)
+    _connect(GmailConnection(settings=settings, transport=transport, draft_only=True))
+    [sealed] = tmp_path.iterdir()
+    previous = sealed.read_bytes()
+    changed = GmailConnection(settings=replace(settings, mailbox="second@example.test"),
+                              transport=transport, draft_only=True)
+    assert changed.status() == {"state": "revocation_required", "error": "GMAIL_REVOKE_EXISTING_CONNECTION_FIRST",
+                                "mailbox": MAILBOX}
+    with pytest.raises(GmailConnectionError, match="GMAIL_REVOKE_EXISTING_CONNECTION_FIRST"):
+        changed.begin()
+    with pytest.raises(GmailConnectionError, match="GMAIL_REAUTHORIZATION_REQUIRED"):
+        changed.draft_binding()
+    assert sealed.read_bytes() == previous
+    assert calls == [GOOGLE_TOKEN_ENDPOINT, gmail_service.GOOGLE_USERINFO_ENDPOINT]
+    changed.revoke()
+    assert calls[-1] == GOOGLE_REVOKE_ENDPOINT
+    assert changed.status()["state"] == "disconnected"
 
 
 def test_local_routes_report_revocation_pending_and_retry_without_relinking(tmp_path, monkeypatch):

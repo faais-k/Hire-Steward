@@ -780,3 +780,5 @@ The Gmail draft review binds each disclosure to a Google-verified mailbox and OA
 The Greenhouse public form adapter accepts null optional question groups and the provider's array suffix for multi-selects. Chrome displayed a real Greenhouse requisition's metadata and recovered a local dropdown answer after reload. Form changes invalidate saved answers. The official page remains responsible for consent, attachments and submission. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
 
 Managed and Chrome interventions can retain a private question and candidate answer for the exact form review. Reuse and delivery still require the existing separate approval. Successful reinspection clears stale campaign interruption status. [ADR-0059](decisions/ADR-0059-browser-question-review.md).
+
+Changing the configured Gmail draft mailbox now preserves the previous verified grant until the candidate explicitly revokes it. Settings indicates the previous mailbox and blocks new consent in the same token store until revocation. [Gmail setup](gmail-connection.md).

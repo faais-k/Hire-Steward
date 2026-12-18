@@ -220,6 +220,9 @@ class GmailConnection:
     def _requires_reauthorization(self, settings: GmailOAuthSettings, tokens: _StoredTokens) -> bool:
         return tokens.reauthorization_required or (self._draft_only and tokens.mailbox != settings.mailbox)
 
+    def _mailbox_changed(self, settings: GmailOAuthSettings, tokens: _StoredTokens) -> bool:
+        return self._draft_only and tokens.mailbox is not None and tokens.mailbox != settings.mailbox
+
     def _store(self, settings: GmailOAuthSettings) -> _TokenStore:
         return _TokenStore(settings, draft_only=self._draft_only)
 
@@ -244,6 +247,9 @@ class GmailConnection:
                 return {"state": "connect_failed" if self._error else "disconnected", "error": self._error}
             if tokens.revocation_pending:
                 return {"state": "revocation_pending", "error": self._error}
+            if self._mailbox_changed(settings, tokens):
+                return {"state": "revocation_required", "error": "GMAIL_REVOKE_EXISTING_CONNECTION_FIRST",
+                        "mailbox": tokens.mailbox}
             if self._requires_reauthorization(settings, tokens):
                 return {"state": "reauthorization_required", "error": "GMAIL_REAUTHORIZATION_REQUIRED"}
             expires = tokens.expires_at
@@ -261,7 +267,7 @@ class GmailConnection:
                 raise GmailConnectionError("GMAIL_CONNECTION_PENDING", 409)
             current = self._store(settings).read()
             if current is not None and not (self._draft_only and self._requires_reauthorization(settings, current)
-                                            and not current.revocation_pending):
+                                            and not current.revocation_pending and not self._mailbox_changed(settings, current)):
                 raise GmailConnectionError("GMAIL_REVOKE_EXISTING_CONNECTION_FIRST", 409)
             state, verifier = token_urlsafe(32), token_urlsafe(48)
             challenge = urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -358,6 +364,7 @@ class GmailConnection:
                 if pending.replaces_binding is not None:
                     current = store.read()
                     if (current is None or not self._requires_reauthorization(pending.settings, current) or current.revocation_pending
+                            or self._mailbox_changed(pending.settings, current)
                             or not compare_digest(pending.replaces_binding, self._binding(pending.settings, current))):
                         raise GmailConnectionError("GMAIL_CONNECTION_CHANGED", 409)
                 store.write(tokens, create_only=pending.replaces_binding is None)

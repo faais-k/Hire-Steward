@@ -37,6 +37,8 @@ In the reviewed and approved packet's Handoff, enter the exact recipient publish
 
 Hire-Steward saves the last successful check request's outcome with the delivery attempt so it remains visible after reload. Google may reject an expired refresh grant. When Settings shows **Reconnect the draft account**, start a fresh consent flow. Requests with unusable credentials stop before reserving a new draft attempt. Existing draft IDs and their duplicate holds remain tied to their original connection.
 
+To switch verified mailboxes, revoke the existing draft grant in **Delivery connections** first. If the configured mailbox has already changed, Settings identifies the previous mailbox and offers revocation before another consent flow. Hire-Steward retains the old grant until you explicitly revoke it.
+
 For a single owner, Google documents Personal mode, which limits access to the creator's account. In an External project in Testing, add the approved mailbox as a test user and expect Gmail refresh tokens to expire after seven days. Public distribution with restricted Gmail scopes has separate verification requirements. Google can require a security assessment for restricted data handled on a server. [Personal-use and testing exceptions](https://support.google.com/cloud/answer/13464323?hl=en) · [Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration) · [Gmail scope requirements](https://developers.google.com/workspace/gmail/api/auth/scopes).
 
 ## Confirmed application email
