@@ -45,10 +45,15 @@ def test_preview_reads_only_the_exact_current_greenhouse_form(greenhouse_posting
                     ],
                 }]},
                 {"required": True, "label": "New provider field", "fields": [{"name": "question_2223", "type": "new"}]},
+                {"required": True, "label": "Review interview policy", "fields": [{
+                    "name": "question_2224[]", "type": "multi_value_multi_select", "values": [{"value": 1, "label": "Reviewed"}],
+                }]},
             ],
             "location_questions": [{"required": True, "label": "Longitude", "fields": [
                 {"name": "longitude", "type": "input_hidden"},
             ]}],
+            "compliance": None,
+            "demographic_questions": None,
             "data_compliance": [{"type": "gdpr", "requires_consent": True}],
         })
 
@@ -60,11 +65,13 @@ def test_preview_reads_only_the_exact_current_greenhouse_form(greenhouse_posting
     body = response.json()
     assert body["posting_id"] == posting_id and body["snapshot_id"] and body["observed_at"]
     assert body["review_required"] and body["data_consent_review_required"]
-    phone, custom, unknown, location = body["questions"]
+    phone, custom, unknown, multi_select, location = body["questions"]
     assert phone["category"] == "STANDARD" and not phone["review_required"]
     assert custom["label"] == "Can you accept arbitration?" and custom["review_required"]
     assert custom["fields"][0]["options"] == ["No", "Yes"]
     assert unknown["fields"][0]["kind"] == "unknown" and unknown["review_required"]
+    assert multi_select["fields"][0]["name"] == "question_2224[]"
+    assert body["writable_questions"] == []
     assert location["category"] == "LOCATION" and location["review_required"]
 
 
@@ -114,6 +121,32 @@ def test_saved_question_review_resumes_locally_and_clears_answers_after_form_dri
         assert session.scalars(select(AnswerBankItem)).all() == []
 
 
+def test_greenhouse_saves_a_current_choice_but_fences_legal_answers_and_option_drift(greenhouse_posting):
+    app, client, _, posting_id = greenhouse_posting
+    timezone = {"required": True, "label": "Which time zone do you usually work in?", "fields": [{
+        "name": "question_1", "type": "multi_value_single_select",
+        "values": [{"value": 31, "label": "Pacific"}, {"value": 32, "label": "Eastern"}],
+    }]}
+    legal = {**timezone, "label": "Are you subject to any non-compete agreements?"}
+    app.state.discovery_transport = httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "id": 206, "questions": [timezone, legal], "compliance": None, "demographic_questions": None,
+    }))
+    base = f"/api/v1/sources/greenhouse/postings/{posting_id}"
+    form = client.post(base + "/application-questions", headers=HEADERS).json()
+    assert form["writable_questions"] == [0]
+    payload = {"form_sha256": form["form_sha256"], "revision": form["revision"], "index": 0, "answer": "Pacific"}
+    review = base + "/question-review"
+    assert client.put(review, headers=HEADERS, json={**payload, "answer": "Other"}).json() == {
+        "detail": "QUESTION_ANSWER_NOT_OFFERED",
+    }
+    assert client.put(review, headers=HEADERS, json={**payload, "index": 1}).status_code == 422
+    assert client.put(review, headers=HEADERS, json=payload).json()["answers"] == {"0": "Pacific"}
+    assert client.get(review, headers=HEADERS).json()["answers"] == {"0": "Pacific"}
+    timezone["fields"][0]["values"][0]["value"] = 42
+    changed = client.post(base + "/application-questions", headers=HEADERS).json()
+    assert changed["form_sha256"] != form["form_sha256"] and changed["answers"] == {}
+
+
 @pytest.mark.parametrize(("block", "code"), [
     ("offline", "LIVE_DISCOVERY_DISABLED"),
     ("board_not_allowed", "SOURCE_BOARD_NOT_ALLOWED"),
@@ -145,6 +178,9 @@ def test_preview_rejects_postings_without_current_read_authority(greenhouse_post
     {"id": 207, "questions": []},
     {"id": 206},
     {"id": 206, "questions": [None] * 101},
+    {"id": 206, "questions": [{"label": "Unexpected field", "required": True, "fields": [
+        {"name": "question_1[]", "type": "input_text"},
+    ]}]},
 ])
 def test_preview_rejects_invalid_provider_metadata(greenhouse_posting, payload):
     app, client, _, posting_id = greenhouse_posting

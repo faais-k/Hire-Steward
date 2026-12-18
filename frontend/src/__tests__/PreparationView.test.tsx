@@ -72,18 +72,27 @@ describe('PreparationView Fail-Closed Error Handling & Safety Tests', () => {
   });
 
   it('loads the selected employer form only on request and leaves required consent for review', async () => {
-    const list = vi.spyOn(api, 'loadGreenhouseApplicationQuestions').mockResolvedValue({
+    const form = {
       posting_id: 'job-101', snapshot_id: 'snapshot-01', observed_at: '2026-12-03T08:00:00Z',
-      review_required: true, data_consent_review_required: true,
+      review_required: true, data_consent_review_required: true, form_sha256: 'f'.repeat(64), revision: 1,
+      writable_questions: [1], status: 'NEEDS_ACTION' as const,
       questions: [{ label: 'Work authorization', required: true, category: 'COMPLIANCE', review_required: true,
-        fields: [{ name: 'question_1', kind: 'multi_value_single_select', options: ['Yes', 'No'] }] }],
-    });
+        fields: [{ name: 'question_1', kind: 'multi_value_single_select', options: ['Yes', 'No'] }] },
+      { label: 'Which time zone do you usually work in?', required: true, category: 'CUSTOM', review_required: true,
+        fields: [{ name: 'question_2', kind: 'multi_value_single_select', options: ['Pacific', 'Eastern'] }] }],
+    } satisfies Awaited<ReturnType<typeof api.loadGreenhouseApplicationQuestions>>;
+    const list = vi.spyOn(api, 'loadGreenhouseApplicationQuestions').mockResolvedValue(form);
+    const save = vi.spyOn(api, 'saveGreenhouseQuestion').mockResolvedValue({ ...form, revision: 2, answers: { '1': 'Pacific' } });
     render(<PreparationView jobs={[{ ...mockJobs[0], source_name: 'greenhouse' }]} selectedJobId="job-101" onSelectJob={() => {}} />);
     expect(list).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Load employer questions' }));
     expect(list).toHaveBeenCalledWith('job-101');
     expect(await screen.findByText('Work authorization')).toBeVisible();
     expect(screen.getByText(/data consent terms separately/)).toBeVisible();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Your answer for this posting' }), { target: { value: 'Pacific' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save answer locally' }));
+    expect(await screen.findByText(/Saved for this posting/)).toBeVisible();
+    expect(save).toHaveBeenCalledWith('job-101', { form_sha256: form.form_sha256, revision: 1, index: 1, answer: 'Pacific' });
   });
 
   it('opening handoff for an untracked job never creates an application', async () => {

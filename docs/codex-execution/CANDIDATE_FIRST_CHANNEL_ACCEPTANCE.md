@@ -300,3 +300,11 @@ The draft workbench now verifies the exact configured account through Google Ope
 Hosted Gmail remains **BLOCKED_BY_CREDENTIALS_OR_EXTERNAL_POLICY** pending separate permission for the designated account, verified recipient, exact reviewed packet, one creation and one readback. Contract tests exercise the provider wire format against local fixtures. No mailbox or employer write was performed.
 
 Local verification passed 95 targeted Python tests, the Gmail panel Vitest case, TypeScript, and the production build. The native PostgreSQL wire case was skipped in the targeted Windows run. Alembic remained at `0036_unicode_job_lexemes`.
+
+### Greenhouse public form and local handoff acceptance
+
+Greenhouse's documented public job-detail GET returned a real Senior Software Engineer form on requisition `8211828`. Its optional compliance and demographic groups were null. A multi-select provider name also ended in `[]`. Both forms of metadata had blocked the parser. The parser now accepts those precise shapes, while its review fingerprint also detects changes to option identifiers and consent metadata.
+
+The application rendered 22 questions in an isolated Windows Manual workspace backed by PostgreSQL. Chrome displayed the consent warning, kept legal questions read-only, and restored a locally selected ordinary answer after reload. The response contained two upload fields, two textareas, eight single-select fields, one multi-select and hidden location coordinates. The product used the public metadata endpoint. The checklist leaves attachments, legal answers, consent and final submission to the candidate on the official site. External page DOM fills, submissions and employer receipts were outside this check. [Public Job Board API](https://docs.greenhouse.io/job-board#retrieve-a-job)
+
+The targeted Greenhouse selection passed 26 Python cases. Twenty-one Preparation Vitest cases and the workbench production build passed. The live browser evidence is local under `test-results/acceptance-greenhouse-form-8211828.mjs`.

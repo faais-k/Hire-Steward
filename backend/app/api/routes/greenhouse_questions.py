@@ -94,10 +94,16 @@ def _checkpoint_view(row: GreenhouseQuestionReview, *, stale: bool = False) -> G
     writable = [
         index for index, question in enumerate(form.questions)
         if question.category == "CUSTOM" and len(question.fields) == 1
-        and question.fields[0].kind in {"textarea", "input_text"} and not question.fields[0].options
+        and (
+            (question.fields[0].kind in {"textarea", "input_text"} and not question.fields[0].options)
+            or (question.fields[0].kind == "multi_value_single_select" and question.fields[0].options
+                and len(set(question.fields[0].options)) == len(question.fields[0].options))
+        )
         and not re.search(
             r"\b(?:consent|certify|certification|sponsorship|visa|citizen|disability|veteran|legal|authorization|"
-            r"authorize|agree|accept|arbitration|signature|criminal|demographic|gender|race|ethnicity)\b",
+            r"authorize|agree|agreements?|accept|arbitration|signature|criminal|demographic|gender|race|ethnicity|"
+            r"right to work|eligib\w* to work|authoris\w* to work|authoriz\w* to work|non[- ]?compete|"
+            r"non[- ]?solicitation|confidentiality|terms|recording|policy|privacy|fraud|guidelines)\b",
             question.label, re.IGNORECASE,
         )
     ]
@@ -252,6 +258,9 @@ def save_question_answer(
         raise HTTPException(422, "QUESTION_REQUIRES_MANUAL_HANDOFF")
     answers = dict(row.answers)
     if answer := payload.answer.strip():
+        field = view.questions[payload.index].fields[0]
+        if field.kind == "multi_value_single_select" and answer not in field.options:
+            raise HTTPException(422, "QUESTION_ANSWER_NOT_OFFERED")
         answers[str(payload.index)] = answer
     else:
         answers.pop(str(payload.index), None)

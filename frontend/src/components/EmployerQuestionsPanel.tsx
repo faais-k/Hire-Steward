@@ -50,8 +50,10 @@ export function EmployerQuestionsPanel({ postingId }: { postingId: string }) {
         form_sha256: result.form_sha256, revision: result.revision, index,
         answer: pending[index] ?? result.answers?.[index] ?? '',
       }));
-    } catch {
-      setError('That answer could not be saved. Load the current employer form before resuming review.');
+    } catch (failure) {
+      setError(failure instanceof Error && failure.message.includes('QUESTION_ANSWER_NOT_OFFERED')
+        ? 'Choose one of the employer’s current options.'
+        : 'That answer could not be saved. Load the current employer form before resuming review.');
     } finally {
       setBusy(false);
     }
@@ -74,19 +76,27 @@ export function EmployerQuestionsPanel({ postingId }: { postingId: string }) {
           {result.data_consent_review_required && <p>Review the employer’s data consent terms separately.</p>}
           {result.questions.length === 0 && <p>The employer returned no application questions.</p>}
           <ul>
-            {result.questions.map((question, index) => (
+            {result.questions.map((question, index) => {
+              const editable = result.writable_questions?.includes(index);
+              const choices = editable && question.fields[0]?.kind === 'multi_value_single_select'
+                ? question.fields[0].options : undefined;
+              const id = `${headingId}-${index}`;
+              const value = pending[index] ?? result.answers?.[index] ?? '';
+              const change = (answer: string) => setPending(previous => ({ ...previous, [index]: answer }));
+              return (
               <li key={index} style={{ overflowWrap: 'anywhere' }}>
                 <strong>{question.label}</strong>{question.required ? ' · Required' : ' · Optional'}
                 {question.review_required && ' · Review before sharing'}
-                {question.fields.map(field => field.options.length > 0 && <p key={field.name}>{field.options.join(', ')}</p>)}
-                {result.writable_questions?.includes(index) && (
+                {!choices && question.fields.map(field => field.options.length > 0 && <p key={field.name}>{field.options.join(', ')}</p>)}
+                {editable && (
                   <div>
-                    <label htmlFor={`${headingId}-${index}`}>Your answer for this posting</label>
-                    <textarea
-                      id={`${headingId}-${index}`} className="form-input" maxLength={2000} disabled={busy}
-                      value={pending[index] ?? result.answers?.[index] ?? ''}
-                      onChange={event => setPending(previous => ({ ...previous, [index]: event.target.value }))}
-                    />
+                    <label htmlFor={id}>Your answer for this posting</label>
+                    {choices ? <select id={id} className="form-input" value={value} disabled={busy}
+                      onChange={event => change(event.target.value)}>
+                      <option value="">Select an answer</option>
+                      {choices.map(choice => <option key={choice} value={choice}>{choice}</option>)}
+                    </select> : <textarea id={id} className="form-input" maxLength={2000} disabled={busy}
+                      value={value} onChange={event => change(event.target.value)} />}
                     <button type="button" className="btn-secondary" disabled={busy} onClick={() => void save(index)}>
                       Save answer locally
                     </button>
@@ -94,7 +104,8 @@ export function EmployerQuestionsPanel({ postingId }: { postingId: string }) {
                   </div>
                 )}
               </li>
-            ))}
+              );
+            })}
           </ul>
         </div>
       )}

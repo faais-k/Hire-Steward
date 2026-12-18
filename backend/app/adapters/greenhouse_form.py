@@ -1,5 +1,7 @@
 """Bounded, read-only view of Greenhouse's application-question metadata."""
 
+from hashlib import sha256
+import json
 import re
 from typing import Literal, cast
 
@@ -43,6 +45,7 @@ class GreenhouseForm(BaseModel):
     review_required: bool
     data_consent_review_required: bool
     questions: list[GreenhouseFormQuestion]
+    source_schema_sha256: str | None = None
 
 
 def invalid_greenhouse_form() -> InvalidPostingPayloadError:
@@ -65,9 +68,12 @@ def _plain_text(value: object, maximum: int) -> str:
 
 
 def _field(name: object, field_type: object, options: object) -> GreenhouseFormField:
-    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", name):
-        raise invalid_greenhouse_form()
     kind = cast(FieldKind, field_type) if isinstance(field_type, str) and field_type in _FIELD_KINDS else "unknown"
+    if not isinstance(name, str) or len(name) > 128:
+        raise invalid_greenhouse_form()
+    base = name.removesuffix("[]") if kind == "multi_value_multi_select" else name
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", base):
+        raise invalid_greenhouse_form()
     labels: list[str] = []
     for option in _bounded_list(options, 100):
         if not isinstance(option, dict):
@@ -109,17 +115,21 @@ def _question(raw: object, category: QuestionCategory) -> GreenhouseFormQuestion
 def parse_greenhouse_form(payload: object, expected_job_id: str) -> GreenhouseForm:
     if not isinstance(payload, dict) or type(payload.get("id")) is not int or str(payload["id"]) != expected_job_id:
         raise invalid_greenhouse_form()
-    demographics = payload.get("demographic_questions", {"questions": []})
+    demographics = payload.get("demographic_questions")
+    if demographics is None:
+        demographics = {"questions": []}
     if not isinstance(demographics, dict):
         raise invalid_greenhouse_form()
     groups: tuple[tuple[QuestionCategory, object], ...] = (
         ("CUSTOM", payload.get("questions")),
-        ("LOCATION", payload.get("location_questions", [])),
-        ("COMPLIANCE", payload.get("compliance", [])),
+        ("LOCATION", payload.get("location_questions")),
+        ("COMPLIANCE", payload.get("compliance")),
         ("DEMOGRAPHIC", demographics.get("questions")),
     )
     questions: list[GreenhouseFormQuestion] = []
     for category, raw_questions in groups:
+        if raw_questions is None and category in {"LOCATION", "COMPLIANCE"}:
+            continue
         questions.extend(_question(raw, category) for raw in _bounded_list(raw_questions, _MAX_QUESTIONS - len(questions)))
     notices = _bounded_list(payload.get("data_compliance", []), 20)
     if any(not isinstance(notice, dict) for notice in notices):
@@ -128,4 +138,5 @@ def parse_greenhouse_form(payload: object, expected_job_id: str) -> GreenhouseFo
         review_required=bool(notices) or any(question.review_required for question in questions),
         data_consent_review_required=bool(notices),
         questions=questions,
+        source_schema_sha256=sha256(json.dumps([groups, notices], sort_keys=True, ensure_ascii=True).encode()).hexdigest(),
     )
