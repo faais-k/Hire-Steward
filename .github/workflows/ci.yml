@@ -100,7 +100,7 @@ jobs:
       - name: Run unit, SQLite, and PostgreSQL tests
         env:
           HIRE_STEWARD_TEST_BROWSER_DIAGNOSTICS: "true"
-        run: uv run --locked pytest -q
+        run: uv run --locked pytest -q -rs
 
       - name: Install and verify the frontend
         if: ${{ !cancelled() && steps.frontend_deps.outcome == 'success' }}
@@ -117,6 +117,10 @@ jobs:
       - name: Exercise real loopback employer delivery
         if: ${{ !cancelled() && steps.frontend_deps.outcome == 'success' }}
         run: node --test frontend/tests/browser-executor.node.mjs
+
+      - name: Exercise Chrome extension pairing and form contracts
+        if: ${{ !cancelled() && steps.frontend_deps.outcome == 'success' }}
+        run: node --test frontend/tests/chrome-contact.node.mjs
 
       - name: Exercise browser journeys on a separate CI database
         if: ${{ !cancelled() && steps.frontend_verify.outcome == 'success' }}

@@ -768,3 +768,7 @@ Gmail draft recovery persists provider lookup outcomes, fences duplicate drafts 
 Auto Apply follows the candidate-first channel recommendation at packet approval. A blocked managed inspection appears as a per-job action and still permits opening the approved handoff. Chrome and Gmail handoff choices do not silently trigger a standing ATS delivery. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
 
 The hosted screening contract requires a candidate grant for the current packet and destination. The Handoff can persist separate inspection and submit permissions, revoke them while delivery is queued, and enforce exact form approval at dispatch. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
+
+### 2026-12-18 Candidate channel hosted regression
+
+The published candidate permission checkpoint passed the hosted backend, Vitest, Chromium and authenticated Compose recovery jobs. Added the Chrome extension contract to the hosted workflow and enabled explicit Python skip reasons. Employer and Gmail live acceptance remain gated by authorization. [Candidate channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).

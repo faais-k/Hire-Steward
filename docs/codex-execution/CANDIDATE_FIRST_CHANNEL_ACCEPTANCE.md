@@ -267,3 +267,9 @@ In Handoff, the candidate can grant inspection only, allow release of the review
 Permission updates invalidate previous form review tokens. Revocation still works while a job is queued. The worker checks the current permission before it opens the form and again before releasing a POST. A request already sent still requires outcome reconciliation. No database migration was added.
 
 The final focused route and campaign selection passed five cases. The native PostgreSQL selection passed seven cases, including mounted origin guards and the migration check. Six controlled browser and extension contracts, 126 Vitest tests, the frontend build, TypeScript, Python compilation and the dependency lock passed. The Windows Manual launcher started an isolated empty workspace, migrated it through `0036_unicode_job_lexemes`, started the worker and scheduler, and returned 200 for readiness and the workbench. The test workspace had Auto Apply disabled and no candidates.
+
+## December 18 hosted verification and extension coverage
+
+Both hosted jobs verified checkout `521214f195db9135be91e7e4059ee61edfee4170` before testing. The backend job reported 1,931 passed and 23 skipped. Vitest passed 126 cases, the browser rehearsal passed 14, the controlled loopback browser delivered and verified two cases, and Chromium passed 577 cases. The authenticated Compose job passed all seven recovery cases. A subsequent `pg_ctl status` check confirmed the separate Windows launcher smoke cluster had stopped. [GitHub Actions run 50112901535](https://github.com/faais-k/Hire-Steward/actions/runs/50112901535)
+
+The previously local Chrome extension contract now runs as a dedicated CI step. It covers custom-port pairing, one-use preview, progress replay and origin checks, disconnection, and form drift on a controlled fixture. Python also lists skip reasons in the hosted log. These workflow changes keep the same application source and test selections.
