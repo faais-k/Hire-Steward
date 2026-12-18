@@ -2,7 +2,7 @@
 
 ## Current mounted API inventory
 
-The application exposes 147 mounted OpenAPI operations, comprising 59 GET, 71 POST, eight PATCH, seven PUT and two DELETE. The 88 modifying operations declare `require_local_same_origin`. Sensitive reads such as application site permission and saved form answers use the same guard.
+The application exposes 148 mounted OpenAPI operations, comprising 59 GET, 71 POST, eight PATCH, eight PUT and two DELETE. The 89 modifying operations declare `require_local_same_origin`. Sensitive reads such as application site permission and saved form answers use the same guard.
 
 The checked-in workbench is compiled before serving. A missing build returns HTTP 503 at the workbench entry, leaving health probes available. Worker lifecycle controls return HTTP 503 when the current process has no running worker. The detailed 2026-11-16 listing below is historical.
 
@@ -20,6 +20,8 @@ Mounted contract tests cover the operation inventory and same-origin boundary. S
 | GET, PUT | `/api/v1/integrations/lever/standing` | Reports local grant scope and counters. Enrollment requires the current revision, a configured exact Lever site and explicit disclosure confirmation. |
 | POST | `/api/v1/integrations/lever/standing/{authority_id}/state` | Pauses, resumes or revokes the referenced grant revision. A revoked grant requires fresh enrollment. |
 | GET, PUT | `/api/v1/sources/greenhouse/postings/{posting_id}/question-review` | Reopens a saved read-only form checkpoint and stores a local answer for its exact revision. Unsupported and sensitive questions remain for candidate handoff. |
+| GET | `/api/v1/integrations/browser/plans/{plan_id}/delivery` | Returns browser delivery state and saved unanswered questions for the specified plan. Uses the same-origin guard and `Cache-Control: no-store`. |
+| PUT | `/api/v1/integrations/browser/plans/{plan_id}/question-review` | Saves a local answer only for the exact permission, packet, form fingerprint, channel and review revision. Sensitive questions stay on the employer site. |
 | GET | `/api/v1/profile/documents/{document_id}/versions/{version_id}/preview` | Reopens a saved extraction with provenance coordinates. Returns 404 for a mismatched document or missing version. Unavailable extraction or regenerated text differing from the saved artifact returns 409. The preview uses verified blobs and `Cache-Control: no-store`. |
 
 **Generated:** 2026-11-16

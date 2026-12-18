@@ -211,7 +211,8 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
     assert preview.json()["status"] == "CHROME_PREVIEW" and preview.json()["destination"] == data["url"]
     assert "review_token" not in preview.json()
     progress_path = f"{browser_path}/chrome-progress"
-    progress = {"packet_fingerprint": preview.json()["packet_fingerprint"], "action": "CHROME_REQUIRED_FIELDS"}
+    progress = {"packet_fingerprint": preview.json()["packet_fingerprint"], "action": "CHROME_REQUIRED_FIELDS",
+                "form_sha256": "9" * 64, "question": "What is your preferred schedule?"}
     assert client.post(progress_path, json=progress).status_code == 403
     assert client.post(progress_path, headers=headers, json={**progress, "action": "APPLIED"}).status_code == 422
     assert client.post(progress_path, headers=headers, json={**progress, "packet_fingerprint": "0" * 64}).status_code == 409
@@ -219,13 +220,23 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
         assert client.post(progress_path, headers=headers, json=progress).status_code == 204
     application_path = handoff.removesuffix("/handoff")
     assert client.get(application_path, headers=headers).json()["action_required"] == "CHROME_FORM_REVIEW"
+    endpoint = f"{browser_path}/question-review"
+    payload = {"channel": "CHROME_ASSISTED", "form_sha256": progress["form_sha256"], "revision": 1, "answer": "Weekdays"}
+    assert client.put(endpoint, json=payload).status_code == 403
+    assert client.put(endpoint, headers=headers, json=payload).json()["answer"] == "Weekdays"
+    assert client.put(endpoint, headers=headers, json=payload).json()["detail"] == "BROWSER_QUESTION_REVIEW_CHANGED"
+    [chrome_question] = client.get(f"{browser_path}/delivery", headers=headers).json()["question_reviews"]
+    assert chrome_question["question"] == progress["question"] and chrome_question["answer"] == "Weekdays"
+    assert chrome_question["revision"] == 2
     with factory() as session:
         assert session.scalars(select(DeliveryAttempt)).first() is None
-        assert len(session.scalars(select(AuditEvent).where(AuditEvent.event_type == "CHROME_FORM_INTERVENTION")).all()) == 1
+        event = session.scalars(select(AuditEvent).where(AuditEvent.event_type == "CHROME_FORM_INTERVENTION")).one()
+        assert event.payload_json == {"reason": "CHROME_REQUIRED_FIELDS", "form_sha256": progress["form_sha256"]}
     monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([chrome]))
     assert client.get(handoff).json()["application_route"]["channel"] == "CHROME_ASSISTED"
     monkeypatch.setenv("HIRE_STEWARD_APPLICATION_FORM_PERMISSIONS", json.dumps([managed]))
     assert client.post(progress_path, headers=headers, json=progress).status_code == 403
+    assert client.put(endpoint, headers=headers, json={**payload, "revision": 2}).status_code == 403
     site_path = f"{browser_path}/site-permission"
     if contract == "hosted-screening-v1":
         assert client.get(site_path, headers=headers).json()["destination"] == data["url"]
@@ -243,9 +254,11 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
         assert expired.json()["detail"] == "BROWSER_CANDIDATE_PERMISSION_REQUIRED"
         assert client.put(site_path, headers=headers, json={"action": "INSPECT", "confirm": True}).status_code == 200
 
-    monkeypatch.setattr(browser_dispatch, "_run", lambda _: {
+    blocked_form = {
         "status": "ACTION_NEEDED", "reason": "BROWSER_SCREENING_ANSWER_REQUIRED", "question": "Describe the project scope.",
-    })
+        "form_sha256": "b" * 64,
+    }
+    monkeypatch.setattr(browser_dispatch, "_run", lambda _: blocked_form)
     action = client.post(f"{browser_path}/review", headers=headers)
     assert action.json()["reason"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
     assert action.json()["question"] == "Describe the project scope."
@@ -253,6 +266,17 @@ def test_candidate_first_routes_require_witness_and_revalidate_at_dispatch(contr
     assert saved["action_required"] == "MANAGED_FORM_REVIEW"
     assert saved["form_action_reason"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
     assert saved["status"] == "READY_FOR_REVIEW"
+    managed_answer = {**payload, "channel": "MANAGED_BROWSER", "form_sha256": blocked_form["form_sha256"],
+                      "answer": "Maintained service contracts"}
+    assert client.put(endpoint, headers=headers, json=managed_answer).json()["answer"] == managed_answer["answer"]
+    blocked_form.update(form_sha256="c" * 64, question="Are you subject to a non-compete?")
+    assert client.post(f"{browser_path}/review", headers=headers).status_code == 200
+    question = next(item for item in client.get(f"{browser_path}/delivery", headers=headers).json()["question_reviews"]
+                    if item["channel"] == "MANAGED_BROWSER")
+    assert question["answer"] is None and question["editable"] is False
+    assert client.put(endpoint, headers=headers, json=managed_answer).status_code == 409
+    assert client.put(endpoint, headers=headers, json={**managed_answer, "revision": question["revision"],
+                                                       "form_sha256": question["form_sha256"]}).status_code == 422
 
     def inspect_without_network(packet):
         assert packet.inputs["contract"] == contract
@@ -356,7 +380,8 @@ def test_campaign_form_inspection_is_durable_and_cannot_submit(controlled_lever_
     def preview_only(packet):
         calls.append(packet.target)
         if outcome.endswith("interruption"):
-            return {"status": "ACTION_NEEDED", "reason": "BROWSER_SCREENING_ANSWER_REQUIRED"}
+            return {"status": "ACTION_NEEDED", "reason": "BROWSER_SCREENING_ANSWER_REQUIRED",
+                    "form_sha256": "a" * 64, "question": "Describe a recent project."}
         return {"status": "PREVIEW", "form_sha256": "e" * 64, "disclosure": "Not persisted", "fields": []}
 
     monkeypatch.setattr(browser_dispatch, "_run", preview_only)
@@ -374,6 +399,8 @@ def test_campaign_form_inspection_is_durable_and_cannot_submit(controlled_lever_
         assert validation["state"] == "ACTION_NEEDED" and validation["reason_code"] == "BROWSER_SCREENING_ANSWER_REQUIRED"
         assert validation["packet_sha256"] and validation["application_id"]
         assert client.get(status_path, headers=headers).json()["candidates"][0]["delivery_state"] == "ACTION_NEEDED"
+        [question] = client.get(f"/api/v1/integrations/browser/plans/{plan_id}/delivery", headers=headers).json()["question_reviews"]
+        assert question["question"] == "Describe a recent project." and question["form_sha256"] == "a" * 64
     else:
         assert validation["state"] == "VALIDATED" and validation["reason_code"] == "CANDIDATE_FORM_REVIEW_REQUIRED"
     assert calls == [permission["url"]]
@@ -384,6 +411,16 @@ def test_campaign_form_inspection_is_durable_and_cannot_submit(controlled_lever_
             "reason": validation["reason_code"],
         }
         assert session.scalars(select(DeliveryAttempt)).first() is None
+    if outcome.endswith("interruption"):
+        monkeypatch.setattr(browser_dispatch, "_run", lambda _: {
+            "status": "PREVIEW", "form_sha256": "e" * 64, "disclosure": "Reviewed form", "fields": [],
+        })
+        browser = f"/api/v1/integrations/browser/plans/{plan_id}"
+        assert client.post(f"{browser}/review", headers=headers).json()["status"] == "PREVIEW"
+        assert client.get(f"{browser}/delivery", headers=headers).json()["question_reviews"] == []
+        resumed = client.get(status_path, headers=headers).json()
+        assert resumed["packet_validation"]["state"] == "VALIDATED"
+        assert resumed["candidates"][0]["delivery_state"] is None
 
 
 @pytest.mark.parametrize("outcome", [

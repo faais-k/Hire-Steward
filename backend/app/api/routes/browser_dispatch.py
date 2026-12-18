@@ -8,9 +8,9 @@ from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import get_session, require_local_same_origin
 from backend.app.api.schemas import ExplicitConfirmation, StrictRequest, error_response
-from backend.app.db.models import BackgroundTask, BrowserDispatch
+from backend.app.db.models import BackgroundTask, BrowserDispatch, BrowserQuestionReview as StoredQuestionReview
 from backend.app.services import browser_dispatch as service
-from backend.app.services.form_intervention import ChromeFormAction
+from backend.app.services.form_intervention import ChromeFormAction, FormChannel, current_question, may_save_local_answer
 
 router = APIRouter(prefix="/api/v1/integrations/browser/plans", tags=["Browser submission"])
 
@@ -72,6 +72,24 @@ class ChromeAssistanceRequest(StrictRequest):
 class ChromeFormProgress(StrictRequest):
     packet_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
     action: ChromeFormAction
+    form_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    question: str | None = Field(default=None, min_length=1, max_length=250)
+
+
+class BrowserQuestionReview(BaseModel):
+    channel: FormChannel
+    form_sha256: str
+    question: str
+    answer: str | None
+    revision: int
+    editable: bool
+
+
+class BrowserQuestionAnswer(StrictRequest):
+    channel: FormChannel
+    form_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    revision: int = Field(strict=True, ge=1)
+    answer: str = Field(max_length=2000)
 
 
 class SitePermissionUpdate(StrictRequest):
@@ -108,6 +126,12 @@ class BrowserDelivery(BaseModel):
 class BrowserDeliveryView(BaseModel):
     configured: bool
     delivery: BrowserDelivery | None
+    question_reviews: list[BrowserQuestionReview] = Field(default_factory=list)
+
+
+def _question(review: StoredQuestionReview) -> BrowserQuestionReview:
+    return BrowserQuestionReview(channel=review.channel, form_sha256=review.form_sha256, question=review.question,
+                                 answer=review.answer, revision=review.revision, editable=may_save_local_answer(review.question))
 
 
 def _delivery(session: Session, record: BrowserDispatch, plan_id: str) -> BrowserDelivery:
@@ -173,7 +197,8 @@ def chrome_progress(
     _guard: None = Depends(require_local_same_origin),
 ) -> Response:
     try:
-        service.save_chrome_form_progress(session, plan_id, payload.packet_fingerprint, payload.action)
+        service.save_chrome_form_progress(session, plan_id, payload.packet_fingerprint, payload.action,
+                                          form_sha256=payload.form_sha256, question=payload.question)
     except service.BrowserDispatchError as exc:
         raise HTTPException(status_code=exc.http_status, detail=exc.code) from None
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
@@ -185,7 +210,21 @@ def delivery(plan_id: str, response: Response,
     response.headers["Cache-Control"] = "no-store"
     record = service.find_dispatch(session, plan_id)
     return BrowserDeliveryView(configured=service.configured_target(session) is not None,
-                               delivery=_delivery(session, record, plan_id) if record else None)
+                               delivery=_delivery(session, record, plan_id) if record else None,
+                               question_reviews=[_question(item) for channel in ("MANAGED_BROWSER", "CHROME_ASSISTED")
+                                                 if (item := current_question(session, plan_id, channel)) is not None])
+
+
+@router.put("/{plan_id}/question-review", response_model=BrowserQuestionReview, responses=_ERRORS)
+def save_question_review(plan_id: str, payload: BrowserQuestionAnswer, response: Response,
+                         session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin),
+                         ) -> BrowserQuestionReview:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return _question(service.save_question_answer(session, plan_id, payload.channel, payload.form_sha256,
+                                                      payload.revision, payload.answer))
+    except service.BrowserDispatchError as exc:
+        raise HTTPException(exc.http_status, exc.code) from None
 
 
 @router.get("/{plan_id}/site-permission", response_model=SitePermissionView, responses=_ERRORS)

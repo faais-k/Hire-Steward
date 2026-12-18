@@ -165,7 +165,9 @@ test('reviews both interactive steps, resumes the employer draft, and sends only
     + '<option value="">Choose</option><option value="Python">Python</option></select></label>'
     + '<label>Describe your experience <textarea name="question_experience" required minlength="8"></textarea></label>';
   const screening = { ...input, screening_answers: [] };
-  assert.equal((await executeForm(browser, screening)).reason, 'BROWSER_SCREENING_ANSWER_REQUIRED');
+  const missing = await executeForm(browser, screening);
+  assert.equal(missing.reason, 'BROWSER_SCREENING_ANSWER_REQUIRED');
+  assert.match(missing.form_sha256, /^[a-f0-9]{64}$/);
   assert.equal(records.length, 0);
   const answered = { ...screening, screening_answers: [
     { question: 'Preferred technology', answer: 'Python' },

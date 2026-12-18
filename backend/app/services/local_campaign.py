@@ -30,7 +30,7 @@ from backend.app.services.application_preparation import freeze_submission_packe
 from backend.app.services.audit import record_audit_event
 from backend.app.services.background_worker import enqueue_task
 from backend.app.services.candidate_evidence import facts_with_active_sources
-from backend.app.services.form_intervention import current_form_intervention
+from backend.app.services.form_intervention import current_form_intervention, managed_form_reinspected
 from backend.app.services.job_matching import evaluate_snapshot_match, load_candidate_evidence
 from backend.app.services.preferences import get_minimum_compensation
 from backend.app.services.simulation_service import (
@@ -550,7 +550,7 @@ def validate_candidate_packet(session: Session, candidate_id: str) -> CampaignPa
             return replace(packet, reason_code=reason, packet_sha256=plan.packet_sha256)
     if inspection:
         result = inspection.result_json or {}
-        if result.get("status") != "PREVIEW_READY":
+        if result.get("status") != "PREVIEW_READY" and not managed_form_reinspected(session, plan.id):
             return replace(packet, reason_code=result.get("reason") or "BROWSER_FORM_REVIEW_REQUIRED",
                            packet_sha256=plan.packet_sha256)
         return replace(packet, state="VALIDATED", packet_sha256=plan.packet_sha256, reason_code="CANDIDATE_FORM_REVIEW_REQUIRED")
@@ -585,14 +585,21 @@ def campaign_delivery_states(
     for posting_id, task in tasks_for_postings(session, posting_ids).items():
         if task.status not in {"PENDING", "RUNNING"}:
             states.setdefault(posting_id, "ACTION_NEEDED")
-    inspections = session.execute(select(TrackedApplication.job_posting_id, BackgroundTask.status, BackgroundTask.result_json)
+    inspections = session.execute(select(TrackedApplication.job_posting_id, TrackedApplication.approved_submission_plan_id,
+                                         BackgroundTask.status, BackgroundTask.result_json)
         .join(BackgroundTask, BackgroundTask.idempotency_key == literal(INSPECT_TASK_PREFIX) + TrackedApplication.approved_submission_plan_id)
         .where(TrackedApplication.job_posting_id.in_(posting_ids)))
-    for posting_id, status, result in inspections:
+    for posting_id, plan_id, status, result in inspections:
         if status in {"PENDING", "RUNNING"}:
             states.setdefault(posting_id, "EXECUTING")
-        elif (result or {}).get("status") != "PREVIEW_READY":
+        elif (result or {}).get("status") != "PREVIEW_READY" and not managed_form_reinspected(session, plan_id):
             states.setdefault(posting_id, "ACTION_NEEDED")
+    approved = session.execute(select(TrackedApplication.job_posting_id, TrackedApplication.approved_submission_plan_id)
+        .where(TrackedApplication.job_posting_id.in_(posting_ids), TrackedApplication.approved_submission_plan_id.is_not(None)))
+    for posting_id, plan_id in approved:
+        if posting_id not in states and any(current_form_intervention(session, plan_id, channel)
+                                            for channel in ("MANAGED_BROWSER", "CHROME_ASSISTED")):
+            states[posting_id] = "ACTION_NEEDED"
     for posting_id in session.scalars(select(TrackedApplication.job_posting_id).where(
         TrackedApplication.job_posting_id.in_(posting_ids), TrackedApplication.applied_at.is_not(None),
     )):

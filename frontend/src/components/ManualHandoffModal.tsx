@@ -5,6 +5,7 @@ import { GmailApplicationPanel } from './GmailApplicationPanel';
 import { GmailDraftPanel } from './GmailDraftPanel';
 import { LeverApplicationPanel } from './LeverApplicationPanel';
 import { BrowserApplicationPanel } from './BrowserApplicationPanel';
+import { BrowserQuestionPanel } from './BrowserQuestionPanel';
 import { DeliveryHistory } from './DeliveryHistory';
 import { ApplicationChannel } from './ApplicationChannel';
 import { CandidateExtensionHandoff } from './ControlledExtensionHandoff';
@@ -57,6 +58,7 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [dispatchChannel, setDispatchChannel] = useState<'GMAIL' | 'LEVER' | 'BROWSER'>();
   const [dispatchPending, setDispatchPending] = useState(false);
+  const [questionRefresh, setQuestionRefresh] = useState(0);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
@@ -520,7 +522,8 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
               {!reconciliationOnly && !reconciliation && !confirmSuccess && packet.handoff_plan_id
                 && packet.application_route?.channel === 'CHROME_ASSISTED' &&
                 <CandidateExtensionHandoff key={packet.handoff_plan_id} planId={packet.handoff_plan_id}
-                  onProgressSaved={finishDispatch} disabled={isConfirming || Boolean(dispatchChannel)} />}
+                  onProgressSaved={() => { setQuestionRefresh(value => value + 1); void finishDispatch(); }}
+                  disabled={isConfirming || Boolean(dispatchChannel)} />}
               {dispatchChannel && <p role="status">Close Handoff and refresh the delivery outcome before using another application channel.</p>}
               {!reconciliationOnly && !reconciliation && !delivery?.related_hold && (!expectedPlanId || !confirmSuccess) && gmailPlanId && (!dispatchChannel || dispatchChannel === 'GMAIL') && (
                 <GmailApplicationPanel key={`gmail:${gmailPlanId}`} planId={gmailPlanId}
@@ -547,8 +550,13 @@ export const ManualHandoffModal: React.FC<ManualHandoffModalProps> = ({
                 <BrowserApplicationPanel key={packet.browser_dispatch_plan_id} planId={packet.browser_dispatch_plan_id}
                   controlled={packet.browser_delivery_controlled ?? undefined}
                   disabled={isConfirming} onStarted={() => startDispatch('BROWSER')} onSettled={finishDispatch}
+                  onReviewed={() => setQuestionRefresh(value => value + 1)}
                   onConfirmed={() => { if (!expectedPlanId) onSubmissionConfirmed?.(); }} />
               )}
+              {!reconciliationOnly && !confirmSuccess && packet.handoff_plan_id &&
+                (packet.browser_dispatch_plan_id || packet.application_route?.channel === 'CHROME_ASSISTED') && (
+                  <BrowserQuestionPanel key={packet.handoff_plan_id} planId={packet.handoff_plan_id} refresh={questionRefresh} />
+                )}
             </div>
           )}
 

@@ -24,7 +24,7 @@ export function readLeverContactForm({ destination, candidate, approved } = {}) 
     }).join(' ');
     const legend = field.closest('fieldset')?.querySelector('legend')?.textContent ?? '';
     return (labelled || legend || field.getAttribute('aria-label') || field.getAttribute('placeholder') || field.name || '')
-      .trim().replace(/\s+/g, ' ').slice(0, 160);
+      .trim().replace(/\s+/g, ' ');
   };
   const normalize = (value) => String(value ?? '').normalize('NFKD').toLowerCase()
     .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
@@ -32,7 +32,7 @@ export function readLeverContactForm({ destination, candidate, approved } = {}) 
   const fieldControls = controls.filter((field) => field instanceof HTMLInputElement
     ? !['hidden', 'submit', 'button', 'reset', 'image'].includes(field.type)
     : field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement);
-  if (fieldControls.some((field) => field.name && field.name.length > 128)) return null;
+  if (fieldControls.some((field) => field.name.length > 128 || label(field).length > 250)) return null;
   const schema = JSON.stringify([form.action, form.method, form.enctype, fieldControls.map((field) => [
     field.tagName, field.type ?? 'textarea', field.name, label(field), Boolean(field.required), field.matches(':disabled'),
     Boolean(field.readOnly), visible(field), field.getAttribute('maxlength'), field.getAttribute('pattern'),
@@ -52,7 +52,6 @@ export function readLeverContactForm({ destination, candidate, approved } = {}) 
   const answers = Array.isArray(candidate?.approved_answers) ? candidate.approved_answers : [];
   const proposals = [];
   const used = new Set();
-  const contactNames = new Set(['name', 'email']);
   function addProposal(field, value, kind = 'value', group = [field], displayLabel = label(field)) {
     const fieldName = field.name;
     if (!fieldName || used.has(fieldName) || group.some((item) => item.matches(':disabled') || !visible(item) || item.readOnly)) return;
@@ -110,9 +109,9 @@ export function readLeverContactForm({ destination, candidate, approved } = {}) 
   const attachments = files.map((field) => label(field) || field.name || 'Employer attachment field');
   const proposedNames = new Set(proposals.map((item) => item.name));
   const required = fieldControls.filter((field) => field.required && !field.disabled && visible(field)
-    && !proposedNames.has(field.name) && !contactNames.has(field.name)).map((field) => label(field) || field.name || 'Required field');
+    && !proposedNames.has(field.name)).map((field) => label(field) || field.name || 'Required field');
   const unanswered = fieldControls.filter((field) => !field.disabled && visible(field) && field.type !== 'file'
-    && !proposedNames.has(field.name) && !contactNames.has(field.name) && label(field)).map((field) => label(field));
+    && !proposedNames.has(field.name) && label(field)).map((field) => label(field));
 
   if (!approved) return { schema, proposals, required, unanswered: [...new Set(unanswered)].slice(0, 40), attachments };
   if (approved.schema !== schema || approved.expires <= Date.now() || approved.destination !== destination

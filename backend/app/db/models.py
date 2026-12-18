@@ -1162,6 +1162,18 @@ class GreenhouseQuestionReview(Base):
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class BrowserQuestionReview(Base):
+    __tablename__ = "browser_question_reviews"
+
+    plan_id: Mapped[str] = mapped_column(ForeignKey("submission_plans.id", ondelete="CASCADE"), primary_key=True)
+    channel: Mapped[str] = mapped_column(String(24), primary_key=True)
+    packet_fingerprint: Mapped[str] = mapped_column(String(64))
+    form_sha256: Mapped[str] = mapped_column(String(64))
+    question: Mapped[str] = mapped_column(String(250))
+    answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    revision: Mapped[int] = mapped_column(Integer)
+
+
 class StandingLeverAuthority(Base):
     __tablename__ = "standing_lever_authorities"
     __table_args__ = (

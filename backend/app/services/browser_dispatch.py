@@ -24,7 +24,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from backend.app.db.models import (
-    AuditEvent, BackgroundTask, BrowserDispatch, CandidateProfile, CompensationPreference, EmployerSubscription, GmailDispatch, JobPosting, JobSource,
+    AuditEvent, BackgroundTask, BrowserDispatch, BrowserQuestionReview, CandidateProfile, CompensationPreference, EmployerSubscription, GmailDispatch, JobPosting, JobSource,
     LeverDispatch, SubmissionPlanModel, TrackedApplication,
 )
 from backend.app.domain.application_tracking import SubmissionConfirmRequest
@@ -33,7 +33,7 @@ from backend.app.services.application_tracking import confirm_application_submis
 from backend.app.services.audit import record_audit_event
 from backend.app.services.background_worker import _get_db_wall_clock, _lease_is_current, enqueue_task
 from backend.app.services.browser_process import fence_browser_process
-from backend.app.services.form_intervention import ChromeFormAction, record_form_intervention
+from backend.app.services.form_intervention import ChromeFormAction, current_question, may_save_local_answer, record_form_intervention
 from backend.app.services.job_discovery import get_recent_public_observation
 from backend.app.services.packet_pdf import PacketPdfError, render_packet_pdf
 from backend.app.services.preferences import get_minimum_compensation
@@ -463,7 +463,8 @@ def review(session: Session, plan_id: str) -> dict:
         current_binding = packet.fingerprint if current is None else f"{packet.fingerprint}:{current.approval_sha256}"
         if current_binding != binding or (current is not None and not can_reinspect(current, plan_id)):
             raise BrowserDispatchError("BROWSER_POSTING_ALREADY_CLAIMED")
-        record_form_intervention(session, plan_id, "MANAGED_BROWSER", None if ready else reason)
+        record_form_intervention(session, plan_id, "MANAGED_BROWSER", None if ready else reason,
+                                 packet_fingerprint=packet.fingerprint, form_sha256=form, question=result.get("question"))
         session.commit()
     except SubmissionLedgerError as error:
         session.rollback()
@@ -472,7 +473,6 @@ def review(session: Session, plan_id: str) -> dict:
         response = {"status": "ACTION_NEEDED", "reason": reason}
         question = result.get("question")
         if reason == "BROWSER_SCREENING_ANSWER_REQUIRED" and isinstance(question, str) and 0 < len(question) <= 250 and question.isprintable():
-            # The label is for the current candidate display only. Persist just the reason code.
             response["question"] = question
         if reason in _ASSISTANCE_REASONS and result.get("action_url") == f"{packet.target}?step=assistance":
             response["action_url"] = result["action_url"]
@@ -497,7 +497,7 @@ def _chrome_approved_answers(answers: object, *, include: bool) -> list[dict[str
         if (not isinstance(question, str) or not question.strip() or len(question) > 500
                 or not isinstance(answer, str) or not answer.strip() or len(answer) > 4000
                 or not isinstance(category, str) or category.casefold() not in _CHROME_ANSWER_CATEGORIES
-                or _CHROME_SENSITIVE_QUESTION.search(question)):
+                or _CHROME_SENSITIVE_QUESTION.search(question) or not may_save_local_answer(question)):
             continue
         selected.append({"question": question, "answer": answer, "category": category.casefold()})
         if len(selected) >= 20 or sum(len(row["question"]) + len(row["answer"]) for row in selected) > 12_000:
@@ -547,7 +547,8 @@ def review_chrome_assistance(
     }
 
 
-def save_chrome_form_progress(session: Session, plan_id: str, fingerprint: str, action: ChromeFormAction) -> None:
+def save_chrome_form_progress(session: Session, plan_id: str, fingerprint: str, action: ChromeFormAction, *,
+                              form_sha256: str | None = None, question: str | None = None) -> None:
     """Record a candidate handoff update. A report grants no delivery authority."""
     try:
         lock_submission_workspace(session)
@@ -561,8 +562,28 @@ def save_chrome_form_progress(session: Session, plan_id: str, fingerprint: str, 
     delivery = delivery_history(session, application)
     if delivery.related_hold or any(row.channel != "SIMULATION" and row.state != "PROVEN_NOT_SENT" for row in delivery.attempts):
         raise BrowserDispatchError("SUBMISSION_ALREADY_RESERVED")
-    record_form_intervention(session, plan_id, "CHROME_ASSISTED", action)
+    record_form_intervention(session, plan_id, "CHROME_ASSISTED", action,
+                             packet_fingerprint=packet.fingerprint, form_sha256=form_sha256, question=question)
     session.commit()
+
+
+def save_question_answer(session: Session, plan_id: str, channel: FormChannel, form_sha256: str,
+                         revision: int, answer: str) -> BrowserQuestionReview:
+    try:
+        lock_submission_workspace(session)
+    except SubmissionLedgerError as error:
+        raise BrowserDispatchError(error.code) from None
+    packet = _prepare(session, plan_id, channel=channel)
+    review = current_question(session, plan_id, channel)
+    if (review is None or review.packet_fingerprint != packet.fingerprint
+            or review.form_sha256 != form_sha256 or review.revision != revision):
+        raise BrowserDispatchError("BROWSER_QUESTION_REVIEW_CHANGED")
+    if not may_save_local_answer(review.question) or any(not char.isprintable() and char != "\n" for char in answer):
+        raise BrowserDispatchError("BROWSER_QUESTION_REQUIRES_MANUAL_HANDOFF", 422)
+    review.answer = answer.strip() or None
+    review.revision += 1
+    session.commit()
+    return review
 
 
 def schedule_candidate_inspection(session: Session, plan: SubmissionPlanModel, posting: JobPosting) -> bool:
@@ -599,11 +620,23 @@ def run_candidate_inspection(payload: dict, session: Session) -> dict[str, str]:
     session.rollback()
     # Never supply a send digest or a write permit to the executor for an inspection.
     result = _run(packet)
-    if result.get("status") == "PREVIEW" and _DIGEST.fullmatch(str(result.get("form_sha256", ""))):
-        return {"status": "PREVIEW_READY", "reason": "CANDIDATE_FORM_REVIEW_REQUIRED"}
+    form = result.get("form_sha256")
+    ready = result.get("status") == "PREVIEW" and isinstance(form, str) and _DIGEST.fullmatch(form)
     reason = result.get("reason")
-    return {"status": "ACTION_NEEDED",
-            "reason": reason if isinstance(reason, str) and reason in _REVIEW_AGAIN_REASONS else "BROWSER_FORM_REVIEW_REQUIRED"}
+    if not isinstance(reason, str) or reason not in _REVIEW_AGAIN_REASONS:
+        reason = "BROWSER_FORM_REVIEW_REQUIRED"
+    try:
+        lock_submission_workspace(session)
+        if _prepare(session, plan_id).fingerprint != packet.fingerprint:
+            raise BrowserDispatchError("BROWSER_REVIEW_INVALID_OR_EXPIRED")
+        record_form_intervention(session, plan_id, "MANAGED_BROWSER", None if ready else reason,
+                                 packet_fingerprint=packet.fingerprint, form_sha256=form, question=result.get("question"))
+        session.commit()
+    except (BrowserDispatchError, SubmissionLedgerError) as error:
+        session.rollback()
+        return {"status": "ACTION_NEEDED", "reason": error.code}
+    return ({"status": "PREVIEW_READY", "reason": "CANDIDATE_FORM_REVIEW_REQUIRED"} if ready
+            else {"status": "ACTION_NEEDED", "reason": reason})
 
 
 def _lock_dispatch_policy(session: Session) -> None:

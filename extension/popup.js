@@ -48,8 +48,15 @@ async function currentPreview() {
   return preview?.expires > Date.now() ? preview : null;
 }
 
-async function saveProgress(preview, action) {
-  await chrome.runtime.sendMessage({ type: 'save-form-progress', fingerprint: preview.fingerprint, action });
+async function saveProgress(preview, action, form) {
+  const question = form?.required.find(label => form.unanswered.includes(label));
+  let checkpoint;
+  if (action === 'CHROME_REQUIRED_FIELDS' && question && typeof form.schema === 'string') {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(form.schema));
+    const form_sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    checkpoint = { question, form_sha256 };
+  }
+  await chrome.runtime.sendMessage({ type: 'save-form-progress', fingerprint: preview.fingerprint, action, checkpoint });
 }
 
 async function render() {
@@ -112,7 +119,7 @@ ui.inspect.addEventListener('click', async () => {
       return;
     }
     inspected = { ...result.result, documentId: result.documentId, tabId: tab.id, fingerprint: preview.fingerprint };
-    await saveProgress(preview, inspected.required.length ? 'CHROME_REQUIRED_FIELDS' : 'CHROME_REVIEW_AND_COMPLETE');
+    await saveProgress(preview, inspected.required.length ? 'CHROME_REQUIRED_FIELDS' : 'CHROME_REVIEW_AND_COMPLETE', inspected);
     const contact = document.createElement('p');
     contact.textContent = `Name: ${preview.name} · Email: ${preview.email}`;
     const proposals = document.createElement('p');
@@ -152,8 +159,10 @@ ui.fill.addEventListener('click', async () => {
         target: { tabId: tab.id, documentIds: [checked.documentId] }, func: readLeverContactForm,
         args: [{ destination: preview.destination, approved: { ...taken.preview, schema: checked.schema } }],
       });
-      await saveProgress(preview, !result?.result?.filled ? 'CHROME_FORM_CHANGED'
-        : result.result.required.length || result.result.validation_errors.length ? 'CHROME_REQUIRED_FIELDS' : 'CHROME_REVIEW_AND_COMPLETE');
+      const filledForm = result?.result;
+      const action = !filledForm?.filled ? 'CHROME_FORM_CHANGED'
+        : filledForm.required.length || filledForm.validation_errors.length ? 'CHROME_REQUIRED_FIELDS' : 'CHROME_REVIEW_AND_COMPLETE';
+      await saveProgress(preview, action, filledForm?.filled ? { ...checked, required: filledForm.required } : undefined);
       ui.status.textContent = result.result?.filled
         ? `${result.result.filled_fields.length} supported field(s) filled. ${result.result.validation_errors.length
           ? `Review validation for: ${result.result.validation_errors.join(', ')}. ` : ''}${result.result.required.length

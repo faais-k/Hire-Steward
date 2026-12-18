@@ -31,7 +31,7 @@ async function accept(message, sender) {
     const { formProgress } = await chrome.storage.session.get('formProgress');
     if (formProgress?.origin !== origin || formProgress.expires <= Date.now()
         || formProgress.fingerprint !== message.fingerprint) return { ok: false, reason: 'Inspect the paired employer form first.' };
-    return { ok: true, action: formProgress.action };
+    return { ok: true, action: formProgress.action, ...(formProgress.checkpoint ? { checkpoint: formProgress.checkpoint } : {}) };
   }
   if (!hosted && message?.type !== 'hire-steward-controlled-preview-v1') return { ok: false };
   const { pairing } = await chrome.storage.session.get('pairing');
@@ -100,7 +100,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       if (!binding || binding.expires <= Date.now() || binding.fingerprint !== message.fingerprint
           || !formActions.has(message.action)) return { ok: false };
       const { origin, expires, fingerprint } = binding;
-      await chrome.storage.session.set({ formProgress: { origin, expires, fingerprint, action: message.action } });
+      const question = message.checkpoint?.question;
+      const form_sha256 = message.checkpoint?.form_sha256;
+      const checkpoint = message.action === 'CHROME_REQUIRED_FIELDS' && typeof question === 'string'
+        && question.trim() && question.length <= 250 && !/[\p{Cc}\p{Cf}]/u.test(question)
+        && typeof form_sha256 === 'string' && /^[a-f0-9]{64}$/.test(form_sha256) ? { question, form_sha256 } : undefined;
+      await chrome.storage.session.set({ formProgress: { origin, expires, fingerprint, action: message.action,
+        ...(checkpoint ? { checkpoint } : {}) } });
       return { ok: true };
     }
     if (!preview?.hosted || preview.expires <= Date.now() || preview.fingerprint !== message.fingerprint) return { ok: false };

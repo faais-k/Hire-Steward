@@ -3,12 +3,13 @@ import { api } from '../api/client';
 import type { BrowserDelivery, BrowserReview, BrowserSitePermission } from '../types';
 import { ControlledExtensionHandoff } from './ControlledExtensionHandoff';
 
-export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled, onConfirmed, controlled = true }: {
+export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled, onConfirmed, onReviewed, controlled = true }: {
   planId: string;
   disabled: boolean;
   onStarted: () => void;
   onSettled: () => void;
   onConfirmed: () => void;
+  onReviewed?: () => void;
   controlled?: boolean;
 }) {
   const heading = useId();
@@ -75,6 +76,7 @@ export function BrowserApplicationPanel({ planId, disabled, onStarted, onSettled
           setAttempted(false);
           setDelivery(undefined);
           setReview(freshReview);
+          onReviewed?.();
         }
       } else {
         if (action === 'cancel' && delivery?.task_id) await api.cancelTask(delivery.task_id);

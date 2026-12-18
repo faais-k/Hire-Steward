@@ -820,7 +820,9 @@ export const api = {
     });
   },
 
-  async getBrowserDelivery(planId: string): Promise<{ configured: boolean; delivery: BrowserDelivery | null }> {
+  async getBrowserDelivery(planId: string): Promise<{
+    configured: boolean; delivery: BrowserDelivery | null; question_reviews?: import('../types').BrowserQuestionReview[];
+  }> {
     return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/delivery`, {
       cache: 'no-store', referrerPolicy: 'same-origin',
     });
@@ -838,9 +840,17 @@ export const api = {
     });
   },
 
-  async saveChromeFormProgress(planId: string, fingerprint: string, action: import('../types').ChromeFormAction): Promise<void> {
+  async saveChromeFormProgress(planId: string, fingerprint: string, action: import('../types').ChromeFormAction,
+    checkpoint?: { question: string; form_sha256: string }): Promise<void> {
     return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/chrome-progress`, {
-      method: 'POST', cache: 'no-store', body: JSON.stringify({ packet_fingerprint: fingerprint, action }),
+      method: 'POST', cache: 'no-store', body: JSON.stringify({ packet_fingerprint: fingerprint, action, ...checkpoint }),
+    });
+  },
+
+  async saveBrowserQuestion(planId: string, data: Pick<import('../types').BrowserQuestionReview, 'channel' | 'form_sha256' | 'revision'> &
+    { answer: string }): Promise<import('../types').BrowserQuestionReview> {
+    return request(`/api/v1/integrations/browser/plans/${encodeURIComponent(planId)}/question-review`, {
+      method: 'PUT', cache: 'no-store', body: JSON.stringify(data),
     });
   },
 

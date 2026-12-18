@@ -126,7 +126,7 @@ def assert_operation_access_guards(contract_app):
     }
     assert routes.keys() == contract.keys()
     assert Counter(method for method, _ in contract) == {
-        "GET": 59, "POST": 71, "PATCH": 8, "PUT": 7, "DELETE": 2,
+        "GET": 59, "POST": 71, "PATCH": 8, "PUT": 8, "DELETE": 2,
     }
     assert len({operation["operationId"] for operation in contract.values()}) == len(contract)
 
@@ -199,7 +199,7 @@ def assert_operation_input_validation(contract_app):
                     method, path, parameter["name"],
                 )
                 exercised["query"] += 1
-    assert exercised == {"body": 63, "query": 13}
+    assert exercised == {"body": 64, "query": 13}
 
 
 def test_validation_error_openapi_matches_the_redacted_wire_response(contract_app):
@@ -920,13 +920,15 @@ def exercise_campaign(probe):
     call("POST", standing + "/{authority_id}/state", 404, path_params={"authority_id": ABSENT_ID},
          json={"expected_revision": 1, "state": "REVOKED"}, detail="STANDING_LEVER_NOT_FOUND")
     browser = "/integrations/browser/plans/{plan_id}"
-    assert call("GET", browser + "/delivery", path_params=plan) == {"configured": False, "delivery": None}
+    assert call("GET", browser + "/delivery", path_params=plan) == {"configured": False, "delivery": None, "question_reviews": []}
     assert call("GET", browser + "/site-permission", path_params=plan)["available"] is False
     call("PUT", browser + "/site-permission", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED",
          json={"confirm": True, "action": "INSPECT"})
     call("POST", browser + "/review", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED")
     call("POST", browser + "/chrome-progress", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED",
          json={"packet_fingerprint": "0" * 64, "action": "CHROME_REQUIRED_FIELDS"})
+    call("PUT", browser + "/question-review", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED",
+         json={"channel": "MANAGED_BROWSER", "form_sha256": "0" * 64, "revision": 1, "answer": "Reviewed answer"})
     call("POST", browser + "/send", 403, path_params=plan, detail="BROWSER_SUBMISSION_DISABLED",
          json={"confirm_send": True, "review_token": "1." + "0" * 64 + "." + "0" * 64})
 
@@ -961,6 +963,7 @@ def assert_all_operation_outcomes(contract_app):
         ("POST", "/api/v1/integrations/lever/standing/{authority_id}/state"),
         ("POST", "/api/v1/integrations/browser/plans/{plan_id}/review"),
         ("POST", "/api/v1/integrations/browser/plans/{plan_id}/chrome-progress"),
+        ("PUT", "/api/v1/integrations/browser/plans/{plan_id}/question-review"),
         ("PUT", "/api/v1/integrations/browser/plans/{plan_id}/site-permission"),
         ("POST", "/api/v1/integrations/browser/plans/{plan_id}/send"),
         ("POST", "/api/v1/ai/approve-hosted-draft"),

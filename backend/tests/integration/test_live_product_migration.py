@@ -27,3 +27,5 @@ def test_operating_migration_preserves_existing_enabled_campaign(postgres_databa
         assert state == (True, True, False, 23, 13)
         assert connection.scalar(text("SELECT count(*) FROM standing_lever_authorities")) == 0
         assert connection.scalar(text("SELECT count(*) FROM greenhouse_question_reviews")) == 0
+        assert connection.scalar(text("SELECT count(*) FROM browser_question_reviews")) == 0
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0037_browser_question_reviews"

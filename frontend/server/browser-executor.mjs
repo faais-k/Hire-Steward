@@ -133,6 +133,7 @@ async function inspect(page, input, version, expectedFields) {
       || inspection.action !== input.url || inspection.method !== 'post' || inspection.enctype !== 'multipart/form-data'
       || 'target' in inspection.attributes || 'novalidate' in inspection.attributes || inspection.disclosure.length > 8000
       || inspection.fields.length > 80) return null;
+  const digest = sha256(JSON.stringify(inspection));
   const seen = new Set();
   const usedQuestions = new Set();
   const resolved = { ...expectedFields };
@@ -151,11 +152,11 @@ async function inspect(page, input, version, expectedFields) {
       const question = label.normalize('NFC').replace(/\s+/g, ' ').trim();
       const matches = input.screening_answers.filter((answer) =>
         answer.question.normalize('NFC').replace(/\s+/g, ' ').trim() === question);
-      if (matches.length !== 1 || usedQuestions.has(question)) return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED', question };
+      if (matches.length !== 1 || usedQuestions.has(question)) return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED', question, digest };
       usedQuestions.add(question);
       const value = matches[0].answer;
       if (type === 'select-one' && control.options.filter((option) => option.value === value && !option.disabled).length !== 1) {
-        return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED', question };
+        return { reason: 'BROWSER_SCREENING_ANSWER_REQUIRED', question, digest };
       }
       resolved[name] = { tag, type, value, source: 'Approved screening answer', screening: true };
     }
@@ -168,7 +169,7 @@ async function inspect(page, input, version, expectedFields) {
     seen.add(name);
   }
   if (seen.size !== Object.keys(resolved).length + 1) return null;
-  return { digest: sha256(JSON.stringify(inspection)), disclosure: inspection.disclosure, resolved,
+  return { digest, disclosure: inspection.disclosure, resolved,
     fields: inspection.fields.filter(({ name }) => name).map(({ name, label }) => ({
       name, label, source: resolved[name].source, ...(resolved[name].screening ? { answer: resolved[name].value } : {}),
     })) };
@@ -283,8 +284,8 @@ export async function executeForm(browser, input, authorize = async () => true) 
       if (!await openCoverLetterFields(page)) return { status: 'ACTION_NEEDED', reason: 'BROWSER_FORM_REVIEW_REQUIRED' };
     }
     const form = await inspect(page, input, version, expectedFields);
-    if (form?.reason) return { status: 'ACTION_NEEDED', reason: form.reason, question: form.question };
     const digest = form && (entry ? sha256(JSON.stringify([entry, form.digest])) : form.digest);
+    if (form?.reason) return { status: 'ACTION_NEEDED', reason: form.reason, question: form.question, form_sha256: digest };
     if (!form || (input.form_sha256 && digest !== input.form_sha256)) {
       return { status: 'ACTION_NEEDED', reason: 'BROWSER_FORM_REVIEW_REQUIRED' };
     }

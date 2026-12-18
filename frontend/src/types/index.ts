@@ -593,6 +593,15 @@ export type BrowserReview = { status: 'ACTION_NEEDED'; reason: string; action_ur
 
 export type ChromeFormAction = 'CHROME_REQUIRED_FIELDS' | 'CHROME_FORM_CHANGED' | 'CHROME_REVIEW_AND_COMPLETE';
 
+export interface BrowserQuestionReview {
+  channel: 'MANAGED_BROWSER' | 'CHROME_ASSISTED';
+  form_sha256: string;
+  question: string;
+  answer: string | null;
+  revision: number;
+  editable: boolean;
+}
+
 export interface BrowserSitePermission {
   available: boolean;
   destination: string | null;

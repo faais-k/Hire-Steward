@@ -3,7 +3,7 @@ import { api } from '../api/client';
 import type { BrowserReview, ChromeFormAction, ChromeFormPreview } from '../types';
 
 type Preview = Extract<BrowserReview, { status: 'PREVIEW' }>;
-type ExtensionReply = { ok: boolean; reason?: string; action?: ChromeFormAction };
+type ExtensionReply = { ok: boolean; reason?: string; action?: ChromeFormAction; checkpoint?: { question: string; form_sha256: string } };
 
 function extensionRuntime() {
   return (window as Window & { chrome?: { runtime?: {
@@ -154,7 +154,7 @@ export function CandidateExtensionHandoff({ planId, disabled, onProgressSaved }:
         setMessage(reply.reason ?? 'Inspect the paired employer form first.');
         return;
       }
-      await api.saveChromeFormProgress(planId, paired.fingerprint, reply.action);
+      await api.saveChromeFormProgress(planId, paired.fingerprint, reply.action, reply.checkpoint);
       setMessage('Saved in Applications under Needs Action. Finish and submit on the employer site yourself.');
       onProgressSaved();
     } catch (failure) {
