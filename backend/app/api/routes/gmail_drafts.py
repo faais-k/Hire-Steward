@@ -21,6 +21,7 @@ class DraftConnectionStatus(BaseModel):
     enabled: bool
     state: str
     error: str | None
+    mailbox: str | None = None
 
 
 class DraftAuthorization(BaseModel):
@@ -56,6 +57,7 @@ class CreateDraft(ReviewDraft):
 
 
 class DraftMessage(BaseModel):
+    mailbox: str
     recipient: str
     subject: str
     body: str
@@ -105,11 +107,15 @@ def revoke(response: Response, _guard: None = Depends(require_local_same_origin)
 def review(plan_id: str, payload: ReviewDraft, response: Response,
            session: Session = Depends(get_session), _guard: None = Depends(require_local_same_origin)) -> DraftMessage:
     response.headers["Cache-Control"] = "no-store"
+    _require_enabled()
     try:
-        _, draft = gmail_drafts.review(session, plan_id, payload.recipient)
-    except GmailDispatchError as error:
+        mailbox, scope = connection.draft_binding()
+        _, draft = gmail_drafts.review(session, plan_id, payload.recipient, scope=scope)
+    except (GmailConnectionError, GmailDispatchError) as error:
         raise _error(error) from None
-    return DraftMessage.model_validate(draft, from_attributes=True)
+    return DraftMessage(mailbox=mailbox, recipient=draft.recipient, subject=draft.subject, body=draft.body,
+                        message_sha256=draft.message_sha256, resume_sha256=draft.resume_sha256,
+                        cover_letter_sha256=draft.cover_letter_sha256)
 
 
 @router.post("/plans/{plan_id}/create", response_model=DraftOutcome)

@@ -292,3 +292,11 @@ The managed browser supports the approved two-step HTML contract. A scoped inspe
 Chrome screening-field behavior is contract-tested. The installed-extension smoke exercised the controlled contact form. Live Lever page compatibility needs read-only inspection of an exact permitted posting, followed by a separately approved field disclosure if needed. Attachment selection and final submission remain candidate actions.
 
 Gmail OAuth and a Gmail-hosted draft still require the named approved mailbox, verified recipient and one draft creation plus exact-ID readback described above. Auto Apply can schedule safe work and route an approved packet into inspection or Needs Action. Genuine external submission and receipt recovery remain unverified. The results support candidate-reviewed preparation and handoff. Daily unattended real submissions remain unaccepted.
+
+### Gmail mailbox and exact-content acceptance
+
+The draft workbench now verifies the exact configured account through Google OpenID Connect and shows it alongside the recipient, subject, body and attachment hashes. The review binds that disclosure to the active OAuth grant. The exact-ID readback compares the message and attachment bytes by fingerprint. It saves only the result, distinguishes edited drafts from matches and keeps the hold if the ID disappears. Reconnect older grants to verify the mailbox. [Mailbox decision](../decisions/ADR-0058-verified-gmail-draft-mailbox.md) · [Owner configuration](../gmail-connection.md)
+
+Hosted Gmail remains **BLOCKED_BY_CREDENTIALS_OR_EXTERNAL_POLICY** pending separate permission for the designated account, verified recipient, exact reviewed packet, one creation and one readback. Contract tests exercise the provider wire format against local fixtures. No mailbox or employer write was performed.
+
+Local verification passed 95 targeted Python tests, the Gmail panel Vitest case, TypeScript, and the production build. The native PostgreSQL wire case was skipped in the targeted Windows run. Alembic remained at `0036_unicode_job_lexemes`.

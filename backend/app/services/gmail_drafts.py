@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.message import EmailMessage
+from email.parser import BytesParser
 from hashlib import sha256
 import json
 import os
@@ -34,7 +35,7 @@ class DraftReview:
     mime: bytes
 
 
-DraftCheck = Literal["PRESENT", "NOT_FOUND", "UNKNOWN"]
+DraftCheck = Literal["PRESENT", "CONTENT_MATCHED", "CONTENT_CHANGED", "NOT_FOUND", "UNKNOWN"]
 
 
 def enabled() -> bool:
@@ -47,7 +48,15 @@ def find_draft(session: Session, plan_id: str) -> GmailDraft | None:
     ).where(SubmissionPlanModel.id == plan_id).execution_options(populate_existing=True))
 
 
-def build_draft(recipient: str, title: str, packet_sha256: str, resume: str, cover: str) -> DraftReview:
+def _message_digest(scope: str, packet_sha256: str, recipient: str, subject: str, body: str,
+                    resume_hash: str, cover_hash: str) -> str:
+    return sha256(json.dumps(
+        ["gmail-draft-v2", scope, packet_sha256, recipient, subject, body.splitlines(), resume_hash, cover_hash],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode()).hexdigest()
+
+
+def build_draft(recipient: str, title: str, packet_sha256: str, resume: str, cover: str, *, scope: str) -> DraftReview:
     title = " ".join(title.split())[:160]
     if not title or not title.isprintable() or not cover.strip() or "\x00" in cover:
         raise GmailDispatchError("GMAIL_MATERIAL_INVALID", 422)
@@ -57,10 +66,7 @@ def build_draft(recipient: str, title: str, packet_sha256: str, resume: str, cov
         raise GmailDispatchError("GMAIL_MATERIAL_INVALID", 422) from None
     subject = f"Application for {title}"
     resume_hash, cover_hash = sha256(resume_bytes).hexdigest(), sha256(cover_bytes).hexdigest()
-    review_hash = sha256(json.dumps(
-        ["gmail-draft-v1", packet_sha256, recipient, subject, cover, resume_hash, cover_hash],
-        ensure_ascii=False, separators=(",", ":"),
-    ).encode()).hexdigest()
+    review_hash = _message_digest(scope, packet_sha256, recipient, subject, cover, resume_hash, cover_hash)
     message = EmailMessage(policy=policy.SMTP)
     message["To"] = recipient
     message["Subject"] = subject
@@ -76,19 +82,20 @@ def build_draft(recipient: str, title: str, packet_sha256: str, resume: str, cov
     return DraftReview(recipient, subject, cover, review_hash, resume_hash, cover_hash, mime)
 
 
-def review(session: Session, plan_id: str, recipient: str, *, lock: bool = False) -> tuple[str, DraftReview]:
+def review(session: Session, plan_id: str, recipient: str, *, scope: str, lock: bool = False) -> tuple[str, DraftReview]:
     if not enabled():
         raise GmailDispatchError("GMAIL_DRAFTS_DISABLED", 403)
     recipient = normalize_recipient(recipient)
     plan, posting, title = review_packet_recipient(session, plan_id, recipient, lock=lock)
-    return posting.id, build_draft(recipient, title, plan.packet_sha256, plan.resume_markdown, plan.cover_letter_markdown)
+    return posting.id, build_draft(recipient, title, plan.packet_sha256, plan.resume_markdown, plan.cover_letter_markdown,
+                                   scope=scope)
 
 
 def create(session: Session, connection: GmailConnection, plan_id: str, recipient: str, digest: str) -> GmailDraft:
     if not enabled():
         raise GmailDispatchError("GMAIL_DRAFTS_DISABLED", 403)
     recipient = normalize_recipient(recipient)
-    scope = connection.authority_scope()
+    _, scope = connection.draft_binding()
 
     def existing_for_review() -> GmailDraft | None:
         existing = find_draft(session, plan_id)
@@ -104,7 +111,7 @@ def create(session: Session, connection: GmailConnection, plan_id: str, recipien
         return existing
     # Validate the requested data before refreshing OAuth. Do not reserve a draft
     # attempt when an expired access token cannot be refreshed.
-    _, preview = review(session, plan_id, recipient)
+    _, preview = review(session, plan_id, recipient, scope=scope)
     if preview.message_sha256 != digest:
         raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
     session.rollback()
@@ -113,7 +120,7 @@ def create(session: Session, connection: GmailConnection, plan_id: str, recipien
     lock_submission_workspace(session)
     if existing := existing_for_review():
         return existing
-    posting_id, prepared = review(session, plan_id, recipient, lock=True)
+    posting_id, prepared = review(session, plan_id, recipient, scope=scope, lock=True)
     if prepared.message_sha256 != digest:
         raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
     reference = f"gmail-draft:{uuid4().hex}"
@@ -129,12 +136,12 @@ def create(session: Session, connection: GmailConnection, plan_id: str, recipien
     def authorize() -> None:
         session.expire_all()
         lock_submission_workspace(session)
-        _, current = review(session, plan_id, recipient, lock=True)
+        _, current = review(session, plan_id, recipient, scope=scope, lock=True)
         if current.message_sha256 != digest:
             raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
         deadline = issue_permit(session, reference, reviewed_sha256=digest, seconds=20)
         lock_submission_workspace(session)
-        _, current = review(session, plan_id, recipient, lock=True)
+        _, current = review(session, plan_id, recipient, scope=scope, lock=True)
         if current.message_sha256 != digest or datetime.now(timezone.utc) + timedelta(seconds=10) > deadline:
             raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
 
@@ -177,11 +184,46 @@ def check(session: Session, connection: GmailConnection, plan_id: str) -> DraftC
     if row is None or row.plan_id != plan_id or not row.provider_draft_id:
         raise GmailDispatchError("GMAIL_DRAFT_LOOKUP_UNAVAILABLE")
     attempt_id, draft_id, scope, posting_id = row.attempt_id, row.provider_draft_id, row.connection_sha256, row.posting_id
+    plan = session.get(SubmissionPlanModel, plan_id)
+    if plan is None:
+        raise GmailDispatchError("GMAIL_DRAFT_LOOKUP_UNAVAILABLE")
+    packet_digest, reviewed_digest, recipient = plan.packet_sha256, row.message_sha256, row.recipient
     session.rollback()
-    outcome = connection.check_draft(draft_id, expected_scope=scope)
+    readback = connection.read_draft(draft_id, expected_scope=scope)
+    outcome: DraftCheck = readback if isinstance(readback, str) else _check_content(
+        readback, scope, packet_digest, reviewed_digest, recipient,
+    )
     current = session.get(GmailDraft, posting_id, with_for_update=True, populate_existing=True)
     if current is None or (current.attempt_id, current.provider_draft_id, current.connection_sha256) != (attempt_id, draft_id, scope):
         raise GmailDispatchError("GMAIL_DRAFT_REVIEW_CHANGED")
     record_audit_event(session, "GMAIL_DRAFT_CHECKED", "DELIVERY_ATTEMPT", attempt_id, {"status": outcome})
     session.commit()
     return outcome
+
+
+def _check_content(raw: bytes, scope: str, packet_digest: str, reviewed_digest: str, recipient: str) -> DraftCheck:
+    try:
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        to_headers = message.get_all("To", [])
+        if (len(to_headers) != 1 or to_headers[0].defects
+                or [address.addr_spec for address in to_headers[0].addresses] != [recipient]
+                or any(message.get_all(header) for header in ("Cc", "Bcc", "Resent-To", "Resent-Cc", "Resent-Bcc"))
+                or len(message.get_all("Subject", [])) != 1 or message.get_content_type() != "multipart/mixed"):
+            return "CONTENT_CHANGED"
+        parts = list(message.iter_parts())
+        if len(parts) != 3 or parts[0].get_content_type() != "text/plain" or parts[0].get_content_disposition():
+            return "CONTENT_CHANGED"
+        if any(part.defects for part in (message, *parts)):
+            return "CONTENT_CHANGED"
+        documents = {}
+        for part in parts[1:]:
+            name, contents = part.get_filename(), part.get_payload(decode=True)
+            if (part.get_content_type() != DOCX_MEDIA_TYPE or part.get_content_disposition() != "attachment"
+                    or not isinstance(contents, bytes) or name in documents):
+                return "CONTENT_CHANGED"
+            documents[name] = sha256(contents).hexdigest()
+        actual = _message_digest(scope, packet_digest, recipient, str(message["Subject"]), parts[0].get_content(),
+                                 documents["resume.docx"], documents["cover-letter.docx"])
+        return "CONTENT_MATCHED" if actual == reviewed_digest else "CONTENT_CHANGED"
+    except (ValueError, TypeError, LookupError, RecursionError):
+        return "CONTENT_CHANGED"

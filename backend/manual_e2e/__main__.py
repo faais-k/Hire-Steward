@@ -82,7 +82,7 @@ def scoped_environment(
         })
     if mode == "manual" and enable_gmail_drafts:
         allowed.update(f"HIRE_STEWARD_GMAIL_DRAFT_{suffix}" for suffix in (
-            "CLIENT_ID", "CLIENT_SECRET", "TOKEN_KEY", "TOKEN_DIR",
+            "CLIENT_ID", "CLIENT_SECRET", "TOKEN_KEY", "TOKEN_DIR", "MAILBOX",
         ))
     if mode == "manual" and enable_standing_lever:
         allowed.update(f"HIRE_STEWARD_LEVER_SUBMISSION_{suffix}" for suffix in ("SITE", "KEY", "POSTINGS"))

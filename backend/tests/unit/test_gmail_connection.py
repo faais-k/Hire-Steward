@@ -29,6 +29,8 @@ from backend.app.services.gmail_connection import (
     GmailOAuthSettings,
 )
 
+MAILBOX = "candidate@example.test"
+
 
 def _settings(directory: Path) -> GmailOAuthSettings:
     return GmailOAuthSettings(
@@ -36,6 +38,7 @@ def _settings(directory: Path) -> GmailOAuthSettings:
         client_secret="synthetic-desktop-client",
         encryption_key=Fernet.generate_key(),
         directory=directory,
+        mailbox=MAILBOX,
     )
 
 
@@ -112,8 +115,18 @@ def test_compose_connection_uses_a_separate_store_and_posts_only_to_drafts(tmp_p
         if str(request.url) == GOOGLE_TOKEN_ENDPOINT:
             return httpx.Response(200, json={
                 "access_token": "synthetic-access-response", "refresh_token": "synthetic-refresh-response",
-                "token_type": "Bearer", "scope": gmail_service.GMAIL_COMPOSE_SCOPE, "expires_in": 3600,
+                "token_type": "Bearer", "scope": gmail_service.GMAIL_DRAFT_SCOPES.replace(" email", " https://www.googleapis.com/auth/userinfo.email"),
+                "expires_in": 3600,
             })
+        if str(request.url) == gmail_service.GOOGLE_USERINFO_ENDPOINT:
+            assert request.headers["Authorization"] == "Bearer synthetic-access-response"
+            return httpx.Response(200, json={"email": MAILBOX, "email_verified": True})
+        if request.method == "GET":
+            assert request.url.path.endswith("/drafts/draft-fixture")
+            assert dict(request.url.params) == {"format": "raw", "fields": "id,message(raw)"}
+            return httpx.Response(200, json={"id": "draft-fixture", "message": {"raw": base64.urlsafe_b64encode(
+                b"reviewed MIME fixture",
+            ).decode().rstrip("=")}})
         assert request.method == "POST" and str(request.url) == gmail_service.GMAIL_DRAFT_ENDPOINT
         assert base64.urlsafe_b64decode(json.loads(request.content)["message"]["raw"]) == b"reviewed MIME fixture"
         return httpx.Response(200, json={"id": "draft-fixture", "message": {"id": "different-message-id"}})
@@ -122,7 +135,8 @@ def test_compose_connection_uses_a_separate_store_and_posts_only_to_drafts(tmp_p
     connection = GmailConnection(settings=settings, transport=httpx.MockTransport(provider), draft_only=True)
     url = connection.begin()
     query = parse_qs(urlsplit(url).query)
-    assert query["scope"] == [gmail_service.GMAIL_COMPOSE_SCOPE]
+    assert query["scope"] == [gmail_service.GMAIL_DRAFT_SCOPES]
+    assert query["login_hint"] == [MAILBOX]
     assert _callback(url, state=query["state"][0], code="synthetic-code").status_code == 200
     assert GmailConnection(settings=settings).status()["state"] == "disconnected"
     with pytest.raises(GmailConnectionError, match="GMAIL_SEND_SCOPE_REQUIRED"):
@@ -131,7 +145,26 @@ def test_compose_connection_uses_a_separate_store_and_posts_only_to_drafts(tmp_p
     result = connection.create_prepared_draft(
         b"reviewed MIME fixture", authorize=lambda: scopes.append("authorized"), expected_scope=connection.authority_scope(),
     )
-    assert scopes == ["authorized"] and len(requests) == 2 and result.provider_message_id == "draft-fixture"
+    assert scopes == ["authorized"] and len(requests) == 3 and result.provider_message_id == "draft-fixture"
+    restarted = GmailConnection(settings=settings, transport=httpx.MockTransport(provider), draft_only=True)
+    assert restarted.status()["mailbox"] == MAILBOX
+    assert restarted.read_draft("draft-fixture", expected_scope=connection.authority_scope()) == b"reviewed MIME fixture"
+    assert MAILBOX.encode() not in next(tmp_path.iterdir()).read_bytes()
+
+
+def test_draft_oauth_rejects_a_different_verified_mailbox(tmp_path):
+    def provider(request):
+        if str(request.url) == GOOGLE_TOKEN_ENDPOINT:
+            return httpx.Response(200, json=_authorized_tokens(scope=gmail_service.GMAIL_DRAFT_SCOPES))
+        assert str(request.url) == gmail_service.GOOGLE_USERINFO_ENDPOINT
+        return httpx.Response(200, json={"email": "other@example.test", "email_verified": True})
+
+    connection = GmailConnection(settings=_settings(tmp_path), transport=httpx.MockTransport(provider), draft_only=True)
+    url = connection.begin()
+    state = parse_qs(urlsplit(url).query)["state"][0]
+    assert _callback(url, state=state, code="synthetic-code").status_code == 400
+    assert connection.status()["error"] == "GMAIL_DRAFT_MAILBOX_MISMATCH"
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_gmail_connection_refuses_overbroad_scope_and_provider_denial(tmp_path):
@@ -164,12 +197,14 @@ def test_gmail_connection_refuses_overbroad_scope_and_provider_denial(tmp_path):
 
 def test_draft_oauth_invalid_grant_requires_reconnection_even_after_restart(tmp_path):
     responses = iter([
-        _authorized_tokens(scope=gmail_service.GMAIL_COMPOSE_SCOPE, expires_in=1),
+        _authorized_tokens(scope=gmail_service.GMAIL_DRAFT_SCOPES, expires_in=1),
         {"error": "invalid_grant"},
-        _authorized_tokens(scope=gmail_service.GMAIL_COMPOSE_SCOPE, refresh_token="synthetic-reconnected"),
+        _authorized_tokens(scope=gmail_service.GMAIL_DRAFT_SCOPES, refresh_token="synthetic-reconnected"),
     ])
 
     def provider(request):
+        if str(request.url) == gmail_service.GOOGLE_USERINFO_ENDPOINT:
+            return httpx.Response(200, json={"email": MAILBOX, "email_verified": True})
         assert request.method == "POST" and str(request.url) == GOOGLE_TOKEN_ENDPOINT
         payload = next(responses)
         return httpx.Response(400 if "error" in payload else 200, json=payload)

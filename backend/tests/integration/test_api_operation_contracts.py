@@ -899,7 +899,7 @@ def exercise_campaign(probe):
     call("POST", base + "/send", 403, path_params=plan, detail="GMAIL_SEND_DISABLED",
          json={"recipient": "hiring@example.test", "confirm_send": True, "message_sha256": "0" * 64})
     drafts = "/integrations/gmail/drafts"
-    assert call("GET", drafts + "/status") == {"enabled": False, "state": "disabled", "error": None}
+    assert call("GET", drafts + "/status") == {"enabled": False, "state": "disabled", "error": None, "mailbox": None}
     assert call("GET", drafts + "/plans/{plan_id}", path_params=plan) == {"draft": None}
     call("POST", drafts + "/plans/{plan_id}/check", 403, path_params=plan, detail="GMAIL_DRAFTS_DISABLED")
     for action in ("connect", "revoke"):

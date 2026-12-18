@@ -8,13 +8,14 @@ afterEach(() => vi.restoreAllMocks());
 it('creates the exact approved draft and keeps a disappeared draft in Needs Action', async () => {
   const planId = 'reviewed-plan';
   const recipient = 'applications@example.invalid';
+  const mailbox = 'candidate@example.invalid';
   const resumeHash = 'a'.repeat(64);
   const letterHash = 'b'.repeat(64);
   const digest = 'c'.repeat(64);
-  vi.spyOn(api, 'getGmailDraftConnection').mockResolvedValue({ enabled: true, state: 'connected', error: null });
+  vi.spyOn(api, 'getGmailDraftConnection').mockResolvedValue({ enabled: true, state: 'connected', error: null, mailbox });
   vi.spyOn(api, 'getGmailDraft').mockResolvedValue({ draft: null });
   const review = vi.spyOn(api, 'reviewGmailDraft').mockResolvedValue({
-    recipient, subject: 'Application for Platform Engineer', body: 'Reviewed message',
+    mailbox, recipient, subject: 'Application for Platform Engineer', body: 'Reviewed message',
     resume_sha256: resumeHash, cover_letter_sha256: letterHash, message_sha256: digest,
   });
   const create = vi.spyOn(api, 'createGmailDraft').mockResolvedValue({
@@ -29,11 +30,12 @@ it('creates the exact approved draft and keeps a disappeared draft in Needs Acti
   fireEvent.change(address, { target: { value: recipient } });
   fireEvent.click(screen.getByRole('button', { name: 'Review Gmail draft' }));
   expect(await screen.findByText('Reviewed message')).toBeVisible();
+  expect(screen.getByText(mailbox, { exact: false, selector: 'p:not([role])' })).toBeVisible();
   expect(screen.getByText('Attachments · resume.docx and cover-letter.docx')).toBeVisible();
   expect(review).toHaveBeenCalledWith(planId, recipient);
   const button = screen.getByRole('button', { name: 'Create Gmail draft' });
   expect(button).toBeDisabled();
-  fireEvent.click(screen.getByRole('checkbox', { name: /save this reviewed message/i }));
+  fireEvent.click(screen.getByRole('checkbox', { name: /share this reviewed recipient/i }));
   fireEvent.click(button);
   expect(await screen.findByText(/Needs Action · Draft saved/)).toBeVisible();
   expect(create).toHaveBeenCalledWith(planId, recipient, digest);

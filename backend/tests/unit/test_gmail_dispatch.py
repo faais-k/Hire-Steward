@@ -144,6 +144,7 @@ def test_gmail_draft_is_a_durable_handoff_with_both_exact_attachments(
 
     route = import_module("backend.app.api.routes.gmail_drafts")
     monkeypatch.setenv("HIRE_STEWARD_ENABLE_GMAIL_DRAFTS", "true")
+    monkeypatch.setattr(route.connection, "draft_binding", lambda: ("candidate@example.test", "c" * 64))
     def connection_scope(*, refresh_if_needed=False):
         if refresh_if_needed:
             with prep_client.app.state.session_factory() as session:
@@ -171,20 +172,32 @@ def test_gmail_draft_is_a_durable_handoff_with_both_exact_attachments(
     reviewed = prep_client.post(f"{prefix}/review", headers=headers, json={"recipient": RECIPIENT})
     assert reviewed.status_code == 200, reviewed.text
     review = reviewed.json()
+    assert review["mailbox"] == "candidate@example.test"
     payload = {"recipient": RECIPIENT, "message_sha256": review["message_sha256"], "confirm_create": True}
     refused = prep_client.post(f"{prefix}/create", headers=headers, json={**payload, "message_sha256": "0" * 64})
     assert refused.status_code == 409 and not sent
+    with monkeypatch.context() as changed:
+        changed.setattr(route.connection, "draft_binding", lambda: ("other@example.test", "d" * 64))
+        assert prep_client.post(f"{prefix}/create", headers=headers, json=payload).status_code == 409
+        assert not sent
     created = prep_client.post(f"{prefix}/create", headers=headers, json=payload)
     assert created.status_code == 200, created.text
     assert created.json()["state"] == state
     assert prep_client.get(prefix, headers=headers).json()["draft"] == created.json()
     assert prep_client.post(f"{prefix}/create", headers=headers, json=payload).json() == created.json()
     if outcome == "ACCEPTED":
-        def check_draft(draft_id, *, expected_scope):
-            assert (draft_id, expected_scope) == ("gmail-draft-fixture", "c" * 64)
-            return "NOT_FOUND"
+        changed_attachment = BytesParser(policy=policy.default).parsebytes(sent[0])
+        part = next(changed_attachment.iter_attachments())
+        part.set_payload("ZWRpdGVk")  # Base64 for different document bytes with the original filename.
+        reads = iter((sent[0], changed_attachment.as_bytes(), "NOT_FOUND"))
 
-        monkeypatch.setattr(route.connection, "check_draft", check_draft)
+        def read_draft(draft_id, *, expected_scope):
+            assert (draft_id, expected_scope) == ("gmail-draft-fixture", "c" * 64)
+            return next(reads)
+
+        monkeypatch.setattr(route.connection, "read_draft", read_draft)
+        assert prep_client.post(f"{prefix}/check", headers=headers).json() == {"status": "CONTENT_MATCHED"}
+        assert prep_client.post(f"{prefix}/check", headers=headers).json() == {"status": "CONTENT_CHANGED"}
         assert prep_client.post(f"{prefix}/check", headers=headers).json() == {"status": "NOT_FOUND"}
         saved = prep_client.get(prefix, headers=headers).json()["draft"]
         assert saved["last_check"] == "NOT_FOUND"

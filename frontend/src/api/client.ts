@@ -166,6 +166,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 }
 
 export interface GmailDraftReview {
+  mailbox: string;
   recipient: string;
   subject: string;
   body: string;
@@ -191,13 +192,15 @@ export interface StandingLeverStatus {
   authorities: StandingLeverAuthority[];
 }
 
+type GmailDraftCheck = 'PRESENT' | 'CONTENT_MATCHED' | 'CONTENT_CHANGED' | 'NOT_FOUND' | 'UNKNOWN';
+
 export interface GmailDraftRecord {
   plan_id: string;
   state: string;
   draft_id: string | null;
   error: string | null;
   gmail_url: string | null;
-  last_check?: 'PRESENT' | 'NOT_FOUND' | 'UNKNOWN' | null;
+  last_check?: GmailDraftCheck | null;
 }
 
 export interface EvidenceSource {
@@ -602,7 +605,7 @@ export const api = {
     return request('/api/v1/sources');
   },
 
-  async getGmailDraftConnection(): Promise<{ enabled: boolean; state: string; error: string | null }> {
+  async getGmailDraftConnection(): Promise<{ enabled: boolean; state: string; error: string | null; mailbox: string | null }> {
     return request('/api/v1/integrations/gmail/drafts/status');
   },
 
@@ -648,7 +651,7 @@ export const api = {
     return request(`/api/v1/integrations/gmail/drafts/plans/${encodeURIComponent(planId)}`);
   },
 
-  async checkGmailDraft(planId: string): Promise<{ status: 'PRESENT' | 'NOT_FOUND' | 'UNKNOWN' }> {
+  async checkGmailDraft(planId: string): Promise<{ status: GmailDraftCheck }> {
     return request(`/api/v1/integrations/gmail/drafts/plans/${encodeURIComponent(planId)}/check`, { method: 'POST' });
   },
 

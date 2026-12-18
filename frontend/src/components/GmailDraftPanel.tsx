@@ -4,7 +4,7 @@ import { api, type GmailDraftReview, type GmailDraftRecord } from '../api/client
 export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipient }: {
   planId?: string; onChanged?: () => void; disabled?: boolean; publishedRecipient?: string | null;
 }) {
-  const [connection, setConnection] = useState<{ enabled: boolean; state: string }>();
+  const [connection, setConnection] = useState<Awaited<ReturnType<typeof api.getGmailDraftConnection>>>();
   const [oauth, setOauth] = useState('');
   const [recipient, setRecipient] = useState(publishedRecipient ?? '');
   const [review, setReview] = useState<GmailDraftReview>();
@@ -39,11 +39,13 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
   if (!connection?.enabled && !draft && !error) return planId ? null : <p>Gmail drafts can be enabled in Manual mode with <code>-EnableGmailDrafts</code>.</p>;
   return <section className="section-card" aria-label="Gmail draft handoff">
     <h4>Gmail draft handoff</h4>
-    <p role="status">{connection?.state === 'reauthorization_required' ? 'Google ended the draft authorization. Reconnect the draft account.' :
+    <p role="status">{connection?.state === 'reauthorization_required' ? 'Reconnect the draft account to verify the current mailbox.' :
+      connection?.error === 'GMAIL_DRAFT_MAILBOX_REQUIRED' ? 'Set the exact Gmail draft mailbox in the private launcher configuration.' :
+      connection?.error === 'GMAIL_DRAFT_MAILBOX_MISMATCH' ? 'Google authorized a different mailbox. Restart sign-in and select the configured account.' :
       connection?.state === 'not_configured' ? 'Gmail draft OAuth setup required.' :
-      connected ? 'Gmail draft account connected.' : (connection?.state || 'Checking Gmail connection…').replaceAll('_', ' ')}</p>
+      connected ? `Gmail draft account connected · ${connection.mailbox}` : (connection?.state || 'Checking Gmail connection…').replaceAll('_', ' ')}</p>
     {!planId && <>
-      {connection?.enabled && !connected && connection.state !== 'not_configured' &&
+      {connection?.enabled && !connected && ['disconnected', 'connect_failed', 'reauthorization_required'].includes(connection.state) &&
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => void run(async () => {
           setOauth((await api.connectGmailDrafts()).authorization_url);
           await load();
@@ -51,7 +53,7 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
       {oauth && <a href={oauth} target="_blank" rel="noreferrer">Open Google consent</a>}
       {connection?.enabled && <>
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => void run(load)}>Refresh connection</button>
-        {(connected || connection.state === 'revocation_pending') && <button type="button" className="btn-secondary"
+        {(connected || connection.state === 'revocation_pending' || connection.state === 'reauthorization_required') && <button type="button" className="btn-secondary"
           disabled={busy} onClick={() => void run(async () => { await api.revokeGmailDrafts(); setOauth(''); await load(); })}>
           Revoke draft connection
         </button>}
@@ -70,6 +72,8 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
           setDraft(current => current ? { ...current, last_check: result.status } : undefined);
         })}>Check draft in Gmail</button>}
       {draft.last_check === 'PRESENT' && <p role="status">The last check found this draft in Gmail.</p>}
+      {draft.last_check === 'CONTENT_MATCHED' && <p role="status">Gmail returned the reviewed recipient, subject, message and both attachments.</p>}
+      {draft.last_check === 'CONTENT_CHANGED' && <p role="status">The Gmail draft differs from the reviewed packet. Inspect the draft before sending.</p>}
       {draft.last_check === 'UNKNOWN' && <p role="status">The last check could not verify this draft in Gmail.</p>}
       <a href={draft.gmail_url || 'https://mail.google.com/mail/u/0/#drafts'} target="_blank" rel="noreferrer">Open Gmail Drafts</a>
     </>}
@@ -81,6 +85,7 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
         setReview(await api.reviewGmailDraft(planId, recipient)); setConsent(false);
       })}>Review Gmail draft</button>
       {review && <>
+        <p><strong>Save to Gmail mailbox</strong> {review.mailbox}</p>
         <p><strong>To</strong> {review.recipient}</p>
         <p><strong>Subject</strong> {review.subject}</p>
         <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{review.body}</pre>
@@ -89,7 +94,7 @@ export function GmailDraftPanel({ planId, onChanged, disabled, publishedRecipien
           <li><code>{review.resume_sha256}</code></li><li><code>{review.cover_letter_sha256}</code></li>
         </ul></details>
         <label><input type="checkbox" checked={consent} disabled={busy || disabled} onChange={event => setConsent(event.target.checked)} />
-          {' '}Save this reviewed message and both attachments to my Gmail Drafts folder</label>
+          {' '}Share this reviewed recipient, message and both attachments with Google and save them in this mailbox’s Drafts folder</label>
         <button type="button" className="btn-primary" disabled={busy || disabled || !consent} onClick={() => void run(async () => {
           try {
             setDraft(await api.createGmailDraft(planId, review.recipient, review.message_sha256));
