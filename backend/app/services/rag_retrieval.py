@@ -23,6 +23,7 @@ from backend.app.db.models import CandidateFact, CandidateFactEvidence
 from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.domain.hybrid_search import BM25Ranker
 from backend.app.evaluation.pii_mapper import PIICoordinateMapper
+from backend.app.services.candidate_evidence import facts_with_active_sources
 from backend.app.services.vector_store import (
     PersistentVectorStore,
     VERIFIED_FACT_STATES,
@@ -225,6 +226,10 @@ class CandidateTruthRAG:
         # Filter relevant facts
         relevant_verified_facts: list[CandidateFact] = []
         relevant_unreviewed_facts: list[CandidateFact] = []
+        linked_ids = set(session.scalars(select(CandidateFactEvidence.fact_id).where(
+            CandidateFactEvidence.fact_id.in_([fact.id for fact in all_facts])
+        )))
+        active_ids = facts_with_active_sources(session, list(linked_ids)) if linked_ids else set()
 
         # Keywords in question for lexical checking
         stop_words = {"in", "a", "an", "the", "to", "for", "with", "and", "or", "is", "of", "what", "how", "tell", "me", "about", "your", "my", "do", "you", "have", "experience", "any"}
@@ -233,6 +238,8 @@ class CandidateTruthRAG:
         # Check all facts in DB for relevance
         for fact in all_facts:
             if permitted_fact_ids is not None and fact.id not in permitted_fact_ids:
+                continue
+            if fact.id in linked_ids and fact.id not in active_ids:
                 continue
             val_str = str(fact.value_json).lower()
             val_words = set(re.findall(r"\w+", val_str))

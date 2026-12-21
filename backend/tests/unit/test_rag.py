@@ -10,10 +10,16 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend.tests.evidence_fixtures import seed_legacy_verified_fact
+from backend.tests.evidence_fixtures import attach_text_source, seed_legacy_verified_fact
+from backend.app.adapters.storage import EvidenceStorage
+from backend.app.evidence_config import EvidenceSettings
 from backend.app.db.models import (
+    AuditEvent,
     CandidateDocument,
     CandidateDocumentVersion,
+    CandidateDocumentBlob,
+    CandidateEvidenceStorageReservation,
+    CandidateEvidenceStorageUsage,
     CandidateFact,
     CandidateFactEvidence,
     CandidateProfile,
@@ -50,12 +56,18 @@ def rag_session() -> Session:
         poolclass=StaticPool,
     )
     CandidateDocument.__table__.create(engine)
+    CandidateDocumentBlob.__table__.create(engine)
+    CandidateEvidenceStorageReservation.__table__.create(engine)
+    CandidateEvidenceStorageUsage.__table__.create(engine)
+    AuditEvent.__table__.create(engine)
     CandidateDocumentVersion.__table__.create(engine)
     CandidateFact.__table__.create(engine)
     CandidateFactEvidence.__table__.create(engine)
     CandidateProfile.__table__.create(engine)
     factory = sessionmaker(bind=engine)
     session = factory()
+    session.add(CandidateEvidenceStorageUsage(id=1, committed_bytes=0, reserved_bytes=0, version=1))
+    session.commit()
     yield session
     session.close()
 
@@ -113,7 +125,9 @@ def test_rag_zero_hallucination_on_ungrounded_query(temp_vector_store: Persisten
     assert response.fact_ids == []
 
 
-def test_rag_grounded_query_with_coordinate_provenance(temp_vector_store: PersistentVectorStore, rag_session: Session) -> None:
+def test_rag_grounded_query_with_coordinate_provenance(
+    temp_vector_store: PersistentVectorStore, rag_session: Session, tmp_path: Path,
+) -> None:
     """Verify grounded retrieval returns verified claims and byte-span provenance."""
     # 1. Create verified skill fact
     fact = create_fact(
@@ -123,17 +137,9 @@ def test_rag_grounded_query_with_coordinate_provenance(temp_vector_store: Persis
     )
     seed_legacy_verified_fact(rag_session, fact.id)
 
-    # 2. Attach coordinate provenance
-    ev = CandidateFactEvidence(
-        id="ev_fastapi_1",
-        fact_id=fact.id,
-        document_version_id="doc_ver_123",
-        byte_start=150,
-        byte_end=215,
-        evidence_hash="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        method="PARSED_DOCUMENT",
-    )
-    rag_session.add(ev)
+    # 2. Attach a saved, active source passage.
+    storage = EvidenceStorage(EvidenceSettings(storage_root=tmp_path / "evidence"))
+    ev = attach_text_source(rag_session, storage, fact.id, "Architected high-throughput REST APIs with FastAPI")
     rag_session.commit()
 
     # Sync into vector index
@@ -157,10 +163,10 @@ def test_rag_grounded_query_with_coordinate_provenance(temp_vector_store: Persis
     assert len(response.provenance) == 1
     prov = response.provenance[0]
     assert prov["fact_id"] == fact.id
-    assert prov["document_version_id"] == "doc_ver_123"
-    assert prov["byte_start"] == 150
-    assert prov["byte_end"] == 215
-    assert prov["evidence_hash"] == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert prov["document_version_id"] == ev.document_version_id
+    assert prov["byte_start"] == 0
+    assert prov["byte_end"] == len("Architected high-throughput REST APIs with FastAPI".encode())
+    assert prov["evidence_hash"] == ev.evidence_hash
 
 
 def test_rag_confidential_project_protection(temp_vector_store: PersistentVectorStore, rag_session: Session) -> None:

@@ -23,6 +23,7 @@ from backend.app.domain.job_matching import (
     assess_job_match,
 )
 from backend.app.services.job_search import job_search_document, job_vector_scores
+from backend.app.services.candidate_evidence import list_active_fact_sources
 
 
 class JobMatchingServiceError(Exception):
@@ -57,9 +58,12 @@ def load_candidate_evidence(
         CandidateFactEvidence.fact_id.in_(fact_ids_list)
     )
     evidence_records = list(session.scalars(evidence_query))
+    linked_fact_ids = {record.fact_id for record in evidence_records}
+    active_records = list_active_fact_sources(session, list(linked_fact_ids))
+    active_fact_ids = {record.fact_id for record in active_records}
 
     evidence_by_fact: dict[str, list[ProvenanceReference]] = {f_id: [] for f_id in fact_ids_list}
-    for ev in evidence_records:
+    for ev in active_records:
         evidence_by_fact[ev.fact_id].append(
             ProvenanceReference(
                 provenance_id=ev.id,
@@ -80,7 +84,7 @@ def load_candidate_evidence(
                 fact_type=f.fact_type,
                 value=f.value_json,
                 verification_state=f.verification_state,
-                is_active=True,
+                is_active=f.id not in linked_fact_ids or f.id in active_fact_ids,
                 is_conflicted=is_conflicted,
                 provenance=evidence_by_fact.get(f.id, []),
                 value_hash=f.value_hash,

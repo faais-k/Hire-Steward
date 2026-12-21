@@ -28,6 +28,7 @@ from backend.app.services.candidate_evidence import (
 )
 from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.db.models import CandidateDocumentVersion, CandidateFact
+from backend.app.services.job_matching import load_candidate_evidence
 from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
 
 
@@ -328,11 +329,39 @@ def test_retired_passage_prevents_automatic_reuse_of_a_linked_answer(app_env):
     with factory() as session:
         retire_document(session, document_id)
         session.commit()
+        evidence = next(item for item in load_candidate_evidence(session) if item.fact_id == fact.id)
+        assert evidence.is_active is False
+        assert evidence.provenance == []
 
     after = client.post("/api/v1/ai/answer-question", headers=local_headers(), json={"question": question})
     assert after.status_code == 200, after.text
     assert after.json()["is_pre_approved"] is False
     assert after.json()["answer"] != approved.json()["answer"]
+
+    # Retired source passages must not reappear through retrieval either.
+    assert fact.id not in after.json()["fact_ids"]
+    assert after.json()["source"] != "VERIFIED_EVIDENCE"
+
+
+@pytest.mark.parametrize("question", [
+    "Are you authorized to work in Canada?",
+    "What is your expected salary?",
+    "What is your notice period?",
+])
+def test_candidate_decisions_are_not_inferred_from_profile(app_env, question):
+    client, factory, storage, _ = app_env
+    client.put("/api/v1/profile", headers=local_headers(), json={
+        "headline": "Backend Engineer", "summary": "Built Python services.",
+    })
+    with factory() as session:
+        fact = create_fact(session, "SKILL", {"name": "Python"})
+        attach_text_source(session, storage, fact.id, "Built Python services.")
+        verify_fact(session, fact.id, storage)
+    response = client.post("/api/v1/ai/answer-question", headers=local_headers(), json={"question": question})
+    assert response.status_code == 200
+    assert response.json()["source"] == "NONE"
+    assert response.json()["fact_ids"] == []
+    assert response.json()["is_pre_approved"] is False
 
 
 def test_answer_bank_consent_matches_the_full_question(app_env):

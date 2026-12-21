@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 import os
+import re
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 from sqlalchemy import select
@@ -37,6 +38,7 @@ from backend.app.services import answer_bank as answer_service
 from backend.app.services import candidate_profile as profile_service
 from backend.app.services.ai_service import ai_service
 from backend.app.services.candidate_evidence import facts_with_active_sources
+from backend.app.services.form_intervention import may_save_local_answer
 from backend.app.services.application_preparation import (
     approve_hosted_draft, local_tailoring_error_status, prepare_application_draft, prepare_hosted_application_draft,
 )
@@ -46,6 +48,9 @@ from backend.app.services.user_settings import get_user_settings
 from backend.app.services.vector_store import VectorIndexUnavailable, vector_store, vector_sync_service
 
 router = APIRouter(prefix="/api/v1/ai", tags=["AI Assistant & Usage"])
+_CANDIDATE_DECISION = re.compile(
+    r"\b(?:salary expectation|expected salary|notice period|available to start|authori[sz]ed to work)\b", re.IGNORECASE,
+)
 
 class GenerateDraftRequest(BaseModel):
     job_posting_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
@@ -436,6 +441,16 @@ def answer_application_question(
                 "evidence_gaps": [],
                 "verification_warning": None,
             }
+
+    # These answers come from the applicant or exact consented memory, not related résumé text.
+    if not may_save_local_answer(payload.question) or _CANDIDATE_DECISION.search(payload.question):
+        return {
+            "source": "NONE", "answer_id": None, "question": payload.question, "answer": "",
+            "category": payload.category or "general", "is_pre_approved": False, "fact_ids": [],
+            "confidence": 0.0, "provenance": [],
+            "evidence_gaps": ["This question needs a current answer from the candidate."],
+            "verification_warning": "Enter and review your own answer in the employer's form.",
+        }
 
     # 2. Delegate to Candidate Truth RAG Retrieval Service
     try:

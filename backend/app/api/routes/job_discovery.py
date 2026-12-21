@@ -5,7 +5,7 @@ from decimal import Decimal
 import hashlib
 import os
 import re
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -65,6 +65,9 @@ VALID_SORT_BY = {
 }
 CONFIDENCE_ORDER = {"HIGH": 3, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
 VALID_WORKPLACE_TYPES = {"remote", "hybrid", "onsite"}
+CareerStage = Literal["early", "experienced", "unspecified"]
+_EARLY_TITLE = re.compile(r"\b(intern(?:ship)?|trainee|junior|fresher|new grad(?:uate)?|entry[\s-]+level)\b", re.I)
+_EXPERIENCED_TITLE = re.compile(r"\b(senior|staff|principal|lead|director|manager|mid[\s-]+level)\b", re.I)
 VALID_TIERS = {
     "STRONG_MATCH",
     "PARTIAL_MATCH",
@@ -95,6 +98,16 @@ def _ats_targeting(
         "targeting_status": "FILTERED_OUT" if reason else "ROLE_MATCH",
         "targeting_reason": reason,
     }
+
+
+def _career_stage(title: str, level: str | None) -> CareerStage:
+    """Classify explicit seniority markers for search. This does not set eligibility."""
+    for context in (level or "", title):
+        if _EARLY_TITLE.search(context):
+            return "early"
+        if _EXPERIENCED_TITLE.search(context):
+            return "experienced"
+    return "unspecified"
 
 
 def _fixture_workspace(session: Session) -> bool:
@@ -131,6 +144,8 @@ def _visible_reference(value: str | None) -> str | None:
 def list_job_postings(
     search: str | None = Query(None, max_length=500, description="Search title, employer, location, and requirements"),
     workplace_type: str | None = Query(None, description="Filter by workplace type (remote, hybrid, onsite)"),
+    source_name: str | None = Query(None, max_length=48, pattern=r"^[a-z0-9_-]+$", description="Filter by exact source"),
+    career_stage: CareerStage | None = Query(None, description="Filter by title or listed seniority markers"),
     tier: str | None = Query(None, description="Filter by fit tier (STRONG_MATCH, PARTIAL_MATCH, etc.)"),
     lifecycle_status: str | None = Query(None, description="Filter by lifecycle status (ACTIVE, etc.)"),
     include_filtered: bool = Query(False, description="Include ATS postings outside the configured target roles"),
@@ -172,6 +187,8 @@ def list_job_postings(
     )
     if lifecycle_status:
         postings_query = postings_query.where(JobPosting.lifecycle_status == lifecycle_status.upper())
+    if source_name:
+        postings_query = postings_query.where(EmployerSubscription.source_name == source_name)
     is_postgres = session.get_bind().dialect.name == "postgresql"
     if query and is_postgres:
         candidate_ids = indexed_job_ids(query)
@@ -223,6 +240,11 @@ def list_job_postings(
         snapshot = snapshots_by_posting.get(posting.id)
         if snapshot is None:
             continue
+        stage = _career_stage(snapshot.title, snapshot.level)
+        if career_stage and career_stage != stage:
+            continue
+        if workplace_type and workplace_type.lower() != (snapshot.workplace_type or "").lower():
+            continue
 
         targeting = _ats_targeting(snapshot, settings) if sub.source_name in DISCOVERY_ATS_SOURCES else {}
         if not include_filtered and targeting.get("targeting_status") == "FILTERED_OUT":
@@ -250,11 +272,6 @@ def list_job_postings(
             candidate_evidence=candidate_evidence,
         )
 
-        if workplace_type:
-            wp_val = (snapshot.workplace_type or "").lower()
-            if workplace_type.lower() != wp_val:
-                continue
-
         if tier:
             if assessment.fit_tier.value.upper() != tier.strip().upper():
                 continue
@@ -277,6 +294,7 @@ def list_job_postings(
             "title": snapshot.title,
             "location": snapshot.location,
             "workplace_type": snapshot.workplace_type,
+            "career_stage": stage,
             "published_at": pub_iso,
             "publication_date_status": snapshot.publication_date_status,
             "first_observed_at": posting.first_observed_at.isoformat(),

@@ -1,6 +1,6 @@
 """Wire models for discovered and manually entered job postings."""
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -59,6 +59,7 @@ class Opportunity(ObservedPosting):
     title: str
     location: str | None
     workplace_type: str | None
+    career_stage: Literal["early", "experienced", "unspecified"] = "unspecified"
     published_at: str | None
     publication_date_status: str
     is_reference_url_only: bool
