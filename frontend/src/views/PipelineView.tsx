@@ -158,6 +158,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   candidateMode = false,
 }) => {
   const [filterStage, setFilterStage] = useState<string>('');
+  const [query, setQuery] = useState('');
   const [selection, setSelection] = useState<ApplicationSelection | null>(null);
   const [transitioningId, setTransitioningId] = useState<string | null>(null);
   const [handoffAppId, setHandoffAppId] = useState<string | null>(null);
@@ -165,7 +166,12 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   const selectedDetail = selection?.detail;
   const now = new Date();
 
+  const needsActionCount = applications.filter(app => app.action_required || app.status === 'READY_FOR_REVIEW').length;
   const filteredApps = applications.filter((app) => {
+    if (query.trim()) {
+      const haystack = [app.job_title, app.job?.title, app.employer_name, app.job?.employer_name].filter(Boolean).join(' ');
+      if (!haystack.toLowerCase().includes(query.trim().toLowerCase())) return false;
+    }
     if (filterStage === 'NEEDS_ACTION') return Boolean(app.action_required) || app.status === 'READY_FOR_REVIEW';
     if (filterStage === 'PREPARATION_ACTION') return app.status === 'READY_FOR_REVIEW' || app.status === 'PREPARING';
     if (filterStage && app.status !== filterStage) return false;
@@ -200,9 +206,11 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
         <div className="section-header">
           <div>
             <h2 className="section-title">Application Pipeline</h2>
-            <div className="state-desc">Track and control your application lifecycle with strict, auditable state transitions.</div>
+            <div className="state-desc">Review prepared packets, follow up on applications, and reconcile delivery outcomes.</div>
           </div>
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <div className="desk-filters">
+            <input type="search" className="form-input" aria-label="Search applications" placeholder="Search title or employer"
+              value={query} onChange={event => setQuery(event.target.value)} />
             <select
               className="form-input"
               style={{ width: 'auto', padding: '6px 12px' }}
@@ -211,7 +219,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
               aria-label="Filter applications by stage"
             >
               <option value="">All Stages ({applications.length})</option>
-              {candidateMode && <option value="NEEDS_ACTION">Needs Action</option>}
+              {candidateMode && <option value="NEEDS_ACTION">Needs Action ({needsActionCount})</option>}
               {candidateMode && <option value="PREPARATION_ACTION">Needs preparation or review</option>}
               {STAGES.map((s) => (
                 <option key={s} value={s}>

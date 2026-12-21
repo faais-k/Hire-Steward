@@ -20,6 +20,9 @@ export interface JobPosting {
   url: string | null;
   observed_at: string;
   source_name?: string;
+  career_stage?: 'early' | 'experienced' | 'unspecified';
+  targeting_status?: string;
+  targeting_reason?: string | null;
   match_tier?: string;
   match_score?: number;
   match_explanation?: {

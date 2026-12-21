@@ -239,8 +239,13 @@ export function AutopilotView({ active, candidateMode = false, onOpenPreparation
 
   return (
     <main className="view-container" id="autopilot-view">
-      <section className="section-card" aria-labelledby="autopilot-heading">
-        <h1 className="section-title" id="autopilot-heading">Autopilot</h1>
+      <section className="section-card campaign-control" aria-labelledby="autopilot-heading">
+        <div className="section-header">
+          <h1 className="section-title" id="autopilot-heading">{candidateMode ? 'Auto Apply' : 'Autopilot'}</h1>
+          {campaign && <span className="campaign-state" role="status">
+            {campaign.paused ? 'Paused' : campaign.enabled ? 'Preparation enabled' : 'Stopped'}
+          </span>}
+        </div>
         <p className="state-desc">Match saved opportunities, check policy and prepare local drafts for review. You choose and confirm how to submit an approved application.</p>
         {campaign?.automatic_packet_freeze && <p>Eligible new applications can arrive with a frozen packet ready for your review.</p>}
         {error && <p role="alert">{error}</p>}
@@ -285,7 +290,7 @@ export function AutopilotView({ active, candidateMode = false, onOpenPreparation
         )}
       </section>
 
-      {campaign && <section className="section-card" aria-labelledby="campaign-results-heading">
+      {campaign && <section className="section-card campaign-results" aria-labelledby="campaign-results-heading">
         <h2 className="section-title" id="campaign-results-heading">Recent opportunities</h2>
         {campaign.candidates.length === 0 ? <p>No opportunities have been processed.</p> : (
           <ul>

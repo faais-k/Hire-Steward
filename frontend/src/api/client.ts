@@ -238,13 +238,18 @@ export const api = {
     return request(`/api/v1/evidence/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
   // Jobs
-  async getJobs(params?: { search?: string; workplace?: string; tier?: string; sort?: string; includeFiltered?: boolean; signal?: AbortSignal }): Promise<{ items: JobPosting[]; total: number; demo_fixtures_available?: boolean }> {
+  async getJobs(params?: { search?: string; workplace?: string; tier?: string; sort?: string; includeFiltered?: boolean;
+    source?: string; careerStage?: string; activeOnly?: boolean; offset?: number; signal?: AbortSignal }): Promise<{ items: JobPosting[]; total: number; demo_fixtures_available?: boolean }> {
     const q = new URLSearchParams();
     if (params?.search) q.append('search', params.search);
     if (params?.workplace) q.append('workplace_type', params.workplace === 'on_site' ? 'onsite' : params.workplace);
     if (params?.tier) q.append('tier', params.tier);
     if (params?.sort) q.append('sort_by', params.sort);
     if (params?.includeFiltered) q.append('include_filtered', 'true');
+    if (params?.source) q.append('source_name', params.source);
+    if (params?.careerStage) q.append('career_stage', params.careerStage);
+    if (params?.activeOnly) q.append('lifecycle_status', 'ACTIVE');
+    if (params?.offset) q.append('offset', String(params.offset));
     const qs = q.toString();
     const response = await request<{ items: JobListItem[]; total: number; demo_fixtures_available?: boolean }>(
       `/api/v1/jobs${qs ? `?${qs}` : ''}`, { signal: params?.signal },

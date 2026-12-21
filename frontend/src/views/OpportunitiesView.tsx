@@ -40,10 +40,14 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
 }) => {
   const [selectedTier, setSelectedTier] = useState<string>('all');
   const [workplaceFilter, setWorkplaceFilter] = useState<string>('');
+  const [sourceFilter, setSourceFilter] = useState('');
+  const [careerStage, setCareerStage] = useState('');
+  const [targetOnly, setTargetOnly] = useState(false);
+  const [page, setPage] = useState({ key: '', index: 0 });
   const [sortBy, setSortBy] = useState('');
   const [activeTab, setActiveTab] = useState<'assessment' | 'requirements' | 'description'>('assessment');
   const [isTracking, setIsTracking] = useState(false);
-  const [searchResult, setSearchResult] = useState<{ key: string; items: JobPosting[]; error?: boolean }>();
+  const [searchResult, setSearchResult] = useState<{ key: string; items: JobPosting[]; total: number; error?: boolean }>();
   const [jobDetail, setJobDetail] = useState<{ id: string; detail?: JobDetail }>();
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const backButton = useRef<HTMLButtonElement>(null);
@@ -52,33 +56,39 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
 
   const query = searchQuery.trim();
   const sortOrder = sortBy || (query ? 'relevance' : 'observed_desc');
-  const searchKey = JSON.stringify([query, workplaceFilter, selectedTier, sortBy]);
+  const filterKey = JSON.stringify([query, workplaceFilter, selectedTier, sortBy, sourceFilter, careerStage, targetOnly]);
+  const pageIndex = page.key === filterKey ? page.index : 0;
+  const searchKey = JSON.stringify([filterKey, pageIndex]);
   const currentSearch = searchResult?.key === searchKey ? searchResult : undefined;
-  const serverResults = Boolean(query || candidateMode && sortBy);
+  const serverResults = Boolean(query || candidateMode);
 
   useEffect(() => {
     if (!serverResults) return;
     const controller = new AbortController();
     const timeout = window.setTimeout(async () => {
       try {
-        const { items } = await api.getJobs({
+        const { items, total } = await api.getJobs({
           search: query,
           workplace: workplaceFilter,
           tier: fitTiers[selectedTier],
           sort: sortBy,
-          includeFiltered: candidateMode,
+          includeFiltered: candidateMode && !targetOnly,
+          source: sourceFilter,
+          careerStage,
+          activeOnly: candidateMode,
+          offset: candidateMode ? pageIndex * 50 : undefined,
           signal: controller.signal,
         });
-        if (!controller.signal.aborted) setSearchResult({ key: searchKey, items });
+        if (!controller.signal.aborted) setSearchResult({ key: searchKey, items, total });
       } catch {
-        if (!controller.signal.aborted) setSearchResult({ key: searchKey, items: [], error: true });
+        if (!controller.signal.aborted) setSearchResult({ key: searchKey, items: [], total: 0, error: true });
       }
     }, 150);
     return () => {
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, [query, workplaceFilter, selectedTier, sortBy, searchKey, jobs, candidateMode, serverResults]);
+  }, [query, workplaceFilter, selectedTier, sortBy, searchKey, jobs, candidateMode, serverResults, targetOnly, sourceFilter, careerStage, pageIndex]);
 
   const trackedJobIds = useMemo(() => {
     return new Set(trackedApplications.map((a) => a.job_posting_id));
@@ -181,7 +191,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
         {finder}
         <div className="jobs-pane-header">
           <div className="jobs-count">
-            <span id="total-visible" className="num">{filteredJobs.length}</span> opportunities
+            <span id="total-visible" className="num">{currentSearch?.total ?? filteredJobs.length}</span> opportunities
           </div>
           <div className="tier-pills" role="group" aria-label="Filter by match tier">
             <button
@@ -236,7 +246,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               Insufficient evidence
             </button>}
           </div>
-          <div className="jobs-filters-bar" style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '8px' }}>
+          <div className="jobs-filters-bar desk-filters">
             <select
               id="workplace-filter"
               className="form-input"
@@ -250,6 +260,24 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
               <option value="hybrid">Hybrid</option>
               <option value="on_site">On-Site</option>
             </select>
+            {candidateMode && <>
+              <select className="form-input" aria-label="Filter by source" value={sourceFilter}
+                onChange={event => setSourceFilter(event.target.value)}>
+                <option value="">All sources</option>
+                <option value="greenhouse">Greenhouse</option>
+                <option value="ashby">Ashby</option>
+                <option value="lever">Lever</option>
+                <option value="manual_intake">Pasted postings</option>
+              </select>
+              <select className="form-input" aria-label="Filter by career stage" value={careerStage}
+                onChange={event => setCareerStage(event.target.value)}>
+                <option value="">All career stages</option>
+                <option value="early">Early-career titles</option>
+                <option value="experienced">Experienced titles</option>
+                <option value="unspecified">Level unspecified</option>
+              </select>
+              <label><input type="checkbox" checked={targetOnly} onChange={event => setTargetOnly(event.target.checked)} /> Target roles only</label>
+            </>}
             <select
               id="sort-select"
               className="form-input"
@@ -273,9 +301,9 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
         </div>
 
         <div id="jobs-container" className="jobs-list" role="listbox" aria-label="Select an opportunity to review">
-          {query && !currentSearch ? (
+          {serverResults && !currentSearch ? (
             <div className="state-box" role="status">Searching opportunities…</div>
-          ) : currentSearch?.error && query ? (
+          ) : currentSearch?.error ? (
             <div className="state-box" role="alert">Search is unavailable. Try changing your query or filters.</div>
           ) : filteredJobs.length === 0 ? (
             <div className="state-box">
@@ -313,8 +341,9 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
                   </div>
 
                   <div className="job-meta">
-                    {job.location && <span>📍 {job.location}</span>}
-                    {job.workplace_type && <span>🏢 {job.workplace_type}</span>}
+                    {job.location && <span>{job.location}</span>}
+                    {job.workplace_type && <span>{job.workplace_type.replaceAll('_', ' ')}</span>}
+                    {candidateMode && job.targeting_status === 'FILTERED_OUT' && <span>Outside saved roles</span>}
                     {isTracked && <span className="badge badge-success">Tracked</span>}
                   </div>
                 </div>
@@ -322,6 +351,13 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
             })
           )}
         </div>
+        {candidateMode && currentSearch && currentSearch.total > 50 && <div className="desk-filters jobs-pagination" aria-label="Results pages">
+          <button type="button" className="btn-secondary" disabled={pageIndex === 0}
+            onClick={() => setPage({ key: filterKey, index: pageIndex - 1 })}>Previous</button>
+          <span>{pageIndex * 50 + 1}–{Math.min((pageIndex + 1) * 50, currentSearch.total)} of {currentSearch.total}</span>
+          <button type="button" className="btn-secondary" disabled={(pageIndex + 1) * 50 >= currentSearch.total}
+            onClick={() => setPage({ key: filterKey, index: pageIndex + 1 })}>Next</button>
+        </div>}
       </section>
 
       <section className="detail-pane" id="detail-pane" aria-label="Opportunity details and match explanation">
@@ -346,9 +382,11 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
                 <h2 className="detail-title">{selectedJob.title}</h2>
                 <div className="detail-company">{selectedJob.employer_name}</div>
                 <div className="detail-meta">
-                  {selectedJob.location && <span>📍 {selectedJob.location}</span>}
-                  {selectedJob.workplace_type && <span>🏢 {selectedJob.workplace_type}</span>}
-                  {candidateMode && selectedJob.source_name && <span>Source {selectedJob.source_name.replaceAll('_', ' ')}</span>}
+                  {selectedJob.location && <span>{selectedJob.location}</span>}
+                  {selectedJob.workplace_type && <span>{selectedJob.workplace_type.replaceAll('_', ' ')}</span>}
+                  {candidateMode && selectedJob.source_name && <span>Source: {selectedJob.source_name.replaceAll('_', ' ')}</span>}
+                  {candidateMode && currentDetail?.detail?.snapshot.level && <span>{currentDetail.detail.snapshot.level}</span>}
+                  {candidateMode && selectedJob.targeting_status === 'FILTERED_OUT' && <span>Outside saved role policy</span>}
                   {candidateMode && selectedJob.observed_at && <time dateTime={selectedJob.observed_at}>Observed {new Date(selectedJob.observed_at).toLocaleDateString()}</time>}
                   {postingUrl && /^https?:\/\//i.test(postingUrl) && (
                     <a href={postingUrl} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--jp-primary)' }}>
@@ -358,7 +396,7 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
                 </div>
               </div>
 
-              <div className="detail-header-actions" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px' }}>
+              <div className="detail-header-actions">
                 {selectedJob.match_score !== undefined && (
                   <span className="badge match-score-badge" style={{ fontSize: '14px', padding: '6px 12px' }}>
                     {Math.round(selectedJob.match_score * 100)}% {candidateMode ? 'Compatibility' : 'Match'}

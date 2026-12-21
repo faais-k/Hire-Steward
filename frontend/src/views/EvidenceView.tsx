@@ -15,12 +15,14 @@ interface EvidenceViewProps {
 }
 
 function factText(fact: CandidateFact): string {
-  const value = fact.value.text ?? fact.value.name;
+  const value = fact.value.text ?? fact.value.name ?? fact.value.title ?? fact.value.role ?? fact.value.degree;
   return typeof value === 'string' && value.trim() ? value : JSON.stringify(fact.value);
 }
 
 export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated, active = false }) => {
   const [facts, setFacts] = useState<CandidateFact[]>([]);
+  const [factQuery, setFactQuery] = useState('');
+  const [factState, setFactState] = useState('');
   const [documents, setDocuments] = useState<EvidenceDocument[]>([]);
   const [documentsLoading, setDocumentsLoading] = useState(true);
   const [knowledgeBusy, setKnowledgeBusy] = useState(false);
@@ -41,6 +43,8 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated, acti
   const [busy, setBusy] = useState<string | null>(null);
   const activeVersion = versions.find((item) => item.document_version_id === selectedVersion);
   const original = activeVersion ?? preview;
+  const visibleFacts = facts.filter(fact => (!factState || fact.verification_state === factState)
+    && (!factQuery.trim() || JSON.stringify(fact.value).toLowerCase().includes(factQuery.trim().toLowerCase())));
 
   const downloadKnowledge = async () => {
     setKnowledgeBusy(true);
@@ -281,6 +285,20 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated, acti
         {!loading && !listError && <p className="evidence-fact-counts">
           {facts.filter((fact) => fact.verification_state === 'USER_VERIFIED').length} verified by you · {facts.filter((fact) => fact.verification_state === 'UNREVIEWED').length} awaiting review · {facts.length} total
         </p>}
+        {facts.length > 0 && <div className="desk-filters">
+          <input className="form-input" aria-label="Search candidate facts" type="search" placeholder="Search candidate facts"
+            value={factQuery} onChange={event => setFactQuery(event.target.value)} />
+          <select className="form-input" aria-label="Filter candidate facts by status" value={factState}
+            onChange={event => setFactState(event.target.value)}>
+            <option value="">All review statuses</option>
+            <option value="UNREVIEWED">Awaiting review</option>
+            <option value="USER_VERIFIED">Verified</option>
+            <option value="DOCUMENT_SUPPORTED">Document supported</option>
+            <option value="CONFLICTED">Conflicted</option>
+            <option value="REJECTED">Rejected</option>
+            <option value="SUPERSEDED">Superseded</option>
+          </select>
+        </div>}
 
         {actionError && <p role="alert">{actionError}</p>}
         {listError ? <p role="alert">{listError}</p> : loading ? <p role="status">Loading facts…</p> : facts.length === 0 ? (
@@ -288,7 +306,7 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated, acti
             <div className="state-title">No candidate facts yet</div>
             <div className="state-desc">Review a document and add a source passage to get started.</div>
           </div>
-        ) : (
+        ) : visibleFacts.length === 0 ? <p className="state-box" role="status">No facts match these filters.</p> : (
           <div className="table-scroll" role="region" aria-label="Candidate facts" tabIndex={0}>
           <table className="data-table evidence-fact-table">
             <thead>
@@ -300,13 +318,14 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({ onFactsUpdated, acti
               </tr>
             </thead>
             <tbody>
-              {facts.map((f) => (
+              {visibleFacts.map((f) => (
                 <tr key={f.fact_id} style={{ borderBottom: '1px solid var(--jp-border)' }}>
                   <td style={{ padding: '10px 12px', fontWeight: 600, fontSize: '13px' }}>
                     {f.fact_type}
                   </td>
                   <td style={{ padding: '10px 12px', fontSize: '13px' }}>
                     <div className="evidence-fact-value">{factText(f)}</div>
+                    {typeof f.value.description === 'string' && <p className="state-desc">{f.value.description}</p>}
                     <button type="button" className="btn-secondary" disabled={busy !== null} onClick={() => updateFact(f.fact_id, 'sources')}>View sources</button>
                     {sources[f.fact_id]?.map((source) => <div key={source.provenance_id}>
                       <p>Document version {source.document_version_id}, bytes {source.byte_start}–{source.byte_end}</p>

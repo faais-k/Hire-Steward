@@ -268,7 +268,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
         </div>}
         {!loadedProfile && !loadError && <p role="status">Loading profile…</p>}
         {loadedProfile && <form id="candidate-profile-form" onSubmit={handleSubmit}>
-          <div className="form-section-title">Identity &amp; Summary</div>
+          <nav aria-label="Profile sections" className="desk-section-links">
+            <a href="#profile-section-identity">Identity</a>
+            <a href="#profile-section-contact">Contact</a>
+            <a href="#profile-section-experience">Experience</a>
+            <a href="#profile-section-education">Education</a>
+            <a href="#profile-section-projects">Projects</a>
+            <a href="#profile-section-certifications">Certifications</a>
+            <a href="#profile-section-skills">Skills</a>
+          </nav>
+          <div className="form-section-title" id="profile-section-identity">Identity &amp; Summary</div>
           <div className="profile-field-grid">
             <div className="form-group" style={{ flex: 1 }}>
               <label htmlFor="prof-name" className="form-label">Full Name *</label>
@@ -304,7 +313,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
             />
           </div>
 
-          <div className="form-section-title">Contact &amp; Links</div>
+          <div className="form-section-title" id="profile-section-contact">Contact &amp; Links</div>
           <div className="profile-field-grid">
             <div className="form-group">
               <label htmlFor="prof-email" className="form-label">Email</label>
@@ -374,7 +383,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
 
           {/* Employment History */}
           <div className="form-section-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '24px' }}>
-            <div className="form-section-title" style={{ margin: 0 }}>Employment History</div>
+            <div className="form-section-title" id="profile-section-experience" style={{ margin: 0 }}>Employment History</div>
             <button
               type="button"
               id="prof-add-exp-btn"
@@ -451,7 +460,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
 
           {/* Education */}
           <div className="form-section-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '20px' }}>
-            <div className="form-section-title" style={{ margin: 0 }}>Education</div>
+            <div className="form-section-title" id="profile-section-education" style={{ margin: 0 }}>Education</div>
             <button
               type="button"
               id="prof-add-edu-btn"
@@ -519,7 +528,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
 
           {/* Projects */}
           <div className="form-section-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '20px' }}>
-            <div className="form-section-title" style={{ margin: 0 }}>Projects</div>
+            <div className="form-section-title" id="profile-section-projects" style={{ margin: 0 }}>Projects</div>
             <button
               type="button"
               id="prof-add-proj-btn"
@@ -580,7 +589,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
 
           {/* Certifications */}
           <div className="form-section-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '20px' }}>
-            <div className="form-section-title" style={{ margin: 0 }}>Certifications</div>
+            <div className="form-section-title" id="profile-section-certifications" style={{ margin: 0 }}>Certifications</div>
             <button
               type="button"
               id="prof-add-cert-btn"
@@ -631,7 +640,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onProfileUpdated }) =>
           </div>
 
           {/* Skills & Languages */}
-          <div className="form-section-title" style={{ marginTop: '20px' }}>Skills &amp; Languages</div>
+          <div className="form-section-title" id="profile-section-skills" style={{ marginTop: '20px' }}>Skills &amp; Languages</div>
           <div className="form-group">
             <label htmlFor="prof-skills" className="form-label">Technical &amp; Domain Skills (comma-separated)</label>
             <input

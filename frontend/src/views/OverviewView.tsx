@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { ActivityEvent, AiStatus, SystemStatus } from '../types';
+import type { ActivityEvent, AiStatus, CampaignStatus, JobPosting, SystemStatus, TrackedApplication, UserSettings } from '../types';
 import { ActivityItem } from '../components/ActivityItem';
 
 interface OverviewViewProps {
@@ -11,6 +11,9 @@ interface OverviewViewProps {
   factsCount: number;
   verifiedFactsCount: number;
   profileScore: number;
+  candidateMode?: boolean;
+  jobs?: JobPosting[];
+  applications?: TrackedApplication[];
   setup?: React.ReactNode;
 }
 
@@ -22,6 +25,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   factsCount,
   verifiedFactsCount,
   profileScore,
+  candidateMode = false,
+  jobs = [],
+  applications = [],
   setup,
 }) => {
   const [activities, setActivities] = useState<ActivityEvent[]>([]);
@@ -29,6 +35,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [activityUnavailable, setActivityUnavailable] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>();
   const [system, setSystem] = useState<SystemStatus | null>();
+  const [campaign, setCampaign] = useState<CampaignStatus | null>();
+  const [settings, setSettings] = useState<UserSettings | null>();
 
   const loadActivities = async () => {
     setLoading(true);
@@ -57,11 +65,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     void loadAiStatus();
     setSystem(undefined);
     api.getSystemStatus().then(setSystem).catch(() => setSystem(null));
+    if (candidateMode) {
+      api.getCampaign().then(setCampaign).catch(() => setCampaign(null));
+      api.getSettings().then(setSettings).catch(() => setSettings(null));
+    }
   };
 
   useEffect(() => {
     if (active) refresh();
-  }, [active]);
+  }, [active, candidateMode]);
 
   const remaining = aiStatus?.remaining_budget_usd;
   const cap = aiStatus?.budget_cap_usd;
@@ -70,10 +82,28 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const budgetText = typeof remaining === 'number' && Number.isFinite(remaining)
     ? `$${remaining.toFixed(2)}`
     : budgetLoading ? 'Loading budget…' : 'Budget unavailable';
+  const needsAction = applications.filter(application => application.action_required || application.status === 'READY_FOR_REVIEW').length;
+  const recordedApplications = applications.filter(application => application.applied_at).length;
+  const suggestedJobs = jobs.filter(job => job.match_tier === 'STRONG_MATCH').slice(0, 4);
+  const agentState = campaign ? campaign.paused ? 'Paused' : campaign.enabled ? 'Preparation enabled' : 'Stopped'
+    : campaign === null ? 'Unavailable' : 'Checking…';
 
   return (
     <main className="view-container" id="overview-view">
-      {setup}
+      {candidateMode && <section className="workspace-brief" aria-labelledby="workspace-brief-heading">
+        <div className="workspace-brief-heading">
+          <div><h2 id="workspace-brief-heading">Your application desk</h2>
+            <p>Review promising roles, prepare grounded materials and handle pending decisions.</p></div>
+          <button type="button" className="btn-primary" onClick={() => onNavigate('opportunities')}>Find Jobs</button>
+        </div>
+        <dl className="workspace-brief-metrics">
+          <div><dt>Job agent</dt><dd>{agentState}</dd></div>
+          <div><dt>Needs action</dt><dd>{needsAction}</dd></div>
+          <div><dt>Recorded applications</dt><dd>{recordedApplications}</dd></div>
+          <div><dt>Daily limit</dt><dd>{settings ? settings.daily_application_cap ?? 'Unset' : '—'}</dd></div>
+        </dl>
+      </section>}
+      {profileScore < 100 || !verifiedFactsCount ? setup : undefined}
       <div className="dashboard-kpi-grid">
         <div className="kpi-card">
           <span className="kpi-label">Saved postings</span>
@@ -137,6 +167,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           <button type="button" className="btn-secondary" onClick={() => onNavigate('system')}>Open system health</button>
         </section>
       </div>
+
+      {candidateMode && <section className="section-card" aria-labelledby="overview-matches">
+        <div className="section-header"><h2 className="section-title" id="overview-matches">Strong matches</h2>
+          <button className="btn-secondary" type="button" onClick={() => onNavigate('opportunities')}>Explore jobs</button></div>
+        {suggestedJobs.length ? <ul className="onboarding-steps">
+          {suggestedJobs.map(job => <li key={job.id}><div><strong>{job.title}</strong><span>{job.employer_name}</span></div>
+            <span>{job.location ?? 'Location unspecified'}</span></li>)}
+        </ul> : <p className="state-desc">No strong matches among the loaded postings. Check your sources and match filters in Find Jobs.</p>}
+      </section>}
 
       <div className="section-card">
         <div className="section-header">

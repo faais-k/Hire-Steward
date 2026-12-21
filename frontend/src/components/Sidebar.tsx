@@ -62,7 +62,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         <nav className="sidebar-nav">
-          <div className="sidebar-section-title">Core Workflow</div>
           <button
             type="button"
             className={`nav-item ${currentView === 'overview' ? 'active' : ''}`}
@@ -77,9 +76,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <rect x="2" y="9" width="5" height="5" rx="1" strokeWidth="1.5" />
               <rect x="9" y="9" width="5" height="5" rx="1" strokeWidth="1.5" />
             </svg>
-            <span>{candidateMode ? 'Home' : 'Overview'}</span>
+            <span>Overview</span>
           </button>
 
+          <div className="sidebar-section-title">Career workflow</div>
           <button
             type="button"
             className={`nav-item ${currentView === 'opportunities' ? 'active' : ''}`}
@@ -94,6 +94,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </svg>
             <span>{candidateMode ? 'Find Jobs' : 'Opportunities'}</span>
             <span className="nav-count num" id="sidebar-count">{opportunitiesCount}</span>
+          </button>
+
+          <button type="button" className={`nav-item ${currentView === 'autopilot' ? 'active' : ''}`}
+            id="nav-autopilot-btn" data-view="autopilot" aria-current={currentView === 'autopilot' ? 'page' : undefined}
+            onClick={() => onSelectView('autopilot')}>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" width="16" height="16" aria-hidden="true">
+              <path d="M2.5 4h11M2.5 8h8M2.5 12h5m4-1 1.5 1.5 2.5-3" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span>{candidateMode ? 'Auto Apply' : 'Autopilot'}</span>
           </button>
 
           <button
@@ -129,15 +138,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>{candidateMode ? 'Manual Tools' : 'Preparation'}</span>
           </button>
 
-          <button type="button" className={`nav-item ${currentView === 'autopilot' ? 'active' : ''}`}
-            id="nav-autopilot-btn" data-view="autopilot" aria-current={currentView === 'autopilot' ? 'page' : undefined}
-            onClick={() => onSelectView('autopilot')}>
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" width="16" height="16" aria-hidden="true">
-              <path d="M2.5 4h11M2.5 8h8M2.5 12h5m4-1 1.5 1.5 2.5-3" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            <span>{candidateMode ? 'My Job Agent' : 'Autopilot'}</span>
-          </button>
-
           <button
             type="button"
             className={`nav-item ${currentView === 'interview' ? 'active' : ''}`}
@@ -153,7 +153,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>Interview Prep</span>
           </button>
 
-          <div className="sidebar-section-title">Candidate Profile</div>
+          <div className="sidebar-section-title">Candidate knowledge</div>
           <button
             type="button"
             className={`nav-item ${currentView === 'profile' ? 'active' : ''}`}
@@ -182,7 +182,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <path d="M3 3h10v10H3z" strokeWidth="1.5" />
               <path d="M6 7l2 2 3-4" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-            <span>Evidence Library</span>
+            <span>{candidateMode ? 'Evidence' : 'Evidence Library'}</span>
             <span className="nav-count num" id="candidate-facts-count">{evidenceCount}</span>
           </button>
 
@@ -204,6 +204,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="nav-count num" id="answers-count">{answersCount}</span>
           </button>
 
+          <div className="sidebar-section-title">Workspace</div>
           <button
             type="button"
             className={`nav-item ${currentView === 'settings' ? 'active' : ''}`}
@@ -216,8 +217,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <circle cx="8" cy="8" r="2.5" strokeWidth="1.5" />
               <path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
-            <span>Settings &amp; Policy</span>
+            <span>{candidateMode ? 'Settings' : 'Settings & Policy'}</span>
           </button>
+
           <details className="candidate-tools" open={!candidateMode || ['sources', 'ai', 'portability', 'activity', 'system'].includes(currentView)}>
             <summary className="sidebar-section-title">{candidateMode ? 'Advanced Tools' : 'Management & Tools'}</summary>
           <button

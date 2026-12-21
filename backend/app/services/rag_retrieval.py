@@ -23,7 +23,7 @@ from backend.app.db.models import CandidateFact, CandidateFactEvidence
 from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.domain.hybrid_search import BM25Ranker
 from backend.app.evaluation.pii_mapper import PIICoordinateMapper
-from backend.app.services.candidate_evidence import facts_with_active_sources
+from backend.app.services.candidate_evidence import facts_with_active_sources, list_active_fact_sources
 from backend.app.services.vector_store import (
     PersistentVectorStore,
     VERIFIED_FACT_STATES,
@@ -147,9 +147,7 @@ def mask_confidential_and_pii(
 
 
 def _load_provenance(session: Session, fact_ids: list[str]) -> list[dict[str, Any]]:
-    records = session.scalars(
-        select(CandidateFactEvidence).where(CandidateFactEvidence.fact_id.in_(fact_ids))
-    )
+    records = list_active_fact_sources(session, fact_ids)
     return [
         {
             "fact_id": record.fact_id,

@@ -242,6 +242,13 @@ export const SettingsView: React.FC<{ active?: boolean }> = ({ active = false })
           </div>
         </div>
 
+        <nav aria-label="Settings sections" className="desk-section-links">
+          <a href="#settings-section-roles">Target roles</a>
+          <a href="#settings-section-location">Location and sponsorship</a>
+          <a href="#settings-section-policy">Limits and compensation</a>
+          <a href="#settings-section-ai">AI and automation</a>
+          <a href="#settings-section-delivery">Delivery connections</a>
+        </nav>
         {feedback && (
           <div
             role={feedback.type === 'error' ? 'alert' : 'status'}
@@ -265,7 +272,7 @@ export const SettingsView: React.FC<{ active?: boolean }> = ({ active = false })
         {initialStateHash && <form onSubmit={handleSubmit} style={{ marginTop: '20px' }}>
           {/* SECTION 1: Target Role Taxonomy */}
           <div style={{ marginBottom: '24px', borderBottom: '1px solid var(--color-border, #e2e8f0)', paddingBottom: '20px' }}>
-            <h3 style={{ fontSize: '15px', fontWeight: 600, marginBottom: '8px' }}>1. Target Role Taxonomy</h3>
+            <h3 id="settings-section-roles" style={{ fontSize: '15px', fontWeight: 600, marginBottom: '8px' }}>Target Role Taxonomy</h3>
             <p style={{ fontSize: '12px', color: 'var(--color-text-secondary, #64748b)', margin: '0 0 12px 0' }}>
               Define the AI and engineering roles you are targeting. Excluded roles (ML Engineer, Data Scientist) are filtered unless broadened roles are explicitly enabled.
             </p>
@@ -362,7 +369,7 @@ export const SettingsView: React.FC<{ active?: boolean }> = ({ active = false })
 
           {/* SECTION 2: Geographic Scope & Workplace Arrangements */}
           <div style={{ marginBottom: '24px', borderBottom: '1px solid var(--color-border, #e2e8f0)', paddingBottom: '20px' }}>
-            <h3 style={{ fontSize: '15px', fontWeight: 600, marginBottom: '8px' }}>2. Geographic Scope &amp; Workplace Types</h3>
+            <h3 id="settings-section-location" style={{ fontSize: '15px', fontWeight: 600, marginBottom: '8px' }}>Geographic Scope &amp; Workplace Types</h3>
 
             {/* Location Tags */}
             <div style={{ marginBottom: '16px' }}>
@@ -465,7 +472,7 @@ export const SettingsView: React.FC<{ active?: boolean }> = ({ active = false })
 
           {/* SECTION 3: Compensation & Submission Caps */}
           <div style={{ marginBottom: '24px', borderBottom: '1px solid var(--color-border, #e2e8f0)', paddingBottom: '20px' }}>
-            <h3 style={{ fontSize: '15px', fontWeight: 600, marginBottom: '8px' }}>3. Compensation &amp; Safeguards</h3>
+            <h3 id="settings-section-policy" style={{ fontSize: '15px', fontWeight: 600, marginBottom: '8px' }}>Compensation &amp; Safeguards</h3>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: '16px' }}>
               {/* Cooldown Days */}
@@ -544,7 +551,7 @@ export const SettingsView: React.FC<{ active?: boolean }> = ({ active = false })
 
           {/* SECTION 4: AI Provider & Automation Mode */}
           <div style={{ marginBottom: '24px' }}>
-            <h3 style={{ fontSize: '15px', fontWeight: 600, marginBottom: '8px' }}>4. AI Provider &amp; Automation Controls</h3>
+            <h3 id="settings-section-ai" style={{ fontSize: '15px', fontWeight: 600, marginBottom: '8px' }}>AI Provider &amp; Automation Controls</h3>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: '16px' }}>
               {/* AI Provider Mode */}
@@ -645,10 +652,12 @@ export const SettingsView: React.FC<{ active?: boolean }> = ({ active = false })
             )}
           </div>
         </form>}
-        <DeliveryConnections />
-        <StandingLeverPanel />
-        <GmailDraftPanel />
-        {active && <GmailConnectionPanel active />}
+        <div id="settings-section-delivery">
+          <DeliveryConnections />
+          <StandingLeverPanel />
+          <GmailDraftPanel />
+          {active && <GmailConnectionPanel active />}
+        </div>
       </div>
     </main>
   );

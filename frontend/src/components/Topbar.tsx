@@ -1,4 +1,5 @@
 import React from 'react';
+import type { ThemePreference } from './useTheme';
 
 interface TopbarProps {
   pageTitle: string;
@@ -9,6 +10,8 @@ interface TopbarProps {
   onSeedFixtures?: () => void;
   onOpenAddJobModal: () => void;
   isSeeding: boolean;
+  theme: ThemePreference;
+  onChangeTheme: (theme: ThemePreference) => void;
 }
 
 export const Topbar: React.FC<TopbarProps> = ({
@@ -20,6 +23,8 @@ export const Topbar: React.FC<TopbarProps> = ({
   onSeedFixtures,
   onOpenAddJobModal,
   isSeeding,
+  theme,
+  onChangeTheme,
 }) => {
   return (
     <header className="topbar">
@@ -65,6 +70,14 @@ export const Topbar: React.FC<TopbarProps> = ({
       </div>
 
       <div className="filter-group">
+        <label className="theme-picker">
+          <span className="visually-hidden">Appearance</span>
+          <select className="form-input" value={theme} onChange={event => onChangeTheme(event.target.value as ThemePreference)}>
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
         {onSeedFixtures && <button
           type="button"
           id="seed-btn"

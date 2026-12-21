@@ -3,6 +3,7 @@ import { api } from './api/client';
 import type { CampaignDraft, CandidateProfile, JobPosting, SystemStatus, TrackedApplication } from './types';
 import { Sidebar } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
+import { useTheme } from './components/useTheme';
 import { AddJobModal } from './components/AddJobModal';
 import { CandidateSetup } from './components/CandidateSetup';
 import { FindPublicJobs } from './components/FindPublicJobs';
@@ -25,8 +26,8 @@ import { InterviewView } from './views/InterviewView';
 import { AutopilotView } from './views/AutopilotView';
 
 const candidateTitles: Record<string, string> = {
-  overview: 'Home', opportunities: 'Find Jobs', autopilot: 'My Job Agent', pipeline: 'Applications', profile: 'My Profile',
-  preparation: 'Manual Tools',
+  overview: 'Overview', opportunities: 'Find Jobs', autopilot: 'Auto Apply', pipeline: 'Applications', profile: 'My Profile',
+  evidence: 'Knowledge & Evidence', settings: 'Settings', preparation: 'Manual Tools',
 };
 
 const pageTitles: Record<string, string> = {
@@ -61,6 +62,7 @@ function WorkspaceView({ active, children, split = false }: React.PropsWithChild
 }
 
 export const App: React.FC = () => {
+  const [theme, setTheme] = useTheme();
   const [currentView, setCurrentView] = useState<string>('overview');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isAddJobOpen, setIsAddJobOpen] = useState(false);
@@ -294,6 +296,8 @@ export const App: React.FC = () => {
           onSeedFixtures={demoAvailable ? handleSeedFixtures : undefined}
           onOpenAddJobModal={() => setIsAddJobOpen(true)}
           isSeeding={isSeeding}
+          theme={theme}
+          onChangeTheme={setTheme}
         />
 
         {/* View 1: Overview Dashboard */}
@@ -306,6 +310,9 @@ export const App: React.FC = () => {
             factsCount={factsCount}
             verifiedFactsCount={verifiedFactsCount}
             profileScore={profileScore}
+            jobs={jobs}
+            applications={trackedApplications}
+            candidateMode={candidateMode}
             setup={candidateMode ? <CandidateSetup profile={candidateProfile} verifiedFacts={verifiedFactsCount}
               onNavigate={setCurrentView} /> : undefined}
           />

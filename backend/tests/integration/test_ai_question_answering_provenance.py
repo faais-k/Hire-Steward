@@ -364,6 +364,23 @@ def test_candidate_decisions_are_not_inferred_from_profile(app_env, question):
     assert response.json()["is_pre_approved"] is False
 
 
+def test_retrieval_cites_only_current_source_versions(app_env):
+    client, factory, storage, _ = app_env
+    with factory() as session:
+        fact = create_fact(session, "SKILL", {"name": "Python"})
+        old = attach_text_source(session, storage, fact.id, "Built a Python service.")
+        current = attach_text_source(session, storage, fact.id, "Built and maintained a Python service.")
+        verify_fact(session, fact.id, storage)
+        old_document = session.get(CandidateDocumentVersion, old.document_version_id).document_id
+        retire_document(session, old_document)
+        session.commit()
+    response = client.post("/api/v1/ai/answer-question", headers=local_headers(),
+                           json={"question": "What Python experience do you have?"})
+    assert response.status_code == 200
+    assert response.json()["source"] == "VERIFIED_EVIDENCE"
+    assert [item["document_version_id"] for item in response.json()["provenance"]] == [current.document_version_id]
+
+
 def test_answer_bank_consent_matches_the_full_question(app_env):
     client, factory, _, _ = app_env
     with factory() as session:
