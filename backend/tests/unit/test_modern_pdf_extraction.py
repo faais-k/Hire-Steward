@@ -5,6 +5,7 @@ from reportlab.lib.pdfencrypt import StandardEncryption
 from reportlab.pdfgen.canvas import Canvas
 
 from backend.app.services.document_parser import DocumentParserError, MAX_DOCUMENT_SIZE_BYTES, parse_document_file
+from backend.app.services import pdf_extraction_worker
 
 
 def generate_pdf(*, pages=2, blank=False, encrypted=False):
@@ -65,3 +66,12 @@ def test_modern_pdf_rejects_oversized_input_before_extraction():
     with pytest.raises(DocumentParserError) as failure:
         extract(b'%PDF-' + b' ' * MAX_DOCUMENT_SIZE_BYTES)
     assert failure.value.code == 'FILE_TOO_LARGE'
+
+
+def test_pdf_worker_returns_structured_output_and_rejects_empty_pages():
+    result = pdf_extraction_worker.extract(generate_pdf(pages=1))
+    assert result["page_count"] == 1
+    assert [block["page"] for block in result["blocks"]] == [1, 1]
+    assert result["blocks"][0]["text"].startswith("Café portfolio")
+    with pytest.raises(pdf_extraction_worker.ExtractionRejected, match="OCR_REQUIRED"):
+        pdf_extraction_worker.extract(generate_pdf(pages=1, blank=True))
