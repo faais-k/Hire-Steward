@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from ipaddress import ip_address
+from ipaddress import IPv6Address, ip_address
 import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -200,49 +200,11 @@ class PublicationDateStatus(StrEnum):
 
 
 def validate_safe_https_url(url: object, field_name: str) -> str | None:
-    """Validate that a URL is a secure, well-formed HTTPS URL."""
-    if url is None:
-        return None
-    if not isinstance(url, str):
-        raise InvalidPostingPayloadError(
-            f"{field_name} must be a string", "INVALID_URL_TYPE"
-        )
-    stripped = url.strip()
-    if not stripped:
-        return None
-
-    if any(ord(c) <= 32 or ord(c) == 127 for c in stripped):
-        raise InvalidPostingPayloadError(
-            f"{field_name} must not contain whitespace or control characters",
-            "INVALID_URL_CHARACTERS",
-        )
-    if any(c in {"<", ">", '"', "'"} for c in stripped):
-        raise InvalidPostingPayloadError(
-            f"{field_name} contains invalid characters", "INVALID_URL_CHARACTERS"
-        )
-
+    """Validate a public HTTPS link received from an ATS adapter."""
     try:
-        parts = urlsplit(stripped)
-    except ValueError as exc:
-        raise InvalidPostingPayloadError(
-            f"{field_name} is malformed", "MALFORMED_URL"
-        ) from exc
-
-    if parts.scheme != "https":
-        raise InvalidPostingPayloadError(
-            f"{field_name} must use the https scheme, got '{parts.scheme}'",
-            "INSECURE_URL_SCHEME",
-        )
-    if not parts.netloc or not parts.hostname:
-        raise InvalidPostingPayloadError(
-            f"{field_name} must have a valid hostname", "MISSING_HOSTNAME"
-        )
-    if parts.username or parts.password:
-        raise InvalidPostingPayloadError(
-            f"{field_name} must not contain user credentials", "CREDENTIALS_IN_URL"
-        )
-
-    return stripped
+        return validate_reference_url(url, field_name, https_only=True)
+    except InvalidJobIntakeError as exc:
+        raise InvalidPostingPayloadError(exc.message, exc.code) from exc
 
 
 class PostingListSection(BaseModel):
@@ -371,70 +333,56 @@ class NormalizedPosting(BaseModel):
         return validate_safe_https_url(value, "apply_url")
 
 
-def validate_reference_url(url: object, field_name: str = "canonical_url") -> str | None:
-    """Validate that a URL is a well-formed reference URL (HTTP or HTTPS) without network access.
-
-    Performs strict syntax and scheme verification purely in-memory.
-    Never opens network sockets, contacts DNS, or makes external HTTP requests.
-    """
+def validate_reference_url(
+    url: object, field_name: str = "canonical_url", *, https_only: bool = False,
+) -> str | None:
+    """Validate a public reference link without performing network access."""
     if url is None:
         return None
     if not isinstance(url, str):
-        raise InvalidJobIntakeError(
-            f"{field_name} must be a string", "INVALID_URL_TYPE"
-        )
+        raise InvalidJobIntakeError(f"{field_name} must be a string", "INVALID_URL_TYPE")
     stripped = url.strip()
     if not stripped:
         return None
-
     if len(stripped) > 2048:
-        raise InvalidJobIntakeError(
-            f"{field_name} exceeds maximum length of 2048 characters", "URL_TOO_LONG"
-        )
-
+        raise InvalidJobIntakeError(f"{field_name} exceeds maximum length of 2048 characters", "URL_TOO_LONG")
+    if any(ord(c) <= 32 or ord(c) == 127 or c in "<>\"'\\" for c in stripped):
+        raise InvalidJobIntakeError(f"{field_name} contains invalid characters", "INVALID_URL_CHARACTERS")
     try:
         parts = urlsplit(stripped)
+        # Access the port so urlsplit also checks its syntax and bounds.
+        _ = parts.port
     except ValueError as exc:
-        raise InvalidJobIntakeError(
-            f"{field_name} is malformed", "MALFORMED_URL"
-        ) from exc
+        raise InvalidJobIntakeError(f"{field_name} is malformed", "MALFORMED_URL") from exc
 
-    if parts.scheme.lower() not in {"http", "https"}:
-        raise InvalidJobIntakeError(
-            f"{field_name} must use http or https scheme, got '{parts.scheme}'",
-            "INVALID_URL_SCHEME",
-        )
-    if not parts.netloc or not parts.hostname:
-        raise InvalidJobIntakeError(
-            f"{field_name} must have a valid hostname", "MISSING_HOSTNAME"
-        )
-    if parts.username or parts.password:
-        raise InvalidJobIntakeError(
-            f"{field_name} must not contain user credentials", "CREDENTIALS_IN_URL"
-        )
-    hostname = parts.hostname.rstrip(".").lower()
+    if https_only and parts.scheme != "https":
+        raise InvalidJobIntakeError(f"{field_name} must use HTTPS", "INSECURE_URL_SCHEME")
+    if parts.scheme not in {"http", "https"}:
+        raise InvalidJobIntakeError(f"{field_name} must use HTTP or HTTPS", "INVALID_URL_SCHEME")
+    if not parts.hostname:
+        raise InvalidJobIntakeError(f"{field_name} must have a valid hostname", "MISSING_HOSTNAME")
+    if parts.username is not None or parts.password is not None:
+        raise InvalidJobIntakeError(f"{field_name} must not contain user credentials", "CREDENTIALS_IN_URL")
+    if "%" in parts.hostname:
+        raise InvalidJobIntakeError(f"{field_name} requires a plain hostname", "MALFORMED_URL")
+    try:
+        hostname = parts.hostname.encode("idna").decode("ascii").rstrip(".").lower()
+    except UnicodeError as exc:
+        raise InvalidJobIntakeError(f"{field_name} is malformed", "MALFORMED_URL") from exc
+    if not hostname:
+        raise InvalidJobIntakeError(f"{field_name} must have a valid hostname", "MISSING_HOSTNAME")
+
     try:
         address = ip_address(hostname)
     except ValueError:
         last_label = hostname.rsplit(".", 1)[-1]
-        is_local = hostname == "localhost" or hostname.endswith(".localhost")
-        # Browsers can interpret non-canonical numeric hostnames as IPv4 addresses.
+        is_local = hostname == "localhost" or hostname.endswith((".localhost", ".local"))
         if is_local or re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", last_label):
             raise InvalidJobIntakeError(f"{field_name} requires a public destination", "LOCAL_REFERENCE_URL") from None
     else:
-        if not address.is_global or address.is_multicast or address.is_reserved:
+        mapped_ipv4 = isinstance(address, IPv6Address) and address.ipv4_mapped is not None
+        if not address.is_global or address.is_multicast or address.is_reserved or mapped_ipv4:
             raise InvalidJobIntakeError(f"{field_name} requires a public destination", "LOCAL_REFERENCE_URL")
-
-    if any(ord(c) <= 32 or ord(c) == 127 for c in stripped):
-        raise InvalidJobIntakeError(
-            f"{field_name} must not contain whitespace or control characters",
-            "INVALID_URL_CHARACTERS",
-        )
-    if any(c in {"<", ">", '"', "'", "\\"} for c in stripped):
-        raise InvalidJobIntakeError(
-            f"{field_name} contains invalid characters", "INVALID_URL_CHARACTERS"
-        )
-
     return stripped
 
 
