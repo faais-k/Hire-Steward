@@ -599,6 +599,17 @@ def test_bad_extended_filename_is_rejected_before_storing_a_document(client: Tes
     assert client.get("/api/v1/documents").json() == []
 
 
+def test_whitespace_only_upload_returns_readable_empty_document_error(client: TestClient):
+    response = client.post(
+        "/api/v1/profile/parse-document",
+        headers={**local_headers(), "x-filename": "blank.md"},
+        content=b" \r\n\t",
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": "EMPTY_DOCUMENT"}
+    assert client.get("/api/v1/documents").json() == []
+
+
 def test_streaming_body_size_limit_enforced(client: TestClient):
     # Empty body
     resp_empty = client.post(

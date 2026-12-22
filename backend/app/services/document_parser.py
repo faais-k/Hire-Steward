@@ -128,6 +128,8 @@ def sanitize_filename_safe(filename: str) -> str:
 def parse_plain_text(content: str, filename: str = "document.txt") -> ParsedDocumentResult:
     """Parse plain text, identifying paragraphs and line offsets."""
     raw_text = content.replace("\r\n", "\n").replace("\r", "\n")
+    if not raw_text.lstrip("\ufeff").strip():
+        raise DocumentParserError("Document contains no text", code="EMPTY_DOCUMENT")
     sections: list[ExtractedSection] = []
 
     paragraphs = raw_text.split("\n\n")
@@ -165,6 +167,8 @@ def parse_plain_text(content: str, filename: str = "document.txt") -> ParsedDocu
 def parse_markdown(content: str, filename: str = "document.md") -> ParsedDocumentResult:
     """Parse markdown, identifying headers (#, ##), bullet points, and paragraphs."""
     raw_text = content.replace("\r\n", "\n").replace("\r", "\n")
+    if not raw_text.lstrip("\ufeff").strip():
+        raise DocumentParserError("Document contains no text", code="EMPTY_DOCUMENT")
     sections: list[ExtractedSection] = []
     lines = raw_text.split("\n")
 
@@ -316,6 +320,8 @@ def parse_docx(content_bytes: bytes, filename: str = "document.docx") -> ParsedD
                     raw_paragraphs.append((row_text, "table_row", current_heading))
 
     full_text = "\n\n".join(text for text, _, _ in raw_paragraphs)
+    if not full_text:
+        raise DocumentParserError("Document contains no text", code="EMPTY_DOCUMENT")
     sections: list[ExtractedSection] = []
     current_char = 0
 
@@ -1059,6 +1065,9 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
                     },
                 ))
 
+    if not all_column_names:
+        raise DocumentParserError("Workbook contains no cell data", code="EMPTY_DOCUMENT")
+
     # 4. Construct normalized text artifact and map exact global byte spans
     full_text = ""
     sections: list[ExtractedSection] = []
@@ -1209,6 +1218,8 @@ def parse_document_file(
             f"Unsupported file extension '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
             code="UNSUPPORTED_EXTENSION",
         )
+    if not content_bytes.removeprefix(b"\xef\xbb\xbf").strip():
+        raise DocumentParserError("Document contains no text", code="EMPTY_DOCUMENT")
 
     if ext in (".txt", ".md"):
         try:
@@ -1224,6 +1235,8 @@ def parse_document_file(
         return parse_plain_text(text, filename=clean_name)
 
     if ext == ".tex":
+        if not content_bytes.decode("utf-8-sig", errors="replace").strip():
+            raise DocumentParserError("Document contains no text", code="EMPTY_DOCUMENT")
         try:
             markdown = extract_latex_markdown(content_bytes)
         except LatexEvidenceError as exc:

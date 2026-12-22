@@ -299,7 +299,7 @@ class MapFactRequest(BaseModel):
         400: error_response("EMPTY_DOCUMENT_BODY"),
         409: error_response("EVIDENCE_ALREADY_IMPORTED"),
         413: error_response("DOCUMENT_TOO_LARGE"),
-        422: error_response("Invalid filename, failed parsing, or invalid evidence content"),
+        422: error_response("Invalid material, including EMPTY_DOCUMENT or OCR_REQUIRED"),
         500: error_response("STORAGE_PERSISTENCE_FAILED"),
         503: STORAGE_UNAVAILABLE,
     },
@@ -359,6 +359,10 @@ async def parse_uploaded_resume(
     try:
         parsed = await run_in_threadpool(parse_document_file, filename, body, extractor_version=extractor_version)
     except DocumentParserError as exc:
+        if exc.code == "EMPTY_DOCUMENT":
+            raise HTTPException(status_code=422, detail=exc.code) from exc
+        if exc.code == "OCR_REQUIRED":
+            raise HTTPException(status_code=422, detail=f"PARSE_ERROR: {exc.message} (OCR_REQUIRED)") from exc
         raise HTTPException(status_code=422, detail=f"PARSE_ERROR: {exc.message}") from exc
 
     document_id = document_version_id = None

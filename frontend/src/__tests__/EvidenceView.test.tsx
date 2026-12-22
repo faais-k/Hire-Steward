@@ -183,6 +183,25 @@ it('keeps the exact source for each successful file when another import fails', 
     JSON.parse(String(init?.body)).document_version_id === 'v-project.txt')).toBe(true));
 });
 
+it.each([
+  ['EMPTY_DOCUMENT', 'This file has no readable content. Choose a document with text or cell data.'],
+  ['PARSE_ERROR: No supported PDF page text was found. (OCR_REQUIRED)', 'This PDF has no text layer. Run OCR on the PDF, then select the exported file.'],
+])('explains the %s import failure without treating it as saved', async (detail, message) => {
+  supplyFixtureDigests();
+  const { file } = selectedFile('resume.pdf', 'Broken');
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => path.endsWith('/parse-document')
+    ? Response.json({ detail }, { status: 422 })
+    : Response.json([])));
+  const imported = vi.fn();
+  render(<EvidenceImportPanel disabled={false} onBusyChange={() => {}} onReview={() => {}} onImported={imported} />);
+  fireEvent.change(screen.getByLabelText('Select evidence files'), { target: { files: [file] } });
+  fireEvent.change(screen.getByLabelText('Source classification for resume.pdf'), { target: { value: 'PERSONAL' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Check selected files' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Import 1 file' }));
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(imported).not.toHaveBeenCalled();
+});
+
 it('keeps a saved batch result reviewable when the library refresh fails', async () => {
   supplyFixtureDigests();
   vi.stubGlobal('fetch', vi.fn(async (path: string) => path.endsWith('/documents') ? Response.json([]) : Response.json({

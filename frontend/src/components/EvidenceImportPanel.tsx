@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import type { EvidenceSourceClassification, ParsedDocumentResult } from '../types';
 
 const MAX_FILES = 12;
@@ -10,6 +10,21 @@ const EXTENSIONS = '.pdf,.docx,.txt,.md,.csv,.xlsx,.tex';
 
 type Classification = EvidenceSourceClassification | 'RESTRICTED' | '';
 type Phase = 'selecting' | 'checking' | 'checked' | 'importing' | 'done';
+
+function importFailureMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.message === 'EMPTY_DOCUMENT' || error.message === 'EMPTY_DOCUMENT_BODY') {
+      return 'This file has no readable content. Choose a document with text or cell data.';
+    }
+    if (error.message.endsWith('(OCR_REQUIRED)')) {
+      return 'This PDF has no text layer. Run OCR on the PDF, then select the exported file.';
+    }
+    if (error.message === 'EVIDENCE_ALREADY_IMPORTED') {
+      return 'Already in the Evidence Library. Check the selection again to review the saved source.';
+    }
+  }
+  return 'Could not save this file. Select it again to retry.';
+}
 export type EvidenceVersionReference = { documentId: string; versionId: string; originalSha256: string };
 type Row = {
   id: number;
@@ -188,9 +203,7 @@ export function EvidenceImportPanel({ disabled, onBusyChange, onImported, onRevi
             result.status = 'Saved';
             first ??= saved;
           } catch (error) {
-            result.status = error instanceof Error && error.message.includes('EVIDENCE_ALREADY_IMPORTED')
-              ? 'Already in the Evidence Library. Check the selection again to review the saved source.'
-              : 'Could not save this file. Select it again to retry.';
+            result.status = importFailureMessage(error);
           }
         }
         finished.push(result);
