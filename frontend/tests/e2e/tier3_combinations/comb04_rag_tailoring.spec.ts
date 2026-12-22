@@ -42,10 +42,24 @@ test.describe('Tier 3: Combination 04 - Candidate Truth RAG Retrieval, Resume Ta
   test('1. Candidate Truth RAG returns grounded response with provenance citations', async ({
     request,
   }) => {
-    const res = await request.post('/api/v1/ai/answer-question', {
+    const undersupported = await request.post('/api/v1/ai/answer-question', {
       headers: LOOPBACK_AUTH_HEADERS,
       data: {
         question: 'What is your background and experience with PostgreSQL and distributed backend systems?',
+        category: 'technical',
+      },
+    });
+    await expect(undersupported).toBeOK();
+    expect(await undersupported.json()).toMatchObject({
+      is_pre_approved: false,
+      fact_ids: [],
+      evidence_gaps: expect.arrayContaining([expect.any(String)]),
+    });
+
+    const res = await request.post('/api/v1/ai/answer-question', {
+      headers: LOOPBACK_AUTH_HEADERS,
+      data: {
+        question: 'What experience do you have with PostgreSQL and distributed systems?',
         category: 'technical',
       },
     });

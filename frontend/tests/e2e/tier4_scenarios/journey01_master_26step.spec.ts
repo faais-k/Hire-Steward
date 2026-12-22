@@ -285,11 +285,22 @@ test.describe('Tier 4: Journey 01 - Canonical 26-Step Master End-User Journey (C
     expect(aiData.remaining_budget_usd).toBeGreaterThan(0);
   });
 
-  test('Step 17: Grounded interview Q&A shows the answer, review warning, and source coordinates', async ({ page }) => {
+  test('Step 17: Grounded interview Q&A shows the answer, review warning, and source coordinates', async ({ page, request }) => {
+    const unsupported = await request.post('/api/v1/ai/answer-question', {
+      headers: LOOPBACK_AUTH_HEADERS,
+      data: { question: 'How do you architect distributed PyTorch systems?', category: 'technical' },
+    });
+    await expect(unsupported).toBeOK();
+    expect(await unsupported.json()).toMatchObject({
+      is_pre_approved: false,
+      fact_ids: [],
+      evidence_gaps: expect.arrayContaining([expect.any(String)]),
+    });
+
     await page.goto('/workbench');
     await page.locator('#nav-ai-btn').click();
     const ai = page.locator('#ai-view');
-    await ai.locator('#ai-qa-input').fill(`How do you architect distributed PyTorch systems? (Master ${testRunId})`);
+    await ai.locator('#ai-qa-input').fill('What experience do you have with distributed PyTorch training?');
     const answerResponse = page.waitForResponse((response) =>
       new URL(response.url()).pathname === '/api/v1/ai/answer-question'
       && response.request().method() === 'POST');
