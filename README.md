@@ -1,7 +1,7 @@
 # Hire-steward — Product and Engineering Documentation
 
 **Status:** Local-first, single-user workbench. See the [current release checkpoint](docs/codex-execution/STATUS.md).
-**Deployment target:** FastAPI, compiled React and TypeScript, PostgreSQL, Redis task delivery, and persistent local Chroma. The installed Fieldwork release has 14 views. The unpublished automation checkout adds Autopilot as a fifteenth view.
+**Deployment target** — FastAPI, React and TypeScript, PostgreSQL, Redis task delivery, and persistent local Chroma. The Hire-Steward workbench registers 15 views, including Auto Apply. The installed Fieldwork release has 14 views.
 **Primary objective:** A reliable, explainable, privacy-conscious job discovery, candidate profile, tailoring, and application tracking workbench with dry-run simulation, safe data portability, and deterministic safety gates.
 See [execution evidence](docs/codex-execution/EVIDENCE.md) for the latest test counts and coverage.
 
