@@ -3,7 +3,7 @@
 **Status:** Local-first, single-user workbench. See the [current release checkpoint](docs/codex-execution/STATUS.md).
 **Deployment target** — FastAPI, React and TypeScript, PostgreSQL, Redis task delivery, and persistent local Chroma. The Hire-Steward workbench registers 15 views, including Auto Apply. The installed Fieldwork release has 14 views.
 **Primary objective:** A reliable, explainable, privacy-conscious job discovery, candidate profile, tailoring, and application tracking workbench with dry-run simulation, safe data portability, and deterministic safety gates.
-See [execution evidence](docs/codex-execution/EVIDENCE.md) for the latest test counts and coverage.
+See [measured audit evidence](docs/EVIDENCE.md) for the audit branch checks and [execution history](docs/codex-execution/EVIDENCE.md) for prior milestones.
 
 ## Capability Status Vocabulary & Truthful Boundary Summary
 

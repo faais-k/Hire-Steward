@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,13 @@ def summary(name: str, artifacts: Path) -> str:
     return ""
 
 
+def source_snapshot(root: Path) -> tuple[str, str, str]:
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    diff = subprocess.check_output(["git", "diff", "--binary", "HEAD", "--"], cwd=root)
+    status = subprocess.check_output(["git", "status", "--porcelain=v1", "--untracked-files=normal"], cwd=root)
+    return head, hashlib.sha256(diff + status).hexdigest(), "present" if status.strip() else "none"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
@@ -59,6 +67,7 @@ def main() -> int:
     parser.add_argument("--advisories", action="store_true", help="Query package advisories through pip-audit")
     args = parser.parse_args()
     root = args.root.resolve()
+    head, fingerprint, changes = source_snapshot(root)
     artifacts = args.artifacts.resolve()
     artifacts.mkdir(parents=True, exist_ok=False)
     output = args.output.resolve()
@@ -101,13 +110,11 @@ def main() -> int:
     if (artifacts / ".coverage").exists():
         results.append(run("coverage", [python, "-m", "coverage", "json", "-o", str(artifacts / "coverage.json")],
                            root, env, artifacts))
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    worktree = subprocess.check_output(
-        ["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, text=True,
-    ).strip()
+    same_source = source_snapshot(root) == (head, fingerprint, changes)
     rows = [
         "# Hire-Steward verification evidence", "", f"Run label `{args.label}`.",
-        "", f"Source HEAD `{head}`. Tracked changes at report time: {'present' if worktree else 'none'}.",
+        "", f"Source HEAD `{head}`. Local source changes at start: {changes}.",
+        f"Source snapshot after checks: {'unchanged' if same_source else 'changed during checks'}.",
         "", "PostgreSQL, Redis, live provider calls and browser execution require separate acceptance runs.",
         "", "| Check | Exit code | Observed result |", "|---|---:|---|",
     ]
@@ -127,7 +134,7 @@ def main() -> int:
         ]
         rows.append(f"- {name} — `{shlex.join(parts)}`")
     output.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    return int(any(code for _, _, code in results))
+    return int(not same_source or any(code for _, _, code in results))
 
 
 if __name__ == "__main__":
