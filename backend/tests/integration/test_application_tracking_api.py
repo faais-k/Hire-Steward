@@ -257,6 +257,10 @@ def test_confirm_application_submission(api_client: TestClient):
     assert data["applied_at"] is not None
     assert data["submitted_resume_snapshot"] == "# Senior Engineer Resume"
     assert data["submitted_cover_letter_snapshot"] == "# Cover Letter\n\nTo Team"
+    assert data["approved_submission_plan_id"] is None
+    assert [(item["channel"], item["state"], item["proof_kind"]) for item in data["delivery"]["attempts"]] == [
+        ("MANUAL", "ATTESTED", "CANDIDATE_ATTESTED"),
+    ]
     assert len(data["submitted_resume_sha256"]) == 64
     assert len(data["submitted_cover_letter_sha256"]) == 64
 

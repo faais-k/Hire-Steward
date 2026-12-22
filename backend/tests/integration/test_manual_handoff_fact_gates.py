@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import delete, select
 
 from backend.app.db.models import (
+    AnswerBankItem,
     CandidateDocumentVersion,
     CandidateFact,
     CandidateFactEvidence,
@@ -314,3 +315,29 @@ def test_current_handoff_records_the_exact_frozen_material(armed_handoff):
     assert packet["handoff_plan_id"] == plan_id
     assert confirmed.json()["submitted_resume_snapshot"] == packet["resume_markdown"]
     assert confirmed.json()["submitted_cover_letter_snapshot"] == packet["cover_letter_markdown"]
+
+
+@pytest.mark.parametrize("missing", ["frozen_packet", "approval", "consent", "packet_hash"])
+def test_handoff_confirmation_enforces_current_packet_gates(armed_handoff, missing):
+    instance, application_path, plan_id, _, packet = armed_handoff
+    with instance.factory.begin() as session:
+        plan = session.get(SubmissionPlanModel, plan_id)
+        if missing == "frozen_packet":
+            plan.resume_markdown = None
+        elif missing == "approval":
+            session.get(TrackedApplication, plan.application_id).approved_submission_plan_id = None
+        elif missing == "consent":
+            session.scalar(select(AnswerBankItem)).reuse_consent = False
+        else:
+            plan.packet_sha256 = "0" * 64
+
+    response = instance.client.post(
+        f"{application_path}/confirm-submission",
+        json={"handoff_plan_id": plan_id, "expected_version": packet["application_version"]},
+        headers=local_headers(),
+    )
+    assert response.status_code == 409
+    current = instance.client.get(application_path, headers=local_headers()).json()
+    assert current["status"] == "READY_FOR_REVIEW"
+    assert current["applied_at"] is None
+    assert current["delivery"]["attempts"] == []
