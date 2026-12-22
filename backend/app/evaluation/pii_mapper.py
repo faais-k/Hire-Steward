@@ -13,13 +13,55 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Iterator, Literal
+
+import phonenumbers
 
 RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 RE_PHONE = re.compile(
-    r"(?:\+?\d{1,4}[-.\s]*)?(?:\(?\d{2,4}\)?[-.\s]*)?\d{3,4}[-.\s]*\d{3,4}\b"
+    r"(?<![\w.+-])\+?\(?\d(?:[().\-\u2010\u2011 \t\u00a0\u202f]{0,3}\d){6,14}"
+    r"(?:[ \t]{0,3}(?:ext\.?|extension|x|#)[ \t]{0,3}\d{1,8})?(?![\w]|\.\d)",
+    re.IGNORECASE,
 )
 RE_URL = re.compile(r"(?:https?://|www\.)[^\s<>\"']+")
+
+_PHONE_REGIONS = ("US", "IN", "GB", "DE", "FR", "SG", "JP", "AU")
+_NON_PHONE_LABEL = re.compile(
+    r"(?:\b(?:order|invoice|ticket|reference|ref|case|account|sku|batch|tracking|"
+    r"build|version|release|postal|pincode|postcode|zip|salary|budget|compensation|revenue|gps)"
+    r"(?:\s+(?:number|code|id|no\.?))?|\b(?:usd|eur|inr|gbp)|[$€£₹])"
+    r"[ \t:#=]*(?:\d[\d,.]*[ \t]*[–—-][ \t]*)?$",
+    re.IGNORECASE,
+)
+_CONTACT_LABEL = re.compile(r"\b(?:phone|mobile|telephone|tel|cell|fax)[ \t:=]*$", re.IGNORECASE)
+_DATE_OR_DECIMAL = re.compile(
+    r"(?:19|20)\d{2}[ .\-/]?(?:0[1-9]|1[0-2])[ .\-/]?(?:0[1-9]|[12]\d|3[01])"
+    r"|[-+]?\d{1,3}\.\d{4,}(?:[ \t]+[-+]?\d{1,3}\.\d{4,})?",
+)
+
+
+def _phone_spans(text: str, default_region: str | None) -> Iterator[tuple[int, int]]:
+    for match in RE_PHONE.finditer(text):
+        candidate = match.group()
+        prefix = text[max(0, match.start() - 40):match.start()]
+        if _NON_PHONE_LABEL.search(prefix) or _DATE_OR_DECIMAL.fullmatch(candidate):
+            continue
+        regions = (None,) if candidate.startswith("+") else tuple(
+            dict.fromkeys((default_region, *_PHONE_REGIONS))
+        )
+        for region in regions:
+            try:
+                number = phonenumbers.parse(candidate, region)
+            except phonenumbers.NumberParseException:
+                continue
+            if phonenumbers.is_valid_number(number):
+                yield match.span()
+                break
+        else:
+            # Retain short or non-allocated values entered in an explicit phone field,
+            # and international-looking contact values that need privacy protection.
+            if candidate.startswith("+") or _CONTACT_LABEL.search(prefix):
+                yield match.span()
 
 
 @dataclass(frozen=True)
@@ -223,6 +265,9 @@ class SectionMaskingRegistry:
 class PIICoordinateMapper:
     """Performs NFC normalization, PII pseudonymization, and displacement tracking."""
 
+    def __init__(self, default_region: str | None = None) -> None:
+        self.default_region = default_region.upper() if default_region else None
+
     def mask_text(
         self,
         text: str,
@@ -242,11 +287,9 @@ class PIICoordinateMapper:
         for m in RE_EMAIL.finditer(norm_text):
             segments_raw.append((m.start(), m.end(), "EMAIL", "[EMAIL_REDACTED]"))
 
-        # 3. Detect phone numbers (only if contains at least 7 digits)
-        for m in RE_PHONE.finditer(norm_text):
-            body = m.group(0)
-            if sum(c.isdigit() for c in body) >= 7:
-                segments_raw.append((m.start(), m.end(), "PHONE", "[PHONE_REDACTED]"))
+        # 3. Detect phone numbers while preserving original citation coordinates.
+        for start, end in _phone_spans(norm_text, self.default_region):
+            segments_raw.append((start, end, "PHONE", "[PHONE_REDACTED]"))
 
         # 4. Detect URLs
         for m in RE_URL.finditer(norm_text):
