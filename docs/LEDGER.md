@@ -13,7 +13,7 @@ Audit baseline `76141ab679c6de11ccecbea279c72f88df889704`. This run starts at `2
 | HS-06 | P2 | FIXED_VERIFIED | 30 synthetic reposts, 50 negatives, and mounted detail check passed. |
 | HS-07 | P2 | BLOCKED_OWNER | Synthetic benchmark available. Need 50 human-labeled queries and approved local corpus. |
 | HS-08 | P2 | NOT_A_DEFECT | Bound handoff rejects four missing gates. Manual record is a candidate attestation. |
-| HS-09 | P2 | CODE_COMPLETE_UNVERIFIED | Atomic import split. 34 focused checks passed. Export and submission paths retain rank-F functions. |
+| HS-09 | P2 | CODE_COMPLETE_UNVERIFIED | SQLite and PostgreSQL round-trip, hash, scrubbing and rollback verified. Export and submission paths retain rank-F functions. |
 | HS-10 | P2 | BLOCKED_UPSTREAM | All four available fixes tested. Nine distinct IDs remain across three packages. |
 | HS-11 | P1 | FIXED_VERIFIED | Hosted PostgreSQL and Redis and 577 Chromium passes. Windows native discrepancy detailed below. |
 | HS-12 | P2 | BLOCKED_OWNER | Three live ATS reads passed. Approved AI calls, test inbox and Lever sandbox pending. |
@@ -217,3 +217,63 @@ Image-only documents still return OCR_REQUIRED. The evidence view offers a text-
 - The primary checkout remains at `2b930b4` on `codex/real-world-primary`, with zero tracked modifications and 18 preserved untracked paths. Evidence files, database state and the owner workspace were outside test execution.
 
 **NOT PRODUCTION READY.** The Windows clean-room discrepancy and the exact external test dispatch gate remain open. No merge into the primary branch was performed.
+
+## Audit follow-up
+
+### HS-17 — Mutation denominator and test selection
+
+The prior 209/257 measurement came from commit `9dd1288cc08360b7c50157d87c0de8d20d818bcd` with Cosmic Ray 8.9.0, Python 3.12.13 and pytest 8.4.2. The exact configuration was:
+
+```toml
+[cosmic-ray]
+module-path = "backend/app/domain/compensation.py"
+timeout = 120
+excluded-modules = []
+test-command = '.venv/Scripts/python.exe -m pytest -q backend/tests/unit/test_compensation_policy.py'
+[cosmic-ray.distributor]
+name = "local"
+```
+
+A fresh detached clone of audit baseline `76141ab679c6de11ccecbea279c72f88df889704` installed its committed lock offline. Cosmic Ray baseline, init and exec exited 0. The rerun killed 209/257 and left 48 survivors with zero worker errors. Git showed identical compensation source and selected tests at the two revisions. The independent audit gives 225/257 without its exact test command. The 16-count difference cannot be attributed to the audited commit. A second configuration appended `backend/tests/unit/test_adversarial_compensation_cooldown.py` to the same test command. Its unmutated baseline passed. Replaying the 48 surviving mutations killed 16 more, yielding 225/257 with 32 survivors and zero worker errors. This exactly reproduces the independent count through test selection. The audit's own command is still unavailable.
+
+### HS-11 — Windows native revocation traces
+
+Captured one run of 20 isolated cases and 20 native suite-prefix runs at `e84c604`. Each ordered pytest subprocess executed the first 35 native cases in collection order through `postgres-interactive-revoked`. Each isolated subprocess executed just the target. All variants used disposable schemas and a loopback receiver against PostgreSQL 18.4 on Windows. Host process counts include existing unrelated services, and other local checks ran concurrently during part of the series.
+
+| Mode | Revocation passes | Free RAM at executor start | Total processes | Chrome/Edge | Node | Chrome launch ready |
+|---|---:|---:|---:|---:|---:|---:|
+| Isolated | 20/20 | 693–1,905 MiB | 368–392 | 62–63 | 5 | 374–1,102 ms |
+| Ordered | 18/20 | 603–1,655 MiB | 360–390 | 62 | 5–6 | 337–1,545 ms |
+
+Ordered runs 2 and 6 returned `BROWSER_EXECUTOR_UNAVAILABLE` in `read_ready` with `process_io_failed` and exit code 1. Chrome had reported ready after 1,545 ms and 685 ms. Free RAM at these executor starts was 1,164 MiB and 1,256 MiB. The failures occurred after successful launch, with pre-permit Action Needed. Six more ordered runs passed with additional tracing. Fault injection in the source runner showed that a pipe read error before authorization and a scratch cleanup error after authorization denial both produce the observed category, stage and fallback. The actual failing operation remains unresolved. A startup retry or health check would not address the observed phase. The replays keep the original failures in the record.
+
+### HS-04 and HS-09 — Bounded intake and restore characterization
+
+The bounded Office subprocess test supplies an inert DOCTYPE with no entities. The worker uses the existing 384 MiB process memory fence and an eight-second parent timeout. It checks `INVALID_DOCX_XML`. The entity-expansion attack fixture remains unrun. The default CI Python run includes this test.
+
+PostgreSQL characterization reproduced a foreign-key error restoring discovery history into an empty migrated schema. The restore staged scalar foreign keys without ORM relationships. SQLAlchemy flushed a dependent discovery run before its subscription during the audit-sequence lock. The restore now flushes dependency groups within the original transaction. Source and destination use separate, independently migrated disposable schemas. The tests cover all represented archive entities, matching record counts after re-export, a changed bundle rejected using its stale checksum, omission of a synthetic subscription lease token, and preservation of original profile and Answer Bank rows after a failure triggered after both SQL writes. The focused SQLite and PostgreSQL selection passed 19 tests. The existing CI job runs both dialects. `radon cc -n F -s backend/app` still reports the 22 functions listed in HS-09. `commit_import_dataset` stays at CC 8.
+
+### HS-02 and HS-06 — Evaluation splits
+
+HS-02 used development questions to revise lexical support. The numerical minimum coverage stayed at 0.80. The original development and evaluation questions had separate labels but shared an indexed corpus and IDF statistics. The follow-up isolates development and regression corpora and adds a new held-out corpus. With unchanged application code, it grounded 60/60 supported questions and abstained on 60/60 unsupported questions in the new test partition.
+
+HS-06 introduced 0.80 and its original fixtures in the same commit. Independent threshold selection on the original sample is unproven, so the original 30 positives and 50 negatives are development data. A fresh test partition uses different descriptions and transformations. With the frozen 0.80 threshold, it detected 30/30 reposts with zero false positives among 50 negatives. These are synthetic datasets. The combined grounding, repost and Office selection passed 288 checks.
+
+### HS-12 and HS-20 — Opt-in network activity and publication review
+
+The original ATS smoke ran through `scripts.verify_public_boards --confirm-public-read`, with explicit board handles. Repeating the CLI without the flag exited 2. The flag is checked before constructing the HTTP client. The script aggregates status and counts in memory, and writes no listing payload. Git changes record board handles and counts. The audit added no fetched listing payloads or candidate personal data from this smoke. Default CI disables live discovery and does not invoke the smoke script.
+
+The GitHub repository metadata returned `visibility: public` and `private: false`. The all-history scan exited 1 for four occurrences of two known test-only fixtures. Values remain redacted.
+
+| File and line | Commit | Classification |
+|---|---|---|
+| `backend/tests/unit/test_ai_gateway.py:612` | `bdd2d760fd03515dab142d59685ebd23a1ca42b7` | Synthetic environment placeholder for a denied-provider unit test |
+| `backend/tests/unit/test_ai_gateway.py:548` | `475f875b1d8d24866f661cecb5a30c0c0fb24714` | The same placeholder at an earlier revision |
+| `backend/tests/unit/test_challenger_m4_adversarial.py:540` | `bdd2d760fd03515dab142d59685ebd23a1ca42b7` | Synthetic request idempotency key for an offline replay unit test |
+| `backend/tests/unit/test_challenger_m4_adversarial.py:516` | `475f875b1d8d24866f661cecb5a30c0c0fb24714` | The same idempotency key at an earlier revision |
+
+### Hosted verification
+
+Tested source `d0c9eaee4eab29d4a35e5c9de9675adf6bb08e96`. The PostgreSQL restore repair is `15b9be3`. Corpus isolation is `395a61b`, and the bounded DTD check is `d0c9eae`. Hosted Python passed 2,629 tests with 23 skips. Vitest passed 133 and Chromium passed 577. Compose recovery and the loopback and Chrome contracts passed. The audit added no migrations or dependency changes. [Hosted CI](https://github.com/faais-k/Hire-Steward/actions/runs/51051761047).
+
+**NOT PRODUCTION READY.** The Windows post-launch failure and the previously recorded external release gates remain open.

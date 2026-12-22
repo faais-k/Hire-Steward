@@ -792,3 +792,7 @@ An approved Auto Apply packet with a published email channel now exposes Gmail s
 ### 2026-12-22 Audit repair candidate
 
 The verified audit source `e84c604` includes scoped phone redaction, grounded answer abstention, bounded Office intake, public posting validation, duplicate hints, transaction-preserving restore phases and pinned dependency repairs. The generated Windows checks passed above the audit thresholds. Hosted PostgreSQL, Redis, Chromium and Compose checks passed. The Windows clean-room revocation discrepancy, unresolved advisories, owner-labeled retrieval and exact external delivery approval keep the release gate closed. [Audit ledger](LEDGER.md) and [generated evidence](EVIDENCE.md).
+
+### 2026-12-22 Audit follow-up
+
+Archive characterization on PostgreSQL exposed a foreign-key ordering issue. The repair flushes dependency groups within the existing restore transaction. Frozen-threshold evaluations use separate corpora, and the benign Office DTD check runs with a subprocess resource fence. The mutation discrepancy reproduced as a test-selection difference. The Windows revocation runs isolated an intermittent post-launch executor failure without establishing its exact operation. [Audit follow-up](LEDGER.md#audit-follow-up).
