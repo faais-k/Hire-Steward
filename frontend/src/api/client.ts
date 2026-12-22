@@ -50,6 +50,7 @@ import type {
 export interface AiAnswer {
   answer: string;
   source: string;
+  evidence_gaps?: string[];
   verification_warning: string | null;
   provenance: Array<{
     fact_id: string;

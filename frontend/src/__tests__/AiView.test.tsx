@@ -54,6 +54,23 @@ it('shows when hosted inference is disabled without offering a spend approval', 
   expect(screen.queryByRole('button', { name: /authorize paid ai spend/i })).not.toBeInTheDocument();
 });
 
+it('shows which evidence is missing when a question cannot be grounded', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => Response.json(
+    path.endsWith('/answer-question') ? {
+      source: 'NONE', answer: '', provenance: [],
+      verification_warning: 'No grounded evidence available.',
+      evidence_gaps: ['Missing evidence for Oracle migrations.'],
+    } : path.endsWith('/providers') ? [] : { active_mode: 'OFFLINE_MOCK' },
+  )));
+  render(<AiView />);
+  fireEvent.change(screen.getByPlaceholderText(/database technologies/i), {
+    target: { value: 'What work have I done on Oracle migrations?' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: /ask grounded/i }));
+  expect(await screen.findByText('Missing evidence for Oracle migrations.')).toBeVisible();
+  expect(screen.getByText('No answer is supported by the available evidence.')).toBeVisible();
+});
+
 it('checks provider metadata only after the operator requests it', async () => {
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path.endsWith('/providers/check')) {

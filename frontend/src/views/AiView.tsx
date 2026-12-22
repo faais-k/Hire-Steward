@@ -582,6 +582,11 @@ export const AiView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) =>
               {answer.answer || 'No answer is supported by the available evidence.'}
             </div>
             {answer.verification_warning && <p role="status">{answer.verification_warning}</p>}
+            {Boolean(answer.evidence_gaps?.length) && (
+              <ul aria-label="Evidence gaps">
+                {answer.evidence_gaps?.map(gap => <li key={gap}>{gap}</li>)}
+              </ul>
+            )}
             {answer.provenance.length > 0 && (
               <details>
                 <summary>Evidence references ({answer.provenance.length})</summary>

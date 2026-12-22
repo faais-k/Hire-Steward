@@ -1,0 +1,22 @@
+{
+  "development": [
+    ["PostgreSQL migrations", "Oracle migrations", "Designed PostgreSQL migrations for an internal reporting service."],
+    ["Kubernetes operators", "Nomad operators", "Built Kubernetes operators for service configuration."],
+    ["Python data pipelines", "COBOL data pipelines", "Designed and maintained Python data pipelines for batch analytics."],
+    ["OpenTelemetry tracing", "Zipkin tracing", "Used OpenTelemetry tracing to diagnose production latency."]
+  ],
+  "evaluation": [
+    ["FastAPI validation", "Spring validation", "Built FastAPI validation into a transaction service."],
+    ["Redis caching", "Memcached caching", "Used Redis caching for product lookups."],
+    ["Terraform modules", "Pulumi modules", "Designed Terraform modules for reproducible environments."],
+    ["React dashboards", "Angular dashboards", "Built React dashboards for internal operators."],
+    ["Rust parsers", "Zig parsers", "Built Rust parsers for event ingestion."],
+    ["Kafka consumers", "Pulsar consumers", "Designed Kafka consumers for asynchronous record processing."],
+    ["DuckDB analytics", "Snowflake analytics", "Used DuckDB analytics to aggregate warehouse extracts."],
+    ["Playwright automation", "Cypress automation", "Built Playwright automation for browser workflow tests."],
+    ["SQLite indexes", "DB2 indexes", "Designed SQLite indexes for local search."],
+    ["Svelte components", "Ember components", "Built Svelte components for a data explorer."],
+    ["Go workers", "Erlang workers", "Maintained Go workers for queue processing."],
+    ["Docker pipelines", "Podman pipelines", "Designed Docker pipelines for CI builds."]
+  ]
+}

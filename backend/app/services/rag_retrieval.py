@@ -11,7 +11,9 @@ Enforces:
 
 from __future__ import annotations
 
+from collections import Counter
 import logging
+import math
 import re
 from typing import Any, Literal
 
@@ -22,6 +24,7 @@ from sqlalchemy.orm import Session
 from backend.app.db.models import CandidateFact, CandidateFactEvidence
 from backend.app.domain.candidate_evidence import FactVerificationState
 from backend.app.domain.hybrid_search import BM25Ranker
+from backend.app.domain.job_matching import STOPWORDS, is_skill_negated_in_text
 from backend.app.evaluation.pii_mapper import PIICoordinateMapper
 from backend.app.services.candidate_evidence import facts_with_active_sources, list_active_fact_sources
 from backend.app.services.vector_store import (
@@ -34,6 +37,58 @@ from backend.app.services.vector_store import (
 
 
 logger = logging.getLogger(__name__)
+
+_QUESTION_FRAMING = STOPWORDS | set(
+    "about can could describe did do done explain framework frameworks example examples me "
+    "my please tell us use used using what which work would project projects programming "
+    "involved how skill".split()
+)
+_TECHNOLOGY_CATEGORY = re.compile(r"\b(?:front|back)[ -]?end frameworks?\b", re.IGNORECASE)
+_TOKEN_PATTERN = re.compile(r"[^\W_][\w+#.]*")
+
+
+def _terms(text: str) -> set[str]:
+    text = _TECHNOLOGY_CATEGORY.sub(" ", text)
+    return {word for token in _TOKEN_PATTERN.findall(text.casefold())
+            if (word := token.strip(".")) and word not in _QUESTION_FRAMING}
+
+
+def _values_as_text(value: Any) -> str:
+    if isinstance(value, dict):
+        return " ".join(_values_as_text(item) for item in value.values())
+    if isinstance(value, list):
+        return " ".join(_values_as_text(item) for item in value)
+    return str(value) if type(value) in (str, int, float) else ""
+
+
+def _grounded_texts(
+    question: str, corpus: dict[str, str], minimum_coverage: float,
+) -> tuple[list[tuple[str, float]], set[str]]:
+    """Require distinctive query terms to be backed by the same fact.
+
+    Corpus frequencies reduce the influence of generic terms. A word missing
+    from the entire permitted corpus has the greatest information weight.
+    """
+    terms = _terms(question)
+    if not terms or not corpus:
+        return [], terms
+    fact_terms = {key: _terms(text) for key, text in corpus.items()}
+    frequencies = Counter(term for values in fact_terms.values() for term in values)
+    weights = {term: math.log1p(len(corpus) / (1 + frequencies[term])) for term in terms}
+    min_frequency = min(frequencies[term] for term in terms)
+    anchors = {term for term in terms if frequencies[term] == min_frequency}
+    total_weight = sum(weights.values())
+    supported = []
+    for key, score in BM25Ranker(corpus).rank(question):
+        matched = terms & fact_terms[key]
+        if score <= 0 or len(matched) < min(2, len(terms)) or not anchors <= matched:
+            continue
+        if any(is_skill_negated_in_text(term, corpus[key]) for term in anchors):
+            continue
+        coverage = sum(weights[term] for term in matched) / total_weight
+        if coverage >= minimum_coverage:
+            supported.append((key, score))
+    return supported, {term for term in terms if frequencies[term] == 0}
 
 
 class RAGProvenanceItem(BaseModel):
@@ -163,9 +218,12 @@ def _load_provenance(session: Session, fact_ids: list[str]) -> list[dict[str, An
 class CandidateTruthRAG:
     """RAG retriever and claim synthesizer grounded strictly in verified candidate facts."""
 
-    def __init__(self, store: PersistentVectorStore | None = None) -> None:
+    def __init__(self, store: PersistentVectorStore | None = None, *, minimum_coverage: float = 0.8) -> None:
+        if not 0 < minimum_coverage <= 1:
+            raise ValueError("Grounding coverage must be between zero and one")
         self.vector_store = store or vector_store
         self.vector_sync = VectorSyncService(self.vector_store)
+        self.minimum_coverage = minimum_coverage
 
     def query_and_synthesize(
         self,
@@ -229,45 +287,32 @@ class CandidateTruthRAG:
         )))
         active_ids = facts_with_active_sources(session, list(linked_ids)) if linked_ids else set()
 
-        # Keywords in question for lexical checking
-        stop_words = {"in", "a", "an", "the", "to", "for", "with", "and", "or", "is", "of", "what", "how", "tell", "me", "about", "your", "my", "do", "you", "have", "experience", "any"}
-        q_words = set(re.findall(r"\w+", norm_q.lower())) - stop_words
-
-        # Check all facts in DB for relevance
+        scoped_facts: dict[str, CandidateFact] = {}
         for fact in all_facts:
             if permitted_fact_ids is not None and fact.id not in permitted_fact_ids:
                 continue
             if fact.id in linked_ids and fact.id not in active_ids:
                 continue
-            val_str = str(fact.value_json).lower()
-            val_words = set(re.findall(r"\w+", val_str))
-            common = q_words.intersection(val_words)
+            if fact.verification_state in VERIFIED_FACT_STATES or fact.verification_state == FactVerificationState.UNREVIEWED:
+                scoped_facts[fact.id] = fact
 
-            dist = matched_distances.get(fact.id, 1.0)
-
-            # Relevant if keyword overlap exists OR strong vector similarity (distance < 0.45)
-            is_relevant = bool(common) or (dist < 0.45)
-
-            if is_relevant:
-                if fact.verification_state in VERIFIED_FACT_STATES:
-                    if fact not in relevant_verified_facts:
-                        relevant_verified_facts.append(fact)
-                elif fact.verification_state == FactVerificationState.UNREVIEWED.value:
-                    if fact not in relevant_unreviewed_facts:
-                        relevant_unreviewed_facts.append(fact)
-
-        relevant = {fact.id: fact for fact in sorted(relevant_verified_facts, key=lambda fact: fact.id)}
-        lexical = [fact_id for fact_id, score in BM25Ranker({
-            key: str(fact.value_json) for key, fact in relevant.items()
-        }).rank(norm_q) if score > 0]
-        semantic = sorted(
-            (key for key in relevant if key in matched_distances),
-            key=lambda key: (matched_distances[key], key),
+        # Similarity can rank retrieval results, but never establish support by itself.
+        ranked, missing_terms = _grounded_texts(
+            norm_q,
+            {key: _values_as_text(scoped_facts[key].value_json) for key in sorted(scoped_facts)},
+            self.minimum_coverage,
         )
-        # Feature-hashed vectors can collide on unrelated technical terms. Preserve
-        # positive lexical matches and use the vector results to fill remaining slots.
-        ranked = list(dict.fromkeys([*lexical, *semantic, *relevant]))
-        relevant_verified_facts = [relevant[key] for key in ranked[:top_k]]
+        for key, _ in sorted(ranked, key=lambda hit: (
+            -hit[1],
+            min(matched_distances.get(hit[0], 1.0), min_relevance_distance),
+            hit[0],
+        )):
+            fact = scoped_facts[key]
+            if fact.verification_state in VERIFIED_FACT_STATES:
+                relevant_verified_facts.append(fact)
+            else:
+                relevant_unreviewed_facts.append(fact)
+        relevant_verified_facts = relevant_verified_facts[:top_k]
         if relevant_verified_facts:
             current_versions = dict(session.execute(
                 select(CandidateFact.id, CandidateFact.value_hash).where(
@@ -340,7 +385,8 @@ class CandidateTruthRAG:
                 confidence=0.0,
                 fact_ids=[],
                 provenance=[],
-                evidence_gaps=[f"No verified candidate evidence found supporting: '{norm_q}'."],
+                evidence_gaps=[f"No verified candidate evidence found supporting: '{norm_q}'."]
+                + ([f"Missing evidence for {', '.join(sorted(missing_terms))}."] if missing_terms else []),
                 verification_warning="No grounded evidence available to synthesize an answer.",
                 masked_entities=[],
             )

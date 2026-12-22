@@ -495,7 +495,7 @@ def answer_application_question(
             "fact_ids": [],
             "confidence": 0.0,
             "provenance": [],
-            "evidence_gaps": [f"No verified CandidateFact records exist supporting '{payload.question}'."],
+            "evidence_gaps": rag_res.evidence_gaps,
             "verification_warning": "No grounded evidence available to synthesize an answer.",
         }
 
@@ -519,7 +519,7 @@ def answer_application_question(
         "fact_ids": [],
         "confidence": 0.5,
         "provenance": [],
-        "evidence_gaps": ["No verified CandidateFact records exist. Answer synthesized from unverified user profile text."],
+        "evidence_gaps": rag_res.evidence_gaps,
         "verification_warning": "Generated from unverified user profile text. Review required before submission.",
     }
 
