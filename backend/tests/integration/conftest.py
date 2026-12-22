@@ -1,4 +1,5 @@
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -64,7 +65,13 @@ class PostgresDatabase:
 @pytest.fixture
 def postgres_database(verified_postgres_test_url):
     """Dedicated jobpilot_test database with one disposable schema per test."""
-    url = verified_postgres_test_url
+    with isolated_postgres_schema(verified_postgres_test_url) as database:
+        yield database
+
+
+@contextmanager
+def isolated_postgres_schema(url):
+    """Open an additional disposable schema on the already verified test database."""
     schema = f"jobpilot_test_{uuid4().hex}"
     admin_engine = create_engine(url, connect_args=postgres_connect_args(url), hide_parameters=True)
     engine: Engine | None = None

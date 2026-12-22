@@ -10,14 +10,14 @@ Verifies:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 import uuid
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from backend.app.adapters.storage import EvidenceStorage
 from backend.app.db.models import (
@@ -56,25 +56,52 @@ from backend.app.services.data_portability import (
     export_dataset,
     preview_import_dataset,
 )
-from backend.tests.sqlite_fixtures import load_migrated_sqlite_schema
+from backend.tests.sqlite_fixtures import create_migrated_sqlite_engine
+from conftest import isolated_postgres_schema, upgrade
 
 
 def local_headers() -> dict[str, str]:
     return {"host": "localhost", "origin": "http://localhost"}
 
 
+@contextmanager
+def migrated_portability_engine(request, backend):
+    if backend == "postgres":
+        url = request.getfixturevalue("verified_postgres_test_url")
+        with isolated_postgres_schema(url) as database:
+            upgrade(database)
+            yield database.engine
+        return
+
+    engine = create_migrated_sqlite_engine()
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)])
+def portability_backend(request):
+    return request.param
+
+
 @pytest.fixture
-def populated_engine(tmp_path, monkeypatch):
+def populated_engine(tmp_path, monkeypatch, request, portability_backend):
+    with migrated_portability_engine(request, portability_backend) as engine:
+        seed_portable_archive(engine, tmp_path, monkeypatch)
+        yield engine
+
+
+@pytest.fixture
+def clean_portability_engine(request, portability_backend):
+    with migrated_portability_engine(request, portability_backend) as engine:
+        yield engine
+
+
+def seed_portable_archive(engine, tmp_path, monkeypatch):
     source_storage_root = tmp_path / "origin_evidence"
     monkeypatch.setenv("EVIDENCE_STORAGE_ROOT", str(source_storage_root))
     storage = EvidenceStorage(EvidenceSettings(storage_root=source_storage_root))
-    engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    load_migrated_sqlite_schema(engine)
-
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory() as session:
         # 1. Candidate Profile
@@ -101,6 +128,7 @@ def populated_engine(tmp_path, monkeypatch):
                 is_enabled=True,
             )
             session.add(js)
+            session.flush()
 
         # 4. Employer Subscriptions
         sub_id = str(uuid.uuid4())
@@ -114,6 +142,7 @@ def populated_engine(tmp_path, monkeypatch):
             lease_expires_at=datetime.now(timezone.utc),
         )
         session.add(sub)
+        session.flush()
 
         # 5. Discovery Runs
         run_id = str(uuid.uuid4())
@@ -126,6 +155,7 @@ def populated_engine(tmp_path, monkeypatch):
             items_new_count=1,
         )
         session.add(run)
+        session.flush()
 
         # 6. Job Postings
         posting_pk = str(uuid.uuid4())
@@ -139,6 +169,7 @@ def populated_engine(tmp_path, monkeypatch):
             last_seen_run_id=run_id,
         )
         session.add(job)
+        session.flush()
 
         # 7. Job Posting Snapshots
         snap_id = str(uuid.uuid4())
@@ -209,6 +240,7 @@ def populated_engine(tmp_path, monkeypatch):
             byte_size=staged.byte_size,
         )
         session.add(blob)
+        session.flush()
 
         ver_id = str(uuid.uuid4())
         ver = CandidateDocumentVersion(
@@ -231,6 +263,7 @@ def populated_engine(tmp_path, monkeypatch):
             verification_state="USER_VERIFIED",
         )
         session.add(fact)
+        session.flush()
 
         # 15. Candidate Fact Evidence
         ev_id = str(uuid.uuid4())
@@ -269,6 +302,7 @@ def populated_engine(tmp_path, monkeypatch):
             version=1,
         )
         session.add(app_model)
+        session.flush()
 
         # 18. Application Status History
         hist = ApplicationStatusHistory(
@@ -298,7 +332,6 @@ def populated_engine(tmp_path, monkeypatch):
 
         session.commit()
 
-    return engine
 
 
 def test_export_contains_all_entities_without_secrets(populated_engine):
@@ -389,20 +422,12 @@ def test_commit_overwrite_existing_false_preserves_destination_data(populated_en
         assert p.headline == "Principal Distributed Systems Architect"
 
 
-def test_fresh_instance_full_round_trip_restore(populated_engine, tmp_path):
+def test_fresh_instance_full_round_trip_restore(populated_engine, clean_portability_engine, tmp_path):
     factory = sessionmaker(bind=populated_engine, expire_on_commit=False)
     with factory() as session:
         bundle = export_dataset(session)
 
-    # Create completely clean destination database
-    clean_engine = create_engine(
-        "sqlite+pysqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    load_migrated_sqlite_schema(clean_engine)
-
-    clean_factory = sessionmaker(bind=clean_engine, expire_on_commit=False)
+    clean_factory = sessionmaker(bind=clean_portability_engine, expire_on_commit=False)
     restored_storage_root = tmp_path / "restored_evidence"
     with clean_factory() as clean_session:
         # Preview into clean instance
@@ -455,3 +480,58 @@ def test_fresh_instance_full_round_trip_restore(populated_engine, tmp_path):
         orig_counts = bundle["manifest"]["record_counts"]
         restored_counts = restored_bundle["manifest"]["record_counts"]
         assert orig_counts == restored_counts
+
+
+def test_changed_payload_cannot_reuse_a_verified_archive_checksum(populated_engine):
+    factory = sessionmaker(bind=populated_engine, expire_on_commit=False)
+    with factory() as session:
+        archive = export_dataset(session)
+        verified = preview_import_dataset(session, archive)
+        assert verified["is_valid"]
+        assert verified["checksum_verified"]
+
+        archive["candidate_profile"]["name"] = "Changed after export"
+        tampered = preview_import_dataset(session, archive)
+        assert not tampered["is_valid"]
+        assert not tampered["checksum_verified"]
+        with pytest.raises(DataPortabilityError, match="IMPORT_VALIDATION_FAILED|CHECKSUM_MISMATCH"):
+            commit_import_dataset(session, archive, preview_token=verified["preview_token"], overwrite_existing=True)
+
+    with factory() as session:
+        assert session.get(CandidateProfile, "default").name == "Elena Rostova"
+
+
+def test_restore_rolls_back_flushed_profile_and_answer_changes(populated_engine):
+    factory = sessionmaker(bind=populated_engine, expire_on_commit=False)
+    writes = set()
+
+    def interrupt_after_flush(session, _context):
+        changed = {type(row) for row in session.dirty if isinstance(row, (CandidateProfile, AnswerBankItem))}
+        writes.update(changed)
+        if CandidateProfile in changed:
+            raise RuntimeError("Synthetic portability transaction interruption")
+
+    with factory() as session:
+        profile = session.get(CandidateProfile, "default")
+        answer = session.scalars(select(AnswerBankItem)).one()
+        original_name = profile.name
+        original_answer = answer.answer
+        answer_id = answer.id
+        archive = export_dataset(session)
+        archive["candidate_profile"]["name"] = "Imported candidate"
+        archive["answer_bank_items"][0]["answer"] = "Imported answer"
+        archive["manifest"]["checksum_sha256"] = compute_bundle_checksum(archive)
+        preview = preview_import_dataset(session, archive)
+        assert preview["is_valid"] and preview["checksum_verified"]
+
+        event.listen(session, "after_flush", interrupt_after_flush)
+        try:
+            with pytest.raises(DataPortabilityError, match="Database transaction rolled back"):
+                commit_import_dataset(session, archive, preview_token=preview["preview_token"], overwrite_existing=True)
+        finally:
+            event.remove(session, "after_flush", interrupt_after_flush)
+
+    assert writes == {CandidateProfile, AnswerBankItem}
+    with factory() as session:
+        assert session.get(CandidateProfile, "default").name == original_name
+        assert session.get(AnswerBankItem, answer_id).answer == original_answer
