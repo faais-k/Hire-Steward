@@ -1,7 +1,7 @@
 """Unit tests for Data Portability checksum integrity and atomic restoration."""
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -16,6 +16,7 @@ from backend.app.db.models import (
 )
 from backend.app.domain.data_portability import (
     DataPortabilityError,
+    compute_bundle_checksum,
     validate_import_bundle_manifest,
 )
 from backend.app.services.data_portability import (
@@ -162,10 +163,43 @@ def test_atomic_rollback_on_failure(test_db: Session):
         {"id": "app-1", "job_posting_id": None, "status": "INVALID_STATUS"}
     ]
     # Recompute valid checksum for this payload so it passes preview but fails DB execution
-    from backend.app.domain.data_portability import compute_bundle_checksum
     bundle["manifest"]["checksum_sha256"] = compute_bundle_checksum(bundle)
 
     token = preview_import_dataset(test_db, bundle)["preview_token"]
     with pytest.raises(DataPortabilityError) as exc_info:
         commit_import_dataset(test_db, bundle, preview_token=token)
     assert "IMPORT_FAILED" in str(exc_info.value)
+
+
+def test_import_failure_after_flush_restores_profile_and_reviewed_answer(test_db: Session, tmp_path):
+    profile = CandidateProfile(id="default", name="Original candidate")
+    answer = create_answer_item(test_db, question="Original question", answer="Original answer",
+                                category="general", reuse_consent=True)
+    test_db.add(profile)
+    test_db.commit()
+    answer_id = answer.id
+    bundle = export_dataset(test_db, storage_root=tmp_path)
+    bundle["candidate_profile"]["name"] = "Imported candidate"
+    bundle["answer_bank_items"][0]["answer"] = "Imported answer"
+    bundle["manifest"]["checksum_sha256"] = compute_bundle_checksum(bundle)
+    preview = preview_import_dataset(test_db, bundle)
+    assert preview["is_valid"]
+    writes_observed = []
+
+    def fail_after_flush(session, _context):
+        if any(isinstance(row, (CandidateProfile, AnswerBankItem)) for row in session.dirty):
+            writes_observed.append(True)
+            raise RuntimeError("synthetic restore failure after SQL execution")
+
+    event.listen(test_db, "after_flush", fail_after_flush)
+    try:
+        with pytest.raises(DataPortabilityError, match="Database transaction rolled back"):
+            commit_import_dataset(
+                test_db, bundle, preview_token=preview["preview_token"],
+                overwrite_existing=True, storage_root=tmp_path,
+            )
+    finally:
+        event.remove(test_db, "after_flush", fail_after_flush)
+    assert writes_observed
+    assert test_db.get(CandidateProfile, "default").name == "Original candidate"
+    assert test_db.get(AnswerBankItem, answer_id).answer == "Original answer"

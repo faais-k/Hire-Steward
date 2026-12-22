@@ -13,7 +13,7 @@ Audit baseline `76141ab679c6de11ccecbea279c72f88df889704`. This run starts at `2
 | HS-06 | P2 | CODE_COMPLETE_UNVERIFIED | 30 synthetic reposts, 50 negatives, and mounted detail check passed. |
 | HS-07 | P2 | BLOCKED_OWNER | Synthetic benchmark available. Need 50 human-labeled queries and approved local corpus. |
 | HS-08 | P2 | NOT_A_DEFECT | Bound handoff rejects four missing gates. Manual record is a candidate attestation. |
-| HS-09 | P2 | TODO | Characterization and complexity inventory run. Refactor outstanding. |
+| HS-09 | P2 | CODE_COMPLETE_UNVERIFIED | Atomic import split. 34 focused checks passed. Other rank-F paths remain. |
 | HS-10 | P2 | IN_PROGRESS | Filelock resolved 30 advisories. Six affected packages remain. |
 | HS-11 | P1 | IN_PROGRESS | Existing service-container workflow can verify this branch. |
 | HS-12 | P2 | BLOCKED_OWNER | Three live ATS reads passed. Approved AI calls, test inbox and Lever sandbox pending. |
@@ -90,8 +90,31 @@ The generator is initialized before product changes. Each invocation writes its 
 
 ## HS-09 — Portability complexity
 
-- The redacted complexity inventory is retained locally. `radon cc -n F -s backend/app` still reports `commit_import_dataset` at 222, `export_dataset` at 76 and `_preview_import_dataset` at 60.
-- The existing complete export/import round trip and API contract passed in the compatibility rerun. The decomposition and remaining complexity targets have not been implemented.
+- Added a characterization test that fails after SQL flush. It proves both the profile and Answer Bank changes roll back. The pre-refactor characterization run exited 0 with 5 tests. Existing tests cover portable round-trip fidelity, content hashes and secret scrubbing.
+- `commit_import_dataset` now coordinates validation and 23 named restore phases within the original transaction. Validation, single-savepoint ownership, flush order, filesystem staging and failure handling preserve the original order. A late database failure can still leave an unreferenced, content-addressed blob.
+- `radon cc -n A -s backend/app/services/data_portability.py` measured the import entry point at CC 8, down from 222. Restore methods peak at 21. The focused portability checks exited 0 with 34 passed. File changes are limited to the portability service and its remediation tests.
+- Rank F inventory after the split (22 functions). Export and preview and the submission and policy paths still need separate characterization before refactoring.
+
+| Module | Remaining functions and CC |
+|---|---|
+| adapters/lever | parse_posting_payload 68 |
+| api/routes/application_tracking | _build_manual_handoff_packet 57 |
+| api/routes/job_discovery | list_job_postings 75, get_job_detail 43 |
+| domain/application_preparation | generate_tailored_resume 66 |
+| domain/candidate_profile | calculate_profile_completeness 50 |
+| domain/data_portability | validate_bundle_entity_records 64 |
+| domain/job_matching | assess_job_match 131, evaluate_requirement 125 |
+| services/ai_service | execute_task 92 |
+| services/background_worker | _poll_scheduled_discovery 54 |
+| services/candidate_evidence | finalize_document_version 52 |
+| services/data_portability | export_dataset 76, _preview_import_dataset 60 |
+| services/document_parser | parse_xlsx 74 |
+| services/interview_simulator | evaluate_interview_answer 44 |
+| services/job_discovery | orchestrate_discovery_run 48 |
+| services/job_matching | load_candidate_evidence 68 |
+| services/local_campaign | validate_candidate_packet 41 |
+| services/simulation_service | execute_simulation 120 |
+| services/submission_eligibility | evaluate_compensation_eligibility 43, evaluate_same_company_cooldown 41 |
 
 ## HS-10 — Dependencies
 

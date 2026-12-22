@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
@@ -1086,20 +1086,9 @@ def _advance_imported_serial_ids(
     )
 
 
-def commit_import_dataset(
-    session: Session,
-    bundle: dict[str, Any],
-    *,
-    preview_token: str,
-    overwrite_existing: bool = False,
-    storage_root: Path | None = None,
-) -> dict[str, Any]:
-    """Commit validated import bundle atomically within database transaction.
-
-    Defaults to overwrite_existing = False to protect user state.
-    Binds preview_token to guarantee no unexpected state changes.
-    Restores entities in strict topological dependency order.
-    """
+def _validate_import_commit(
+    session: Session, bundle: dict[str, Any], preview_token: str,
+) -> DestinationRows:
     try:
         preview, destination_rows = _preview_import_dataset(session, bundle, lock_rows=True)
     except DBAPIError as exc:
@@ -1119,7 +1108,841 @@ def commit_import_dataset(
             "PREVIEW_TOKEN_MISMATCH: The import payload or database state has changed since preview.",
             "PREVIEW_TOKEN_MISMATCH",
         )
+    return destination_rows
 
+
+@dataclass(slots=True)
+class _ImportRestore:
+    """Apply a validated bundle in dependency order inside the caller's transaction."""
+
+    session: Session
+    bundle: dict[str, Any]
+    overwrite_existing: bool
+    destination_rows: DestinationRows
+    existing_tables: set[str]
+    storage: EvidenceStorage
+    incoming_blobs: dict[str, tuple[dict[str, Any], bytes | None]]
+    pending_blob_bytes: list[bytes]
+    restored_counts: dict[str, int]
+
+    def existing_row[Model: Base](self, model: type[Model], primary_key: str | int) -> Model | None:
+        # Keep the locked preview's insert/update decisions stable during application.
+        return cast(Model | None, self.destination_rows.get((model, primary_key)))
+
+    def protect_current_applications(self) -> None:
+        if self.overwrite_existing:
+            for (model, _), existing in self.destination_rows.items():
+                if model is TrackedApplication and not _preserve_application_overlap(existing):
+                    update_current_application(self.session, cast(TrackedApplication, existing))
+
+    def restore_job_sources(self) -> None:
+        if "job_sources" in self.existing_tables:
+            incoming_sources = self.bundle.get("job_sources") or []
+            for s in incoming_sources:
+                if not isinstance(s, dict) or not s.get("source_name"):
+                    continue
+                existing_src = self.existing_row(JobSource, s["source_name"])
+                if existing_src is not None:
+                    if self.overwrite_existing:
+                        existing_src.display_name = s.get("display_name", existing_src.display_name)
+                        existing_src.capability_status = s.get("capability_status", existing_src.capability_status)
+                        existing_src.is_enabled = s.get("is_enabled", existing_src.is_enabled)
+                        existing_src.terms_reviewed_at = _parse_dt(s.get("terms_reviewed_at")) or existing_src.terms_reviewed_at
+                        existing_src.terms_review_reference = s.get("terms_review_reference", existing_src.terms_review_reference)
+                        existing_src.rate_limit_requests_per_minute = s.get("rate_limit_requests_per_minute", existing_src.rate_limit_requests_per_minute)
+                        existing_src.min_poll_interval_seconds = s.get("min_poll_interval_seconds", existing_src.min_poll_interval_seconds)
+                        self.restored_counts["job_sources"] += 1
+                else:
+                    new_src = JobSource(
+                        source_name=s["source_name"],
+                        display_name=s.get("display_name", s["source_name"]),
+                        capability_status=s.get("capability_status", "NEEDS_REVIEW"),
+                        is_enabled=s.get("is_enabled", False),
+                        terms_reviewed_at=_parse_dt(s.get("terms_reviewed_at")),
+                        terms_review_reference=s.get("terms_review_reference"),
+                        rate_limit_requests_per_minute=s.get("rate_limit_requests_per_minute", 10),
+                        min_poll_interval_seconds=s.get("min_poll_interval_seconds", 43200),
+                    )
+                    self.session.add(new_src)
+                    self.restored_counts["job_sources"] += 1
+
+    def restore_employer_subscriptions(self) -> None:
+        if "employer_subscriptions" in self.existing_tables:
+            incoming_subs = self.bundle.get("employer_subscriptions") or []
+            for sub in incoming_subs:
+                if not isinstance(sub, dict) or not sub.get("id"):
+                    continue
+                existing_sub = self.existing_row(EmployerSubscription, sub["id"])
+                if existing_sub is not None:
+                    if self.overwrite_existing:
+                        existing_sub.source_name = sub.get("source_name", existing_sub.source_name)
+                        existing_sub.employer_handle = sub.get("employer_handle", existing_sub.employer_handle)
+                        existing_sub.display_name = sub.get("display_name", existing_sub.display_name)
+                        existing_sub.is_enabled = sub.get("is_enabled", existing_sub.is_enabled)
+                        self.restored_counts["employer_subscriptions"] += 1
+                else:
+                    new_sub = EmployerSubscription(
+                        id=sub["id"],
+                        source_name=sub["source_name"],
+                        employer_handle=sub["employer_handle"],
+                        display_name=sub.get("display_name"),
+                        is_enabled=sub.get("is_enabled", True),
+                    )
+                    self.session.add(new_sub)
+                    self.restored_counts["employer_subscriptions"] += 1
+
+    def restore_discovery_runs(self) -> None:
+        if "discovery_runs" in self.existing_tables:
+            incoming_runs = self.bundle.get("discovery_runs") or []
+            for r in incoming_runs:
+                if not isinstance(r, dict) or not r.get("id"):
+                    continue
+                existing_run = self.existing_row(DiscoveryRun, r["id"])
+                if existing_run is not None:
+                    if self.overwrite_existing:
+                        existing_run.status = r.get("status", existing_run.status)
+                        existing_run.started_at = _parse_dt(r.get("started_at")) or existing_run.started_at
+                        existing_run.finished_at = _parse_dt(r.get("finished_at"))
+                        existing_run.current_skip = r.get("current_skip", existing_run.current_skip)
+                        existing_run.current_page_index = r.get("current_page_index", existing_run.current_page_index)
+                        existing_run.page_limit = r.get("page_limit", existing_run.page_limit)
+                        existing_run.items_seen_count = r.get("items_seen_count", existing_run.items_seen_count)
+                        existing_run.items_new_count = r.get("items_new_count", existing_run.items_new_count)
+                        existing_run.items_updated_count = r.get("items_updated_count", existing_run.items_updated_count)
+                        existing_run.items_duplicate_count = r.get("items_duplicate_count", existing_run.items_duplicate_count)
+                        existing_run.error_code = r.get("error_code", existing_run.error_code)
+                        existing_run.error_message_redacted = r.get("error_message_redacted", existing_run.error_message_redacted)
+                        self.restored_counts["discovery_runs"] += 1
+                else:
+                    new_run = DiscoveryRun(
+                        id=r["id"],
+                        subscription_id=r["subscription_id"],
+                        status=r.get("status", "PENDING"),
+                        started_at=_parse_dt(r.get("started_at")) or datetime.now(timezone.utc),
+                        finished_at=_parse_dt(r.get("finished_at")),
+                        current_skip=r.get("current_skip", 0),
+                        current_page_index=r.get("current_page_index", 0),
+                        page_limit=r.get("page_limit", 100),
+                        items_seen_count=r.get("items_seen_count", 0),
+                        items_new_count=r.get("items_new_count", 0),
+                        items_updated_count=r.get("items_updated_count", 0),
+                        items_duplicate_count=r.get("items_duplicate_count", 0),
+                        error_code=r.get("error_code"),
+                        error_message_redacted=r.get("error_message_redacted"),
+                    )
+                    self.session.add(new_run)
+                    self.restored_counts["discovery_runs"] += 1
+
+    def restore_job_postings(self) -> None:
+        if "job_postings" in self.existing_tables:
+            incoming_postings = self.bundle.get("job_postings") or []
+            for p in incoming_postings:
+                if not isinstance(p, dict) or not p.get("id"):
+                    continue
+                existing_posting = self.existing_row(JobPosting, p["id"])
+                if existing_posting is not None:
+                    if self.overwrite_existing:
+                        existing_posting.subscription_id = p.get("subscription_id", existing_posting.subscription_id)
+                        existing_posting.posting_id = p.get("posting_id", existing_posting.posting_id)
+                        existing_posting.current_raw_hash = p.get("current_raw_hash", existing_posting.current_raw_hash)
+                        existing_posting.lifecycle_status = p.get("lifecycle_status", existing_posting.lifecycle_status)
+                        existing_posting.consecutive_misses_count = p.get("consecutive_misses_count", existing_posting.consecutive_misses_count)
+                        existing_posting.version = p.get("version", existing_posting.version)
+                        existing_posting.last_observed_at = _parse_dt(p.get("last_observed_at")) or existing_posting.last_observed_at
+                        existing_posting.last_seen_run_id = p.get("last_seen_run_id", existing_posting.last_seen_run_id)
+                        existing_posting.public_snapshot_observation = None
+                        self.restored_counts["job_postings"] += 1
+                else:
+                    new_posting = JobPosting(
+                        id=p["id"],
+                        subscription_id=p["subscription_id"],
+                        posting_id=p["posting_id"],
+                        current_raw_hash=p["current_raw_hash"],
+                        lifecycle_status=p.get("lifecycle_status", "ACTIVE"),
+                        consecutive_misses_count=p.get("consecutive_misses_count", 0),
+                        version=p.get("version", 1),
+                        first_observed_at=_parse_dt(p.get("first_observed_at")) or datetime.now(timezone.utc),
+                        last_observed_at=_parse_dt(p.get("last_observed_at")) or datetime.now(timezone.utc),
+                        last_seen_run_id=p["last_seen_run_id"],
+                    )
+                    self.session.add(new_posting)
+                    self.restored_counts["job_postings"] += 1
+
+    def restore_job_snapshots(self) -> None:
+        if "job_posting_snapshots" in self.existing_tables:
+            incoming_snapshots = self.bundle.get("job_posting_snapshots") or []
+            for sn in incoming_snapshots:
+                if not isinstance(sn, dict) or not sn.get("id"):
+                    continue
+                existing_sn = self.existing_row(JobPostingSnapshot, sn["id"])
+                if existing_sn is not None:
+                    if self.overwrite_existing:
+                        existing_sn.title = sn.get("title", existing_sn.title)
+                        existing_sn.location = sn.get("location", existing_sn.location)
+                        existing_sn.commitment = sn.get("commitment", existing_sn.commitment)
+                        existing_sn.team = sn.get("team", existing_sn.team)
+                        existing_sn.department = sn.get("department", existing_sn.department)
+                        existing_sn.level = sn.get("level", existing_sn.level)
+                        existing_sn.workplace_type = sn.get("workplace_type", existing_sn.workplace_type)
+                        existing_sn.published_at = _parse_dt(sn.get("published_at"))
+                        existing_sn.publication_date_status = sn.get("publication_date_status", existing_sn.publication_date_status)
+                        existing_sn.raw_created_at_ms = sn.get("raw_created_at_ms", existing_sn.raw_created_at_ms)
+                        existing_sn.canonical_url = sn.get("canonical_url", existing_sn.canonical_url)
+                        existing_sn.apply_url = sn.get("apply_url", existing_sn.apply_url)
+                        existing_sn.description_plain = sn.get("description_plain", existing_sn.description_plain)
+                        existing_sn.description_html = sn.get("description_html", existing_sn.description_html)
+                        existing_sn.lists_json = sn.get("lists_json", existing_sn.lists_json)
+                        existing_sn.additional_plain = sn.get("additional_plain", existing_sn.additional_plain)
+                        self.restored_counts["job_posting_snapshots"] += 1
+                else:
+                    new_sn = JobPostingSnapshot(
+                        id=sn["id"],
+                        subscription_id=sn["subscription_id"],
+                        posting_id=sn["posting_id"],
+                        run_id=sn["run_id"],
+                        source_raw_hash=sn["source_raw_hash"],
+                        title=sn["title"],
+                        location=sn.get("location"),
+                        commitment=sn.get("commitment"),
+                        team=sn.get("team"),
+                        department=sn.get("department"),
+                        level=sn.get("level"),
+                        workplace_type=sn.get("workplace_type"),
+                        published_at=_parse_dt(sn.get("published_at")),
+                        publication_date_status=sn.get("publication_date_status", "UNKNOWN"),
+                        raw_created_at_ms=sn.get("raw_created_at_ms"),
+                        canonical_url=sn.get("canonical_url"),
+                        apply_url=sn.get("apply_url"),
+                        description_plain=sn.get("description_plain", ""),
+                        description_html=sn.get("description_html"),
+                        lists_json=sn.get("lists_json", []),
+                        additional_plain=sn.get("additional_plain"),
+                        captured_at=_parse_dt(sn.get("captured_at")) or datetime.now(timezone.utc),
+                    )
+                    self.session.add(new_sn)
+                    self.restored_counts["job_posting_snapshots"] += 1
+
+    def restore_compensation_preferences(self) -> None:
+        if "compensation_preferences" in self.existing_tables:
+            incoming_comp = self.bundle.get("compensation_preferences") or []
+            if incoming_comp and isinstance(incoming_comp, list):
+                pref_data = incoming_comp[0]
+                amount = _parse_dec(pref_data.get("amount"))
+                remote = _parse_dec(pref_data.get("remote_compensation_floor_inr_monthly"))
+                onsite_hybrid = _parse_dec(pref_data.get("onsite_hybrid_compensation_floor_inr_monthly"))
+                existing_cp = self.existing_row(CompensationPreference, 1)
+                if existing_cp is not None:
+                    if self.overwrite_existing:
+                        if amount is not None:
+                            existing_cp.amount = amount
+                        existing_cp.currency = pref_data.get("currency", existing_cp.currency)
+                        existing_cp.period = pref_data.get("period", existing_cp.period)
+                        existing_cp.version = pref_data.get("version", existing_cp.version)
+                        existing_cp.remote_compensation_floor_inr_monthly = remote
+                        existing_cp.onsite_hybrid_compensation_floor_inr_monthly = onsite_hybrid
+                        self.restored_counts["compensation_preferences"] = 1
+                else:
+                    new_cp = CompensationPreference(
+                        id=1,
+                        amount=amount if amount is not None else Decimal("0.00"),
+                        currency=pref_data.get("currency", "INR"),
+                        period=pref_data.get("period", "YEAR"),
+                        version=pref_data.get("version", 1),
+                        remote_compensation_floor_inr_monthly=remote,
+                        onsite_hybrid_compensation_floor_inr_monthly=onsite_hybrid,
+                    )
+                    self.session.add(new_cp)
+                    self.restored_counts["compensation_preferences"] = 1
+
+    def restore_compensation_audits(self) -> None:
+        if "compensation_preference_audits" in self.existing_tables:
+            incoming_audits = self.bundle.get("compensation_preference_audits") or []
+            new_audit_ids = []
+            for a in incoming_audits:
+                if not isinstance(a, dict) or not a.get("id"):
+                    continue
+                existing_audit = self.existing_row(CompensationPreferenceAudit, a["id"])
+                if existing_audit is not None:
+                    if self.overwrite_existing:
+                        existing_audit.previous_amount = _parse_dec(a.get("previous_amount")) or existing_audit.previous_amount
+                        existing_audit.new_amount = _parse_dec(a.get("new_amount")) or existing_audit.new_amount
+                        existing_audit.currency = a.get("currency", existing_audit.currency)
+                        existing_audit.period = a.get("period", existing_audit.period)
+                        existing_audit.settings_version = a.get("settings_version", existing_audit.settings_version)
+                        existing_audit.actor_type = a.get("actor_type", existing_audit.actor_type)
+                        existing_audit.actor_id = a.get("actor_id", existing_audit.actor_id)
+                        self.restored_counts["compensation_preference_audits"] += 1
+                else:
+                    new_audit = CompensationPreferenceAudit(
+                        id=a["id"],
+                        preference_id=a.get("preference_id", 1),
+                        previous_amount=_parse_dec(a.get("previous_amount")) or Decimal("0.00"),
+                        new_amount=_parse_dec(a.get("new_amount")) or Decimal("0.00"),
+                        currency=a.get("currency", "INR"),
+                        period=a.get("period", "YEAR"),
+                        settings_version=a.get("settings_version", 2),
+                        actor_type=a.get("actor_type", "USER"),
+                        actor_id=a.get("actor_id", "default"),
+                        changed_at=_parse_dt(a.get("changed_at")) or datetime.now(timezone.utc),
+                    )
+                    self.session.add(new_audit)
+                    new_audit_ids.append(new_audit.id)
+                    self.restored_counts["compensation_preference_audits"] += 1
+            _advance_imported_serial_ids(self.session, CompensationPreferenceAudit, new_audit_ids)
+
+    def restore_compensation_assessments(self) -> None:
+        if "compensation_assessments" in self.existing_tables:
+            incoming_assessments = self.bundle.get("compensation_assessments") or []
+            for ca in incoming_assessments:
+                if not isinstance(ca, dict) or not ca.get("id"):
+                    continue
+                existing_ca = self.existing_row(CompensationAssessment, ca["id"])
+                if existing_ca is not None and (
+                    not self.overwrite_existing
+                    or existing_ca.evidence_verification_state == EvidenceVerificationState.VERIFIED.value
+                ):
+                    continue
+                current_status = existing_ca.reported_status if existing_ca is not None else "UNKNOWN"
+                reported_status = ReportedCompensationStatus(ca.get("source_status", current_status))
+                threshold = _parse_dec(ca.get("threshold_amount"))
+                if threshold is None:
+                    threshold = existing_ca.threshold_amount if existing_ca is not None else Decimal("0.00")
+                # A JSON checksum verifies integrity only. Verification belongs
+                # to the workspace that evaluated the underlying evidence.
+                decision = assess_compensation(
+                    CompensationEvidence(
+                        reported_status=reported_status,
+                        verification_state=EvidenceVerificationState.UNVERIFIED,
+                    ),
+                    threshold,
+                )
+                if existing_ca is not None:
+                    existing_ca.job_reference = ca.get("job_reference", existing_ca.job_reference)
+                    existing_ca.reported_status = reported_status.value
+                    existing_ca.evidence_verification_state = decision.verification_state.value
+                    existing_ca.source_amount = _parse_dec(ca.get("source_amount"))
+                    existing_ca.source_minimum = _parse_dec(ca.get("source_minimum"))
+                    existing_ca.source_maximum = _parse_dec(ca.get("source_maximum"))
+                    existing_ca.source_currency = ca.get("source_currency")
+                    existing_ca.source_period = ca.get("source_period", existing_ca.source_period)
+                    existing_ca.source_recurring = ca.get("source_recurring")
+                    existing_ca.evidence_reference = ca.get("evidence_reference")
+                    existing_ca.threshold_amount = decision.threshold_amount
+                    existing_ca.threshold_currency = ca.get("threshold_currency", existing_ca.threshold_currency)
+                    existing_ca.threshold_period = ca.get("threshold_period", existing_ca.threshold_period)
+                    existing_ca.threshold_version = ca.get("threshold_version", existing_ca.threshold_version)
+                    existing_ca.normalized_minimum_annual = decision.normalized_minimum_annual
+                    existing_ca.normalized_maximum_annual = decision.normalized_maximum_annual
+                    existing_ca.conversion_basis = decision.conversion_basis
+                    existing_ca.outcome = decision.outcome
+                    existing_ca.reason_code = decision.reason_code
+                    existing_ca.explanation = decision.explanation
+                else:
+                    new_ca = CompensationAssessment(
+                        id=ca["id"],
+                        job_reference=ca["job_reference"],
+                        reported_status=reported_status.value,
+                        evidence_verification_state=decision.verification_state.value,
+                        source_amount=_parse_dec(ca.get("source_amount")),
+                        source_minimum=_parse_dec(ca.get("source_minimum")),
+                        source_maximum=_parse_dec(ca.get("source_maximum")),
+                        source_currency=ca.get("source_currency"),
+                        source_period=ca.get("source_period", "UNKNOWN"),
+                        source_recurring=ca.get("source_recurring"),
+                        evidence_reference=ca.get("evidence_reference"),
+                        threshold_amount=decision.threshold_amount,
+                        threshold_currency=ca.get("threshold_currency", "INR"),
+                        threshold_period=ca.get("threshold_period", "YEAR"),
+                        threshold_version=ca.get("threshold_version", 1),
+                        normalized_minimum_annual=decision.normalized_minimum_annual,
+                        normalized_maximum_annual=decision.normalized_maximum_annual,
+                        conversion_basis=decision.conversion_basis,
+                        outcome=decision.outcome,
+                        reason_code=decision.reason_code,
+                        explanation=decision.explanation,
+                        created_at=_parse_dt(ca.get("created_at")) or datetime.now(timezone.utc),
+                    )
+                    self.session.add(new_ca)
+                self.restored_counts["compensation_assessments"] += 1
+
+    def restore_documents(self) -> None:
+        if "candidate_documents" in self.existing_tables:
+            incoming_docs = self.bundle.get("candidate_documents") or []
+            for d in incoming_docs:
+                if not isinstance(d, dict) or not d.get("id"):
+                    continue
+                existing_d = self.existing_row(CandidateDocument, d["id"])
+                if existing_d is not None:
+                    if self.overwrite_existing:
+                        existing_d.display_name = d.get("display_name", existing_d.display_name)
+                        existing_d.state = d.get("state", existing_d.state)
+                        existing_d.retired_at = _parse_dt(d.get("retired_at"))
+                        self.restored_counts["candidate_documents"] += 1
+                else:
+                    new_doc = CandidateDocument(
+                        id=d["id"],
+                        display_name=d.get("display_name", "Document"),
+                        state=d.get("state", "ACTIVE"),
+                        created_at=_parse_dt(d.get("created_at")) or datetime.now(timezone.utc),
+                        retired_at=_parse_dt(d.get("retired_at")),
+                    )
+                    self.session.add(new_doc)
+                    self.restored_counts["candidate_documents"] += 1
+
+    def restore_document_blobs(self) -> None:
+        if self.incoming_blobs and "candidate_document_blobs" in self.existing_tables:
+            usage = self.existing_row(CandidateEvidenceStorageUsage, 1)
+            for h, (blob, data) in self.incoming_blobs.items():
+                existing_blob = self.existing_row(CandidateDocumentBlob, h)
+                byte_size = blob["byte_size"]
+                canonical_key = storage_key_for_hash(h)
+                old_key = existing_blob.storage_key if existing_blob else blob.get("storage_key") or canonical_key
+                _blob_storage_key(h, old_key)
+                if existing_blob is not None and not self.overwrite_existing and old_key != canonical_key:
+                    self.storage.verify(old_key, h, byte_size)
+                    continue
+                if data is None:
+                    # A metadata-only legacy backup is usable if the verified bytes still exist locally.
+                    if old_key == canonical_key:
+                        self.storage.verify(old_key, h, byte_size)
+                    else:
+                        data = self.storage.read_bytes(old_key)
+                        _check_blob_bytes(data, h, byte_size)
+                if data is not None:
+                    self.pending_blob_bytes.append(data)
+
+                if existing_blob is not None:
+                    if self.overwrite_existing:
+                        existing_blob.storage_key = canonical_key
+                        existing_blob.media_type = blob.get("media_type", existing_blob.media_type)
+                        existing_blob.byte_size = byte_size
+                        self.restored_counts["candidate_document_blobs"] += 1
+                else:
+                    new_blob = CandidateDocumentBlob(
+                        content_hash=h,
+                        storage_key=canonical_key,
+                        media_type=blob.get("media_type", "text/plain"),
+                        byte_size=byte_size,
+                        created_at=_parse_dt(blob.get("created_at")) or datetime.now(timezone.utc),
+                    )
+                    self.session.add(new_blob)
+                    self.restored_counts["candidate_document_blobs"] += 1
+
+            if "candidate_evidence_storage_usage" in self.existing_tables:
+                merged_bytes = self.session.scalar(select(func.sum(CandidateDocumentBlob.byte_size))) or 0
+                reserved_bytes = usage.reserved_bytes if usage else 0
+                if merged_bytes + reserved_bytes > self.storage.settings.max_total_bytes:
+                    raise DataPortabilityError("The restore would exceed available evidence storage.", "STORAGE_LIMIT")
+                if usage is not None:
+                    if usage.committed_bytes != merged_bytes:
+                        usage.committed_bytes = merged_bytes
+                        usage.version += 1
+                else:
+                    self.session.add(CandidateEvidenceStorageUsage(
+                        id=1, committed_bytes=merged_bytes, reserved_bytes=0, version=1,
+                    ))
+
+    def restore_document_versions(self) -> None:
+        if "candidate_document_versions" in self.existing_tables:
+            incoming_versions = self.bundle.get("candidate_document_versions") or []
+            for v in incoming_versions:
+                if not isinstance(v, dict) or not v.get("id"):
+                    continue
+                existing_v = self.existing_row(CandidateDocumentVersion, v["id"])
+                if existing_v is not None:
+                    if self.overwrite_existing:
+                        existing_v.document_id = v.get("document_id", existing_v.document_id)
+                        existing_v.version_number = v.get("version_number", existing_v.version_number)
+                        existing_v.blob_hash = v.get("blob_hash", existing_v.blob_hash)
+                        existing_v.text_artifact_hash = v.get("text_artifact_hash", existing_v.text_artifact_hash)
+                        existing_v.original_filename = v.get("original_filename", existing_v.original_filename)
+                        existing_v.extraction_status = v.get("extraction_status", existing_v.extraction_status)
+                        existing_v.extraction_error_code = v.get("extraction_error_code", existing_v.extraction_error_code)
+                        existing_v.extractor_version = v.get("extractor_version", existing_v.extractor_version)
+                        self.restored_counts["candidate_document_versions"] += 1
+                else:
+                    new_v = CandidateDocumentVersion(
+                        id=v["id"],
+                        document_id=v["document_id"],
+                        version_number=v.get("version_number", 1),
+                        blob_hash=v["blob_hash"],
+                        text_artifact_hash=v.get("text_artifact_hash"),
+                        original_filename=v.get("original_filename", "uploaded_document.txt"),
+                        ingested_at=_parse_dt(v.get("ingested_at")) or datetime.now(timezone.utc),
+                        extraction_status=v.get("extraction_status", "NOT_REQUESTED"),
+                        extraction_error_code=v.get("extraction_error_code"),
+                        extractor_version=v.get("extractor_version"),
+                    )
+                    self.session.add(new_v)
+                    self.restored_counts["candidate_document_versions"] += 1
+
+    def restore_candidate_facts(self) -> None:
+        if "candidate_facts" in self.existing_tables:
+            incoming_facts = self.bundle.get("candidate_facts") or []
+            supersedes_mapping: dict[str, str | None] = {}
+            for f in incoming_facts:
+                if not isinstance(f, dict) or not f.get("id"):
+                    continue
+                val, v_hash = _portable_fact_value(f)
+                existing_f = self.existing_row(CandidateFact, f["id"])
+                if existing_f is not None:
+                    if not self.overwrite_existing or existing_f.verification_state in {
+                        FactVerificationState.CONFLICTED.value,
+                        FactVerificationState.REJECTED.value,
+                        FactVerificationState.SUPERSEDED.value,
+                    }:
+                        continue
+                    existing_f.fact_type = f.get("fact_type", existing_f.fact_type)
+                    existing_f.value_json = val
+                    existing_f.value_hash = v_hash
+                    existing_f.verification_state = f.get("verification_state", existing_f.verification_state)
+                else:
+                    new_fact = CandidateFact(
+                        id=f["id"],
+                        fact_type=f["fact_type"],
+                        value_json=val,
+                        value_hash=v_hash,
+                        verification_state=f.get("verification_state", "UNREVIEWED"),
+                        supersedes_fact_id=None,
+                        created_at=_parse_dt(f.get("created_at")) or datetime.now(timezone.utc),
+                    )
+                    self.session.add(new_fact)
+                supersedes_mapping[f["id"]] = f.get("supersedes_fact_id")
+                self.restored_counts["candidate_facts"] += 1
+
+            # Second pass: wire supersedes_fact_id
+            for fid, super_id in supersedes_mapping.items():
+                if super_id:
+                    fact_obj = self.session.get(CandidateFact, fid)
+                    if fact_obj:
+                        fact_obj.supersedes_fact_id = super_id
+
+    def restore_fact_evidence(self) -> None:
+        if "candidate_fact_evidence" in self.existing_tables:
+            incoming_evidence = self.bundle.get("candidate_fact_evidence") or []
+            for ev in incoming_evidence:
+                if not isinstance(ev, dict) or not ev.get("id"):
+                    continue
+                existing_ev = self.existing_row(CandidateFactEvidence, ev["id"])
+                if existing_ev is not None:
+                    if self.overwrite_existing:
+                        existing_ev.fact_id = ev.get("fact_id", existing_ev.fact_id)
+                        existing_ev.document_version_id = ev.get("document_version_id", existing_ev.document_version_id)
+                        existing_ev.byte_start = ev.get("byte_start", existing_ev.byte_start)
+                        existing_ev.byte_end = ev.get("byte_end", existing_ev.byte_end)
+                        existing_ev.evidence_hash = ev.get("evidence_hash", existing_ev.evidence_hash)
+                        existing_ev.method = ev.get("method", existing_ev.method)
+                        self.restored_counts["candidate_fact_evidence"] += 1
+                else:
+                    new_ev = CandidateFactEvidence(
+                        id=ev["id"],
+                        fact_id=ev["fact_id"],
+                        document_version_id=ev["document_version_id"],
+                        byte_start=ev.get("byte_start", 0),
+                        byte_end=ev.get("byte_end", 0),
+                        evidence_hash=ev.get("evidence_hash", ""),
+                        method=ev.get("method", "LOCAL_API_REPORTED"),
+                        created_at=_parse_dt(ev.get("created_at")) or datetime.now(timezone.utc),
+                    )
+                    self.session.add(new_ev)
+                    self.restored_counts["candidate_fact_evidence"] += 1
+
+    def restore_answer_bank(self) -> None:
+        if "answer_bank_items" in self.existing_tables:
+            incoming_answers = self.bundle.get("answer_bank_items") or []
+            for a in incoming_answers:
+                if not isinstance(a, dict) or not a.get("id"):
+                    continue
+                existing_a = self.existing_row(AnswerBankItem, a["id"])
+                archived = a.get("is_revoked") is True
+                consent = a.get("reuse_consent") is True and not archived
+                if existing_a is not None:
+                    if self.overwrite_existing and not existing_a.is_revoked:
+                        fact_ids = a.get("fact_ids", existing_a.fact_ids)
+                        same_content = (
+                            existing_a.question == a["question"]
+                            and existing_a.answer == a["answer"]
+                            and existing_a.fact_ids == fact_ids
+                        )
+                        existing_a.question = a["question"]
+                        existing_a.answer = a["answer"]
+                        existing_a.category = a.get("category", existing_a.category)
+                        existing_a.fact_ids = fact_ids
+                        existing_a.reuse_consent = existing_a.reuse_consent and consent and same_content
+                        existing_a.is_revoked = archived
+                        existing_a.version += 1
+                        self.restored_counts["answer_bank_items"] += 1
+                else:
+                    new_item = AnswerBankItem(
+                        id=a["id"],
+                        question=a["question"],
+                        answer=a["answer"],
+                        category=a.get("category", "general"),
+                        fact_ids=a.get("fact_ids", []),
+                        reuse_consent=consent,
+                        version=a.get("version", 1),
+                        is_revoked=archived,
+                        created_at=_parse_dt(a.get("created_at")) or datetime.now(timezone.utc),
+                    )
+                    self.session.add(new_item)
+                    self.restored_counts["answer_bank_items"] += 1
+
+    def restore_profile(self) -> None:
+        if "candidate_profiles" in self.existing_tables:
+            prof_data = self.bundle.get("candidate_profile")
+            if prof_data and isinstance(prof_data, dict):
+                existing_p = self.existing_row(CandidateProfile, "default")
+                if existing_p is None:
+                    # Reserve the singleton as an insert; never overwrite a
+                    # concurrent profile creation that was absent at preview.
+                    self.session.add(CandidateProfile(id="default"))
+                    self.session.flush()
+                    profile_service.update_profile(self.session, prof_data, preserve_skill_strings=True)
+                    self.restored_counts["candidate_profile"] = 1
+                elif self.overwrite_existing:
+                    profile_service.update_profile(self.session, prof_data, preserve_skill_strings=True)
+                    self.restored_counts["candidate_profile"] = 1
+                else:
+                    # Destination has profile and overwrite_existing is False: do not mutate!
+                    pass
+
+    def restore_settings(self) -> None:
+        if "user_settings" in self.existing_tables:
+            settings_data = self.bundle.get("user_settings")
+            if settings_data and isinstance(settings_data, dict):
+                existing_s = self.existing_row(UserSettingsModel, "default")
+                if existing_s is None:
+                    # Clean instance with no settings row
+                    existing_s = UserSettingsModel(id="default")
+                    self.session.add(existing_s)
+                    existing_s.target_roles = settings_data.get("target_roles", [])
+                    existing_s.target_locations = settings_data.get("target_locations", [])
+                    existing_s.workplace_arrangements = settings_data.get("workplace_arrangements", [])
+                    existing_s.sponsorship_requirement = settings_data.get("sponsorship_requirement", "not_required")
+                    existing_s.same_company_cooldown_days = settings_data.get("same_company_cooldown_days", 90)
+                    existing_s.daily_application_cap = settings_data.get("daily_application_cap", 5)
+                    existing_s.auto_tailor_resume = settings_data.get("auto_tailor_resume", False)
+                    existing_s.dry_run_simulation_mode = settings_data.get("dry_run_simulation_mode", True)
+                    existing_s.ai_provider_mode = settings_data.get("ai_provider_mode", "disabled")
+                    existing_s.ai_budget_limit_usd = settings_data.get("ai_budget_limit_usd", 5.0)
+                    existing_s.allow_broadened_roles = bool(settings_data.get("allow_broadened_roles", False))
+                    self.restored_counts["user_settings"] = 1
+                elif self.overwrite_existing:
+                    existing_s.target_roles = settings_data.get("target_roles", existing_s.target_roles)
+                    existing_s.target_locations = settings_data.get("target_locations", existing_s.target_locations)
+                    existing_s.workplace_arrangements = settings_data.get("workplace_arrangements", existing_s.workplace_arrangements)
+                    existing_s.sponsorship_requirement = settings_data.get("sponsorship_requirement", existing_s.sponsorship_requirement)
+                    existing_s.same_company_cooldown_days = settings_data.get("same_company_cooldown_days", existing_s.same_company_cooldown_days)
+                    existing_s.daily_application_cap = settings_data.get("daily_application_cap", existing_s.daily_application_cap)
+                    existing_s.auto_tailor_resume = settings_data.get("auto_tailor_resume", existing_s.auto_tailor_resume)
+                    existing_s.dry_run_simulation_mode = settings_data.get("dry_run_simulation_mode", existing_s.dry_run_simulation_mode)
+                    existing_s.ai_provider_mode = settings_data.get("ai_provider_mode", existing_s.ai_provider_mode)
+                    existing_s.ai_budget_limit_usd = settings_data.get("ai_budget_limit_usd", existing_s.ai_budget_limit_usd)
+                    existing_s.allow_broadened_roles = bool(settings_data.get("allow_broadened_roles", getattr(existing_s, "allow_broadened_roles", False)))
+                    self.restored_counts["user_settings"] = 1
+                else:
+                    # Destination has settings and overwrite_existing is False: do not mutate!
+                    pass
+
+    def restore_tracked_applications(self) -> None:
+        if "tracked_applications" in self.existing_tables:
+            for app_data in (self.bundle.get("tracked_applications") or []):
+                if not isinstance(app_data, dict) or not app_data.get("id"):
+                    continue
+                existing_app = self.existing_row(TrackedApplication, app_data["id"])
+                if existing_app is not None:
+                    if self.overwrite_existing and not _preserve_application_overlap(existing_app):
+                        existing_app.status = app_data.get("status", existing_app.status)
+                        existing_app.notes = app_data.get("notes", existing_app.notes)
+                        existing_app.follow_up_deadline = _parse_dt(app_data.get("follow_up_deadline"))
+                        existing_app.next_interview_at = _parse_dt(app_data.get("next_interview_at"))
+                        existing_app.applied_at = _parse_dt(app_data.get("applied_at"))
+                        existing_app.last_status_change_at = _parse_dt(app_data.get("last_status_change_at")) or existing_app.last_status_change_at
+                        existing_app.submitted_resume_snapshot = app_data.get("submitted_resume_snapshot", existing_app.submitted_resume_snapshot)
+                        existing_app.submitted_cover_letter_snapshot = app_data.get("submitted_cover_letter_snapshot", existing_app.submitted_cover_letter_snapshot)
+                        existing_app.submitted_resume_sha256 = app_data.get("submitted_resume_sha256", existing_app.submitted_resume_sha256)
+                        existing_app.submitted_cover_letter_sha256 = app_data.get("submitted_cover_letter_sha256", existing_app.submitted_cover_letter_sha256)
+                        existing_app.reviewed_resume_markdown = app_data.get("reviewed_resume_markdown", existing_app.reviewed_resume_markdown)
+                        existing_app.reviewed_cover_letter_markdown = app_data.get("reviewed_cover_letter_markdown", existing_app.reviewed_cover_letter_markdown)
+                        existing_app.reviewed_at = _parse_dt(app_data.get("reviewed_at"))
+                        self.restored_counts["tracked_applications"] += 1
+                else:
+                    new_app = TrackedApplication(
+                        id=app_data["id"],
+                        job_posting_id=app_data["job_posting_id"],
+                        status=app_data.get("status", "SAVED"),
+                        notes=app_data.get("notes"),
+                        follow_up_deadline=_parse_dt(app_data.get("follow_up_deadline")),
+                        next_interview_at=_parse_dt(app_data.get("next_interview_at")),
+                        applied_at=_parse_dt(app_data.get("applied_at")),
+                        last_status_change_at=_parse_dt(app_data.get("last_status_change_at")) or datetime.now(timezone.utc),
+                        submitted_resume_snapshot=app_data.get("submitted_resume_snapshot"),
+                        submitted_cover_letter_snapshot=app_data.get("submitted_cover_letter_snapshot"),
+                        submitted_resume_sha256=app_data.get("submitted_resume_sha256"),
+                        submitted_cover_letter_sha256=app_data.get("submitted_cover_letter_sha256"),
+                        reviewed_resume_markdown=app_data.get("reviewed_resume_markdown"),
+                        reviewed_cover_letter_markdown=app_data.get("reviewed_cover_letter_markdown"),
+                        reviewed_at=_parse_dt(app_data.get("reviewed_at")),
+                        version=app_data.get("version", 1),
+                        created_at=_parse_dt(app_data.get("created_at")) or datetime.now(timezone.utc),
+                    )
+                    self.session.add(new_app)
+                    self.restored_counts["tracked_applications"] += 1
+
+    def restore_application_history(self) -> None:
+        if "application_status_history" in self.existing_tables:
+            incoming_history = self.bundle.get("application_status_history") or []
+            new_history_ids = []
+            for h in incoming_history:
+                if not isinstance(h, dict) or not h.get("id"):
+                    continue
+                existing_h = self.existing_row(ApplicationStatusHistory, h["id"])
+                if existing_h is not None:
+                    continue
+                new_h = ApplicationStatusHistory(
+                    id=h["id"],
+                    application_id=h["application_id"],
+                    from_status=h.get("from_status"),
+                    to_status=h.get("to_status", "SAVED"),
+                    transition_reason=h.get("transition_reason"),
+                    created_at=_parse_dt(h.get("created_at")) or datetime.now(timezone.utc),
+                )
+                self.session.add(new_h)
+                new_history_ids.append(new_h.id)
+                self.restored_counts["application_status_history"] += 1
+            _advance_imported_serial_ids(self.session, ApplicationStatusHistory, new_history_ids)
+
+    def restore_submission_plans(self) -> None:
+        if "submission_plans" in self.existing_tables:
+            incoming_plans = self.bundle.get("submission_plans") or []
+            for pl in incoming_plans:
+                if not isinstance(pl, dict) or not pl.get("id"):
+                    continue
+                existing_pl = self.existing_row(SubmissionPlanModel, pl["id"])
+                if existing_pl is not None:
+                    continue
+                new_pl = SubmissionPlanModel(
+                    id=pl["id"],
+                    application_id=pl["application_id"],
+                    job_posting_id=pl["job_posting_id"],
+                    employer_handle=pl.get("employer_handle", "default"),
+                    target_role=pl.get("target_role", "Role"),
+                    resume_sha256=pl.get("resume_sha256", ""),
+                    cover_letter_sha256=pl.get("cover_letter_sha256", ""),
+                    packet_sha256=pl.get("packet_sha256", ""),
+                    answers_json=pl.get("answers_json", []),
+                    is_compensation_eligible=pl.get("is_compensation_eligible", False),
+                    is_cooldown_clear=pl.get("is_cooldown_clear", False),
+                    compensation_threshold_version=pl.get("compensation_threshold_version", 1),
+                    status=pl.get("status", "PREPARED"),
+                    created_at=_parse_dt(pl.get("created_at")) or datetime.now(timezone.utc),
+                )
+                self.session.add(new_pl)
+                self.restored_counts["submission_plans"] += 1
+
+    def restore_application_attempts(self) -> None:
+        if "application_attempts" in self.existing_tables:
+            incoming_attempts = self.bundle.get("application_attempts") or []
+            for att in incoming_attempts:
+                if not isinstance(att, dict) or not att.get("id"):
+                    continue
+                existing_att = self.existing_row(ApplicationAttempt, att["id"])
+                if existing_att is not None:
+                    if self.overwrite_existing and not _preserve_application_overlap(existing_att):
+                        existing_att.attempt_number = att.get("attempt_number", existing_att.attempt_number)
+                        existing_att.status = att.get("status", existing_att.status)
+                        existing_att.outcome = att.get("outcome", existing_att.outcome)
+                        existing_att.error_code = att.get("error_code", existing_att.error_code)
+                        existing_att.error_message = att.get("error_message", existing_att.error_message)
+                        existing_att.simulated_receipt = att.get("simulated_receipt", existing_att.simulated_receipt)
+                        existing_att.plan_sha256 = att.get("plan_sha256", existing_att.plan_sha256)
+                        existing_att.metadata_json = att.get("metadata_json", existing_att.metadata_json)
+                        existing_att.completed_at = _parse_dt(att.get("completed_at"))
+                        self.restored_counts["application_attempts"] += 1
+                else:
+                    new_att = ApplicationAttempt(
+                        id=att["id"],
+                        application_id=att["application_id"],
+                        submission_plan_id=att.get("submission_plan_id", ""),
+                        attempt_number=att.get("attempt_number", 1),
+                        idempotency_key=att.get("idempotency_key", att["id"]),
+                        simulation_mode=att.get("simulation_mode", "SUCCESS"),
+                        plan_sha256=att.get("plan_sha256", ""),
+                        status=att.get("status", "NOT_DISPATCHED"),
+                        outcome=att.get("outcome", "PENDING"),
+                        error_code=att.get("error_code"),
+                        error_message=att.get("error_message"),
+                        simulated_receipt=att.get("simulated_receipt"),
+                        metadata_json=att.get("metadata_json", {}),
+                        started_at=_parse_dt(att.get("started_at")) or datetime.now(timezone.utc),
+                        completed_at=_parse_dt(att.get("completed_at")),
+                    )
+                    self.session.add(new_att)
+                    self.restored_counts["application_attempts"] += 1
+
+    def restore_interview_attempts(self) -> None:
+        for record in self.bundle.get("interview_attempts") or []:
+            fields = PortableInterviewAttempt.model_validate(record).model_dump()
+            existing_attempt = self.existing_row(InterviewAttempt, fields["id"])
+            if existing_attempt is None:
+                self.session.add(InterviewAttempt(**fields))
+            elif self.overwrite_existing:
+                for key, value in fields.items():
+                    setattr(existing_attempt, key, value)
+            else:
+                continue
+            self.restored_counts["interview_attempts"] += 1
+
+    def restore_audit_events(self) -> None:
+        if "audit_events" in self.existing_tables:
+            incoming_events = self.bundle.get("audit_events") or []
+            for ev_data in incoming_events:
+                if not isinstance(ev_data, dict) or not ev_data.get("id"):
+                    continue
+                existing_ev = self.existing_row(AuditEvent, ev_data["id"])
+                if (ev_data.get("event_type") == GITHUB_EVIDENCE_IMPORT_EVENT
+                        or existing_ev is not None and existing_ev.event_type == GITHUB_EVIDENCE_IMPORT_EVENT):
+                    continue
+                if existing_ev is not None:
+                    if self.overwrite_existing:
+                        existing_ev.event_type = ev_data.get("event_type", existing_ev.event_type)
+                        existing_ev.entity_type = ev_data.get("entity_type", existing_ev.entity_type)
+                        existing_ev.entity_id = ev_data.get("entity_id", existing_ev.entity_id)
+                        existing_ev.actor_type = ev_data.get("actor_type", existing_ev.actor_type)
+                        existing_ev.actor_id = ev_data.get("actor_id", existing_ev.actor_id)
+                        existing_ev.payload_json = ev_data.get("payload_json", existing_ev.payload_json)
+                        self.restored_counts["audit_events"] += 1
+                else:
+                    new_ev = AuditEvent(
+                        id=ev_data["id"],
+                        event_type=ev_data["event_type"],
+                        entity_type=ev_data.get("entity_type", "SYSTEM"),
+                        entity_id=ev_data.get("entity_id", "default"),
+                        actor_type=ev_data.get("actor_type", "USER"),
+                        actor_id=ev_data.get("actor_id", "default"),
+                        payload_json=ev_data.get("payload_json", {}),
+                        created_at=_parse_dt(ev_data.get("created_at")) or datetime.now(timezone.utc),
+                    )
+                    self.session.add(new_ev)
+                    self.restored_counts["audit_events"] += 1
+
+
+def commit_import_dataset(
+    session: Session,
+    bundle: dict[str, Any],
+    *,
+    preview_token: str,
+    overwrite_existing: bool = False,
+    storage_root: Path | None = None,
+) -> dict[str, Any]:
+    """Commit validated import bundle atomically within database transaction.
+
+    Defaults to overwrite_existing = False to protect user state.
+    Binds preview_token to guarantee no unexpected state changes.
+    Restores entities in strict topological dependency order.
+    """
+
+    destination_rows = _validate_import_commit(session, bundle, preview_token)
     storage = _evidence_storage(storage_root)
     incoming_blobs = _validated_blobs(bundle)
     pending_blob_bytes: list[bytes] = []
@@ -1153,810 +1976,36 @@ def commit_import_dataset(
         "audit_events": 0,
     }
 
-    def existing_row[Model: Base](model: type[Model], primary_key: str | int) -> Model | None:
-        # A row that was absent at the locked check stays an insert. A
-        # competing insert will fail the constraint before any blob publishes.
-        return cast(Model | None, destination_rows.get((model, primary_key)))
-
-    incoming_apps = bundle.get("tracked_applications") or []
+    restore = _ImportRestore(
+        session, bundle, overwrite_existing, destination_rows, existing_tables,
+        storage, incoming_blobs, pending_blob_bytes, restored_counts,
+    )
     try:
         with session.begin_nested() if session.in_transaction() else session.begin():
-            if overwrite_existing:
-                for (model, _), existing in destination_rows.items():
-                    if model is TrackedApplication and not _preserve_application_overlap(existing):
-                        update_current_application(session, cast(TrackedApplication, existing))
+            restore.protect_current_applications()
+            restore.restore_job_sources()
+            restore.restore_employer_subscriptions()
+            restore.restore_discovery_runs()
+            restore.restore_job_postings()
+            restore.restore_job_snapshots()
+            restore.restore_compensation_preferences()
+            restore.restore_compensation_audits()
+            restore.restore_compensation_assessments()
+            restore.restore_documents()
+            restore.restore_document_blobs()
+            restore.restore_document_versions()
+            restore.restore_candidate_facts()
+            restore.restore_fact_evidence()
+            restore.restore_answer_bank()
+            restore.restore_profile()
+            restore.restore_settings()
+            restore.restore_tracked_applications()
+            restore.restore_application_history()
+            restore.restore_submission_plans()
+            restore.restore_application_attempts()
+            restore.restore_interview_attempts()
+            restore.restore_audit_events()
 
-            # 1. Job Sources
-            if "job_sources" in existing_tables:
-                incoming_sources = bundle.get("job_sources") or []
-                for s in incoming_sources:
-                    if not isinstance(s, dict) or not s.get("source_name"):
-                        continue
-                    existing_src = existing_row(JobSource, s["source_name"])
-                    if existing_src is not None:
-                        if overwrite_existing:
-                            existing_src.display_name = s.get("display_name", existing_src.display_name)
-                            existing_src.capability_status = s.get("capability_status", existing_src.capability_status)
-                            existing_src.is_enabled = s.get("is_enabled", existing_src.is_enabled)
-                            existing_src.terms_reviewed_at = _parse_dt(s.get("terms_reviewed_at")) or existing_src.terms_reviewed_at
-                            existing_src.terms_review_reference = s.get("terms_review_reference", existing_src.terms_review_reference)
-                            existing_src.rate_limit_requests_per_minute = s.get("rate_limit_requests_per_minute", existing_src.rate_limit_requests_per_minute)
-                            existing_src.min_poll_interval_seconds = s.get("min_poll_interval_seconds", existing_src.min_poll_interval_seconds)
-                            restored_counts["job_sources"] += 1
-                    else:
-                        new_src = JobSource(
-                            source_name=s["source_name"],
-                            display_name=s.get("display_name", s["source_name"]),
-                            capability_status=s.get("capability_status", "NEEDS_REVIEW"),
-                            is_enabled=s.get("is_enabled", False),
-                            terms_reviewed_at=_parse_dt(s.get("terms_reviewed_at")),
-                            terms_review_reference=s.get("terms_review_reference"),
-                            rate_limit_requests_per_minute=s.get("rate_limit_requests_per_minute", 10),
-                            min_poll_interval_seconds=s.get("min_poll_interval_seconds", 43200),
-                        )
-                        session.add(new_src)
-                        restored_counts["job_sources"] += 1
-
-            # 2. Employer Subscriptions
-            if "employer_subscriptions" in existing_tables:
-                incoming_subs = bundle.get("employer_subscriptions") or []
-                for sub in incoming_subs:
-                    if not isinstance(sub, dict) or not sub.get("id"):
-                        continue
-                    existing_sub = existing_row(EmployerSubscription, sub["id"])
-                    if existing_sub is not None:
-                        if overwrite_existing:
-                            existing_sub.source_name = sub.get("source_name", existing_sub.source_name)
-                            existing_sub.employer_handle = sub.get("employer_handle", existing_sub.employer_handle)
-                            existing_sub.display_name = sub.get("display_name", existing_sub.display_name)
-                            existing_sub.is_enabled = sub.get("is_enabled", existing_sub.is_enabled)
-                            restored_counts["employer_subscriptions"] += 1
-                    else:
-                        new_sub = EmployerSubscription(
-                            id=sub["id"],
-                            source_name=sub["source_name"],
-                            employer_handle=sub["employer_handle"],
-                            display_name=sub.get("display_name"),
-                            is_enabled=sub.get("is_enabled", True),
-                        )
-                        session.add(new_sub)
-                        restored_counts["employer_subscriptions"] += 1
-
-            # 3. Discovery Runs
-            if "discovery_runs" in existing_tables:
-                incoming_runs = bundle.get("discovery_runs") or []
-                for r in incoming_runs:
-                    if not isinstance(r, dict) or not r.get("id"):
-                        continue
-                    existing_run = existing_row(DiscoveryRun, r["id"])
-                    if existing_run is not None:
-                        if overwrite_existing:
-                            existing_run.status = r.get("status", existing_run.status)
-                            existing_run.started_at = _parse_dt(r.get("started_at")) or existing_run.started_at
-                            existing_run.finished_at = _parse_dt(r.get("finished_at"))
-                            existing_run.current_skip = r.get("current_skip", existing_run.current_skip)
-                            existing_run.current_page_index = r.get("current_page_index", existing_run.current_page_index)
-                            existing_run.page_limit = r.get("page_limit", existing_run.page_limit)
-                            existing_run.items_seen_count = r.get("items_seen_count", existing_run.items_seen_count)
-                            existing_run.items_new_count = r.get("items_new_count", existing_run.items_new_count)
-                            existing_run.items_updated_count = r.get("items_updated_count", existing_run.items_updated_count)
-                            existing_run.items_duplicate_count = r.get("items_duplicate_count", existing_run.items_duplicate_count)
-                            existing_run.error_code = r.get("error_code", existing_run.error_code)
-                            existing_run.error_message_redacted = r.get("error_message_redacted", existing_run.error_message_redacted)
-                            restored_counts["discovery_runs"] += 1
-                    else:
-                        new_run = DiscoveryRun(
-                            id=r["id"],
-                            subscription_id=r["subscription_id"],
-                            status=r.get("status", "PENDING"),
-                            started_at=_parse_dt(r.get("started_at")) or datetime.now(timezone.utc),
-                            finished_at=_parse_dt(r.get("finished_at")),
-                            current_skip=r.get("current_skip", 0),
-                            current_page_index=r.get("current_page_index", 0),
-                            page_limit=r.get("page_limit", 100),
-                            items_seen_count=r.get("items_seen_count", 0),
-                            items_new_count=r.get("items_new_count", 0),
-                            items_updated_count=r.get("items_updated_count", 0),
-                            items_duplicate_count=r.get("items_duplicate_count", 0),
-                            error_code=r.get("error_code"),
-                            error_message_redacted=r.get("error_message_redacted"),
-                        )
-                        session.add(new_run)
-                        restored_counts["discovery_runs"] += 1
-
-            # 4. Job Postings
-            if "job_postings" in existing_tables:
-                incoming_postings = bundle.get("job_postings") or []
-                for p in incoming_postings:
-                    if not isinstance(p, dict) or not p.get("id"):
-                        continue
-                    existing_posting = existing_row(JobPosting, p["id"])
-                    if existing_posting is not None:
-                        if overwrite_existing:
-                            existing_posting.subscription_id = p.get("subscription_id", existing_posting.subscription_id)
-                            existing_posting.posting_id = p.get("posting_id", existing_posting.posting_id)
-                            existing_posting.current_raw_hash = p.get("current_raw_hash", existing_posting.current_raw_hash)
-                            existing_posting.lifecycle_status = p.get("lifecycle_status", existing_posting.lifecycle_status)
-                            existing_posting.consecutive_misses_count = p.get("consecutive_misses_count", existing_posting.consecutive_misses_count)
-                            existing_posting.version = p.get("version", existing_posting.version)
-                            existing_posting.last_observed_at = _parse_dt(p.get("last_observed_at")) or existing_posting.last_observed_at
-                            existing_posting.last_seen_run_id = p.get("last_seen_run_id", existing_posting.last_seen_run_id)
-                            existing_posting.public_snapshot_observation = None
-                            restored_counts["job_postings"] += 1
-                    else:
-                        new_posting = JobPosting(
-                            id=p["id"],
-                            subscription_id=p["subscription_id"],
-                            posting_id=p["posting_id"],
-                            current_raw_hash=p["current_raw_hash"],
-                            lifecycle_status=p.get("lifecycle_status", "ACTIVE"),
-                            consecutive_misses_count=p.get("consecutive_misses_count", 0),
-                            version=p.get("version", 1),
-                            first_observed_at=_parse_dt(p.get("first_observed_at")) or datetime.now(timezone.utc),
-                            last_observed_at=_parse_dt(p.get("last_observed_at")) or datetime.now(timezone.utc),
-                            last_seen_run_id=p["last_seen_run_id"],
-                        )
-                        session.add(new_posting)
-                        restored_counts["job_postings"] += 1
-
-            # 5. Job Posting Snapshots
-            if "job_posting_snapshots" in existing_tables:
-                incoming_snapshots = bundle.get("job_posting_snapshots") or []
-                for sn in incoming_snapshots:
-                    if not isinstance(sn, dict) or not sn.get("id"):
-                        continue
-                    existing_sn = existing_row(JobPostingSnapshot, sn["id"])
-                    if existing_sn is not None:
-                        if overwrite_existing:
-                            existing_sn.title = sn.get("title", existing_sn.title)
-                            existing_sn.location = sn.get("location", existing_sn.location)
-                            existing_sn.commitment = sn.get("commitment", existing_sn.commitment)
-                            existing_sn.team = sn.get("team", existing_sn.team)
-                            existing_sn.department = sn.get("department", existing_sn.department)
-                            existing_sn.level = sn.get("level", existing_sn.level)
-                            existing_sn.workplace_type = sn.get("workplace_type", existing_sn.workplace_type)
-                            existing_sn.published_at = _parse_dt(sn.get("published_at"))
-                            existing_sn.publication_date_status = sn.get("publication_date_status", existing_sn.publication_date_status)
-                            existing_sn.raw_created_at_ms = sn.get("raw_created_at_ms", existing_sn.raw_created_at_ms)
-                            existing_sn.canonical_url = sn.get("canonical_url", existing_sn.canonical_url)
-                            existing_sn.apply_url = sn.get("apply_url", existing_sn.apply_url)
-                            existing_sn.description_plain = sn.get("description_plain", existing_sn.description_plain)
-                            existing_sn.description_html = sn.get("description_html", existing_sn.description_html)
-                            existing_sn.lists_json = sn.get("lists_json", existing_sn.lists_json)
-                            existing_sn.additional_plain = sn.get("additional_plain", existing_sn.additional_plain)
-                            restored_counts["job_posting_snapshots"] += 1
-                    else:
-                        new_sn = JobPostingSnapshot(
-                            id=sn["id"],
-                            subscription_id=sn["subscription_id"],
-                            posting_id=sn["posting_id"],
-                            run_id=sn["run_id"],
-                            source_raw_hash=sn["source_raw_hash"],
-                            title=sn["title"],
-                            location=sn.get("location"),
-                            commitment=sn.get("commitment"),
-                            team=sn.get("team"),
-                            department=sn.get("department"),
-                            level=sn.get("level"),
-                            workplace_type=sn.get("workplace_type"),
-                            published_at=_parse_dt(sn.get("published_at")),
-                            publication_date_status=sn.get("publication_date_status", "UNKNOWN"),
-                            raw_created_at_ms=sn.get("raw_created_at_ms"),
-                            canonical_url=sn.get("canonical_url"),
-                            apply_url=sn.get("apply_url"),
-                            description_plain=sn.get("description_plain", ""),
-                            description_html=sn.get("description_html"),
-                            lists_json=sn.get("lists_json", []),
-                            additional_plain=sn.get("additional_plain"),
-                            captured_at=_parse_dt(sn.get("captured_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_sn)
-                        restored_counts["job_posting_snapshots"] += 1
-
-            # 6. Compensation Preferences
-            if "compensation_preferences" in existing_tables:
-                incoming_comp = bundle.get("compensation_preferences") or []
-                if incoming_comp and isinstance(incoming_comp, list):
-                    pref_data = incoming_comp[0]
-                    amount = _parse_dec(pref_data.get("amount"))
-                    remote = _parse_dec(pref_data.get("remote_compensation_floor_inr_monthly"))
-                    onsite_hybrid = _parse_dec(pref_data.get("onsite_hybrid_compensation_floor_inr_monthly"))
-                    existing_cp = existing_row(CompensationPreference, 1)
-                    if existing_cp is not None:
-                        if overwrite_existing:
-                            if amount is not None:
-                                existing_cp.amount = amount
-                            existing_cp.currency = pref_data.get("currency", existing_cp.currency)
-                            existing_cp.period = pref_data.get("period", existing_cp.period)
-                            existing_cp.version = pref_data.get("version", existing_cp.version)
-                            existing_cp.remote_compensation_floor_inr_monthly = remote
-                            existing_cp.onsite_hybrid_compensation_floor_inr_monthly = onsite_hybrid
-                            restored_counts["compensation_preferences"] = 1
-                    else:
-                        new_cp = CompensationPreference(
-                            id=1,
-                            amount=amount if amount is not None else Decimal("0.00"),
-                            currency=pref_data.get("currency", "INR"),
-                            period=pref_data.get("period", "YEAR"),
-                            version=pref_data.get("version", 1),
-                            remote_compensation_floor_inr_monthly=remote,
-                            onsite_hybrid_compensation_floor_inr_monthly=onsite_hybrid,
-                        )
-                        session.add(new_cp)
-                        restored_counts["compensation_preferences"] = 1
-
-            # 7. Compensation Preference Audits
-            if "compensation_preference_audits" in existing_tables:
-                incoming_audits = bundle.get("compensation_preference_audits") or []
-                new_audit_ids = []
-                for a in incoming_audits:
-                    if not isinstance(a, dict) or not a.get("id"):
-                        continue
-                    existing_audit = existing_row(CompensationPreferenceAudit, a["id"])
-                    if existing_audit is not None:
-                        if overwrite_existing:
-                            existing_audit.previous_amount = _parse_dec(a.get("previous_amount")) or existing_audit.previous_amount
-                            existing_audit.new_amount = _parse_dec(a.get("new_amount")) or existing_audit.new_amount
-                            existing_audit.currency = a.get("currency", existing_audit.currency)
-                            existing_audit.period = a.get("period", existing_audit.period)
-                            existing_audit.settings_version = a.get("settings_version", existing_audit.settings_version)
-                            existing_audit.actor_type = a.get("actor_type", existing_audit.actor_type)
-                            existing_audit.actor_id = a.get("actor_id", existing_audit.actor_id)
-                            restored_counts["compensation_preference_audits"] += 1
-                    else:
-                        new_audit = CompensationPreferenceAudit(
-                            id=a["id"],
-                            preference_id=a.get("preference_id", 1),
-                            previous_amount=_parse_dec(a.get("previous_amount")) or Decimal("0.00"),
-                            new_amount=_parse_dec(a.get("new_amount")) or Decimal("0.00"),
-                            currency=a.get("currency", "INR"),
-                            period=a.get("period", "YEAR"),
-                            settings_version=a.get("settings_version", 2),
-                            actor_type=a.get("actor_type", "USER"),
-                            actor_id=a.get("actor_id", "default"),
-                            changed_at=_parse_dt(a.get("changed_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_audit)
-                        new_audit_ids.append(new_audit.id)
-                        restored_counts["compensation_preference_audits"] += 1
-                _advance_imported_serial_ids(session, CompensationPreferenceAudit, new_audit_ids)
-
-            # 8. Compensation Assessments
-            if "compensation_assessments" in existing_tables:
-                incoming_assessments = bundle.get("compensation_assessments") or []
-                for ca in incoming_assessments:
-                    if not isinstance(ca, dict) or not ca.get("id"):
-                        continue
-                    existing_ca = existing_row(CompensationAssessment, ca["id"])
-                    if existing_ca is not None and (
-                        not overwrite_existing
-                        or existing_ca.evidence_verification_state == EvidenceVerificationState.VERIFIED.value
-                    ):
-                        continue
-                    current_status = existing_ca.reported_status if existing_ca is not None else "UNKNOWN"
-                    reported_status = ReportedCompensationStatus(ca.get("source_status", current_status))
-                    threshold = _parse_dec(ca.get("threshold_amount"))
-                    if threshold is None:
-                        threshold = existing_ca.threshold_amount if existing_ca is not None else Decimal("0.00")
-                    # A JSON checksum verifies integrity only. Verification belongs
-                    # to the workspace that evaluated the underlying evidence.
-                    decision = assess_compensation(
-                        CompensationEvidence(
-                            reported_status=reported_status,
-                            verification_state=EvidenceVerificationState.UNVERIFIED,
-                        ),
-                        threshold,
-                    )
-                    if existing_ca is not None:
-                        existing_ca.job_reference = ca.get("job_reference", existing_ca.job_reference)
-                        existing_ca.reported_status = reported_status.value
-                        existing_ca.evidence_verification_state = decision.verification_state.value
-                        existing_ca.source_amount = _parse_dec(ca.get("source_amount"))
-                        existing_ca.source_minimum = _parse_dec(ca.get("source_minimum"))
-                        existing_ca.source_maximum = _parse_dec(ca.get("source_maximum"))
-                        existing_ca.source_currency = ca.get("source_currency")
-                        existing_ca.source_period = ca.get("source_period", existing_ca.source_period)
-                        existing_ca.source_recurring = ca.get("source_recurring")
-                        existing_ca.evidence_reference = ca.get("evidence_reference")
-                        existing_ca.threshold_amount = decision.threshold_amount
-                        existing_ca.threshold_currency = ca.get("threshold_currency", existing_ca.threshold_currency)
-                        existing_ca.threshold_period = ca.get("threshold_period", existing_ca.threshold_period)
-                        existing_ca.threshold_version = ca.get("threshold_version", existing_ca.threshold_version)
-                        existing_ca.normalized_minimum_annual = decision.normalized_minimum_annual
-                        existing_ca.normalized_maximum_annual = decision.normalized_maximum_annual
-                        existing_ca.conversion_basis = decision.conversion_basis
-                        existing_ca.outcome = decision.outcome
-                        existing_ca.reason_code = decision.reason_code
-                        existing_ca.explanation = decision.explanation
-                    else:
-                        new_ca = CompensationAssessment(
-                            id=ca["id"],
-                            job_reference=ca["job_reference"],
-                            reported_status=reported_status.value,
-                            evidence_verification_state=decision.verification_state.value,
-                            source_amount=_parse_dec(ca.get("source_amount")),
-                            source_minimum=_parse_dec(ca.get("source_minimum")),
-                            source_maximum=_parse_dec(ca.get("source_maximum")),
-                            source_currency=ca.get("source_currency"),
-                            source_period=ca.get("source_period", "UNKNOWN"),
-                            source_recurring=ca.get("source_recurring"),
-                            evidence_reference=ca.get("evidence_reference"),
-                            threshold_amount=decision.threshold_amount,
-                            threshold_currency=ca.get("threshold_currency", "INR"),
-                            threshold_period=ca.get("threshold_period", "YEAR"),
-                            threshold_version=ca.get("threshold_version", 1),
-                            normalized_minimum_annual=decision.normalized_minimum_annual,
-                            normalized_maximum_annual=decision.normalized_maximum_annual,
-                            conversion_basis=decision.conversion_basis,
-                            outcome=decision.outcome,
-                            reason_code=decision.reason_code,
-                            explanation=decision.explanation,
-                            created_at=_parse_dt(ca.get("created_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_ca)
-                    restored_counts["compensation_assessments"] += 1
-
-            # 9. Candidate Documents
-            if "candidate_documents" in existing_tables:
-                incoming_docs = bundle.get("candidate_documents") or []
-                for d in incoming_docs:
-                    if not isinstance(d, dict) or not d.get("id"):
-                        continue
-                    existing_d = existing_row(CandidateDocument, d["id"])
-                    if existing_d is not None:
-                        if overwrite_existing:
-                            existing_d.display_name = d.get("display_name", existing_d.display_name)
-                            existing_d.state = d.get("state", existing_d.state)
-                            existing_d.retired_at = _parse_dt(d.get("retired_at"))
-                            restored_counts["candidate_documents"] += 1
-                    else:
-                        new_doc = CandidateDocument(
-                            id=d["id"],
-                            display_name=d.get("display_name", "Document"),
-                            state=d.get("state", "ACTIVE"),
-                            created_at=_parse_dt(d.get("created_at")) or datetime.now(timezone.utc),
-                            retired_at=_parse_dt(d.get("retired_at")),
-                        )
-                        session.add(new_doc)
-                        restored_counts["candidate_documents"] += 1
-
-            # 10. Candidate Document Blobs
-            if incoming_blobs and "candidate_document_blobs" in existing_tables:
-                usage = existing_row(CandidateEvidenceStorageUsage, 1)
-                for h, (blob, data) in incoming_blobs.items():
-                    existing_blob = existing_row(CandidateDocumentBlob, h)
-                    byte_size = blob["byte_size"]
-                    canonical_key = storage_key_for_hash(h)
-                    old_key = existing_blob.storage_key if existing_blob else blob.get("storage_key") or canonical_key
-                    _blob_storage_key(h, old_key)
-                    if existing_blob is not None and not overwrite_existing and old_key != canonical_key:
-                        storage.verify(old_key, h, byte_size)
-                        continue
-                    if data is None:
-                        # A metadata-only legacy backup is usable if the verified bytes still exist locally.
-                        if old_key == canonical_key:
-                            storage.verify(old_key, h, byte_size)
-                        else:
-                            data = storage.read_bytes(old_key)
-                            _check_blob_bytes(data, h, byte_size)
-                    if data is not None:
-                        pending_blob_bytes.append(data)
-
-                    if existing_blob is not None:
-                        if overwrite_existing:
-                            existing_blob.storage_key = canonical_key
-                            existing_blob.media_type = blob.get("media_type", existing_blob.media_type)
-                            existing_blob.byte_size = byte_size
-                            restored_counts["candidate_document_blobs"] += 1
-                    else:
-                        new_blob = CandidateDocumentBlob(
-                            content_hash=h,
-                            storage_key=canonical_key,
-                            media_type=blob.get("media_type", "text/plain"),
-                            byte_size=byte_size,
-                            created_at=_parse_dt(blob.get("created_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_blob)
-                        restored_counts["candidate_document_blobs"] += 1
-
-                if "candidate_evidence_storage_usage" in existing_tables:
-                    merged_bytes = session.scalar(select(func.sum(CandidateDocumentBlob.byte_size))) or 0
-                    reserved_bytes = usage.reserved_bytes if usage else 0
-                    if merged_bytes + reserved_bytes > storage.settings.max_total_bytes:
-                        raise DataPortabilityError("The restore would exceed available evidence storage.", "STORAGE_LIMIT")
-                    if usage is not None:
-                        if usage.committed_bytes != merged_bytes:
-                            usage.committed_bytes = merged_bytes
-                            usage.version += 1
-                    else:
-                        session.add(CandidateEvidenceStorageUsage(
-                            id=1, committed_bytes=merged_bytes, reserved_bytes=0, version=1,
-                        ))
-
-            # 11. Candidate Document Versions
-            if "candidate_document_versions" in existing_tables:
-                incoming_versions = bundle.get("candidate_document_versions") or []
-                for v in incoming_versions:
-                    if not isinstance(v, dict) or not v.get("id"):
-                        continue
-                    existing_v = existing_row(CandidateDocumentVersion, v["id"])
-                    if existing_v is not None:
-                        if overwrite_existing:
-                            existing_v.document_id = v.get("document_id", existing_v.document_id)
-                            existing_v.version_number = v.get("version_number", existing_v.version_number)
-                            existing_v.blob_hash = v.get("blob_hash", existing_v.blob_hash)
-                            existing_v.text_artifact_hash = v.get("text_artifact_hash", existing_v.text_artifact_hash)
-                            existing_v.original_filename = v.get("original_filename", existing_v.original_filename)
-                            existing_v.extraction_status = v.get("extraction_status", existing_v.extraction_status)
-                            existing_v.extraction_error_code = v.get("extraction_error_code", existing_v.extraction_error_code)
-                            existing_v.extractor_version = v.get("extractor_version", existing_v.extractor_version)
-                            restored_counts["candidate_document_versions"] += 1
-                    else:
-                        new_v = CandidateDocumentVersion(
-                            id=v["id"],
-                            document_id=v["document_id"],
-                            version_number=v.get("version_number", 1),
-                            blob_hash=v["blob_hash"],
-                            text_artifact_hash=v.get("text_artifact_hash"),
-                            original_filename=v.get("original_filename", "uploaded_document.txt"),
-                            ingested_at=_parse_dt(v.get("ingested_at")) or datetime.now(timezone.utc),
-                            extraction_status=v.get("extraction_status", "NOT_REQUESTED"),
-                            extraction_error_code=v.get("extraction_error_code"),
-                            extractor_version=v.get("extractor_version"),
-                        )
-                        session.add(new_v)
-                        restored_counts["candidate_document_versions"] += 1
-
-            # 12. Candidate Facts (insert first pass with supersedes_fact_id=None to satisfy self-referential FK)
-            if "candidate_facts" in existing_tables:
-                incoming_facts = bundle.get("candidate_facts") or []
-                supersedes_mapping: dict[str, str | None] = {}
-                for f in incoming_facts:
-                    if not isinstance(f, dict) or not f.get("id"):
-                        continue
-                    val, v_hash = _portable_fact_value(f)
-                    existing_f = existing_row(CandidateFact, f["id"])
-                    if existing_f is not None:
-                        if not overwrite_existing or existing_f.verification_state in {
-                            FactVerificationState.CONFLICTED.value,
-                            FactVerificationState.REJECTED.value,
-                            FactVerificationState.SUPERSEDED.value,
-                        }:
-                            continue
-                        existing_f.fact_type = f.get("fact_type", existing_f.fact_type)
-                        existing_f.value_json = val
-                        existing_f.value_hash = v_hash
-                        existing_f.verification_state = f.get("verification_state", existing_f.verification_state)
-                    else:
-                        new_fact = CandidateFact(
-                            id=f["id"],
-                            fact_type=f["fact_type"],
-                            value_json=val,
-                            value_hash=v_hash,
-                            verification_state=f.get("verification_state", "UNREVIEWED"),
-                            supersedes_fact_id=None,
-                            created_at=_parse_dt(f.get("created_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_fact)
-                    supersedes_mapping[f["id"]] = f.get("supersedes_fact_id")
-                    restored_counts["candidate_facts"] += 1
-
-                # Second pass: wire supersedes_fact_id
-                for fid, super_id in supersedes_mapping.items():
-                    if super_id:
-                        fact_obj = session.get(CandidateFact, fid)
-                        if fact_obj:
-                            fact_obj.supersedes_fact_id = super_id
-
-            # 13. Candidate Fact Evidence
-            if "candidate_fact_evidence" in existing_tables:
-                incoming_evidence = bundle.get("candidate_fact_evidence") or []
-                for ev in incoming_evidence:
-                    if not isinstance(ev, dict) or not ev.get("id"):
-                        continue
-                    existing_ev = existing_row(CandidateFactEvidence, ev["id"])
-                    if existing_ev is not None:
-                        if overwrite_existing:
-                            existing_ev.fact_id = ev.get("fact_id", existing_ev.fact_id)
-                            existing_ev.document_version_id = ev.get("document_version_id", existing_ev.document_version_id)
-                            existing_ev.byte_start = ev.get("byte_start", existing_ev.byte_start)
-                            existing_ev.byte_end = ev.get("byte_end", existing_ev.byte_end)
-                            existing_ev.evidence_hash = ev.get("evidence_hash", existing_ev.evidence_hash)
-                            existing_ev.method = ev.get("method", existing_ev.method)
-                            restored_counts["candidate_fact_evidence"] += 1
-                    else:
-                        new_ev = CandidateFactEvidence(
-                            id=ev["id"],
-                            fact_id=ev["fact_id"],
-                            document_version_id=ev["document_version_id"],
-                            byte_start=ev.get("byte_start", 0),
-                            byte_end=ev.get("byte_end", 0),
-                            evidence_hash=ev.get("evidence_hash", ""),
-                            method=ev.get("method", "LOCAL_API_REPORTED"),
-                            created_at=_parse_dt(ev.get("created_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_ev)
-                        restored_counts["candidate_fact_evidence"] += 1
-
-            # 14. Answer Bank Items (consent defaults to False)
-            if "answer_bank_items" in existing_tables:
-                incoming_answers = bundle.get("answer_bank_items") or []
-                for a in incoming_answers:
-                    if not isinstance(a, dict) or not a.get("id"):
-                        continue
-                    existing_a = existing_row(AnswerBankItem, a["id"])
-                    archived = a.get("is_revoked") is True
-                    consent = a.get("reuse_consent") is True and not archived
-                    if existing_a is not None:
-                        if overwrite_existing and not existing_a.is_revoked:
-                            fact_ids = a.get("fact_ids", existing_a.fact_ids)
-                            same_content = (
-                                existing_a.question == a["question"]
-                                and existing_a.answer == a["answer"]
-                                and existing_a.fact_ids == fact_ids
-                            )
-                            existing_a.question = a["question"]
-                            existing_a.answer = a["answer"]
-                            existing_a.category = a.get("category", existing_a.category)
-                            existing_a.fact_ids = fact_ids
-                            existing_a.reuse_consent = existing_a.reuse_consent and consent and same_content
-                            existing_a.is_revoked = archived
-                            existing_a.version += 1
-                            restored_counts["answer_bank_items"] += 1
-                    else:
-                        new_item = AnswerBankItem(
-                            id=a["id"],
-                            question=a["question"],
-                            answer=a["answer"],
-                            category=a.get("category", "general"),
-                            fact_ids=a.get("fact_ids", []),
-                            reuse_consent=consent,
-                            version=a.get("version", 1),
-                            is_revoked=archived,
-                            created_at=_parse_dt(a.get("created_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_item)
-                        restored_counts["answer_bank_items"] += 1
-
-            # 15. Candidate Profile (strictly respect overwrite_existing)
-            if "candidate_profiles" in existing_tables:
-                prof_data = bundle.get("candidate_profile")
-                if prof_data and isinstance(prof_data, dict):
-                    existing_p = existing_row(CandidateProfile, "default")
-                    if existing_p is None:
-                        # Reserve the singleton as an insert; never overwrite a
-                        # concurrent profile creation that was absent at preview.
-                        session.add(CandidateProfile(id="default"))
-                        session.flush()
-                        profile_service.update_profile(session, prof_data, preserve_skill_strings=True)
-                        restored_counts["candidate_profile"] = 1
-                    elif overwrite_existing:
-                        profile_service.update_profile(session, prof_data, preserve_skill_strings=True)
-                        restored_counts["candidate_profile"] = 1
-                    else:
-                        # Destination has profile and overwrite_existing is False: do not mutate!
-                        pass
-
-            # 16. User Settings (strictly respect overwrite_existing)
-            if "user_settings" in existing_tables:
-                settings_data = bundle.get("user_settings")
-                if settings_data and isinstance(settings_data, dict):
-                    existing_s = existing_row(UserSettingsModel, "default")
-                    if existing_s is None:
-                        # Clean instance with no settings row
-                        existing_s = UserSettingsModel(id="default")
-                        session.add(existing_s)
-                        existing_s.target_roles = settings_data.get("target_roles", [])
-                        existing_s.target_locations = settings_data.get("target_locations", [])
-                        existing_s.workplace_arrangements = settings_data.get("workplace_arrangements", [])
-                        existing_s.sponsorship_requirement = settings_data.get("sponsorship_requirement", "not_required")
-                        existing_s.same_company_cooldown_days = settings_data.get("same_company_cooldown_days", 90)
-                        existing_s.daily_application_cap = settings_data.get("daily_application_cap", 5)
-                        existing_s.auto_tailor_resume = settings_data.get("auto_tailor_resume", False)
-                        existing_s.dry_run_simulation_mode = settings_data.get("dry_run_simulation_mode", True)
-                        existing_s.ai_provider_mode = settings_data.get("ai_provider_mode", "disabled")
-                        existing_s.ai_budget_limit_usd = settings_data.get("ai_budget_limit_usd", 5.0)
-                        existing_s.allow_broadened_roles = bool(settings_data.get("allow_broadened_roles", False))
-                        restored_counts["user_settings"] = 1
-                    elif overwrite_existing:
-                        existing_s.target_roles = settings_data.get("target_roles", existing_s.target_roles)
-                        existing_s.target_locations = settings_data.get("target_locations", existing_s.target_locations)
-                        existing_s.workplace_arrangements = settings_data.get("workplace_arrangements", existing_s.workplace_arrangements)
-                        existing_s.sponsorship_requirement = settings_data.get("sponsorship_requirement", existing_s.sponsorship_requirement)
-                        existing_s.same_company_cooldown_days = settings_data.get("same_company_cooldown_days", existing_s.same_company_cooldown_days)
-                        existing_s.daily_application_cap = settings_data.get("daily_application_cap", existing_s.daily_application_cap)
-                        existing_s.auto_tailor_resume = settings_data.get("auto_tailor_resume", existing_s.auto_tailor_resume)
-                        existing_s.dry_run_simulation_mode = settings_data.get("dry_run_simulation_mode", existing_s.dry_run_simulation_mode)
-                        existing_s.ai_provider_mode = settings_data.get("ai_provider_mode", existing_s.ai_provider_mode)
-                        existing_s.ai_budget_limit_usd = settings_data.get("ai_budget_limit_usd", existing_s.ai_budget_limit_usd)
-                        existing_s.allow_broadened_roles = bool(settings_data.get("allow_broadened_roles", getattr(existing_s, "allow_broadened_roles", False)))
-                        restored_counts["user_settings"] = 1
-                    else:
-                        # Destination has settings and overwrite_existing is False: do not mutate!
-                        pass
-
-            # 17. Tracked Applications
-            if "tracked_applications" in existing_tables:
-                for app_data in incoming_apps:
-                    if not isinstance(app_data, dict) or not app_data.get("id"):
-                        continue
-                    existing_app = existing_row(TrackedApplication, app_data["id"])
-                    if existing_app is not None:
-                        if overwrite_existing and not _preserve_application_overlap(existing_app):
-                            existing_app.status = app_data.get("status", existing_app.status)
-                            existing_app.notes = app_data.get("notes", existing_app.notes)
-                            existing_app.follow_up_deadline = _parse_dt(app_data.get("follow_up_deadline"))
-                            existing_app.next_interview_at = _parse_dt(app_data.get("next_interview_at"))
-                            existing_app.applied_at = _parse_dt(app_data.get("applied_at"))
-                            existing_app.last_status_change_at = _parse_dt(app_data.get("last_status_change_at")) or existing_app.last_status_change_at
-                            existing_app.submitted_resume_snapshot = app_data.get("submitted_resume_snapshot", existing_app.submitted_resume_snapshot)
-                            existing_app.submitted_cover_letter_snapshot = app_data.get("submitted_cover_letter_snapshot", existing_app.submitted_cover_letter_snapshot)
-                            existing_app.submitted_resume_sha256 = app_data.get("submitted_resume_sha256", existing_app.submitted_resume_sha256)
-                            existing_app.submitted_cover_letter_sha256 = app_data.get("submitted_cover_letter_sha256", existing_app.submitted_cover_letter_sha256)
-                            existing_app.reviewed_resume_markdown = app_data.get("reviewed_resume_markdown", existing_app.reviewed_resume_markdown)
-                            existing_app.reviewed_cover_letter_markdown = app_data.get("reviewed_cover_letter_markdown", existing_app.reviewed_cover_letter_markdown)
-                            existing_app.reviewed_at = _parse_dt(app_data.get("reviewed_at"))
-                            restored_counts["tracked_applications"] += 1
-                    else:
-                        new_app = TrackedApplication(
-                            id=app_data["id"],
-                            job_posting_id=app_data["job_posting_id"],
-                            status=app_data.get("status", "SAVED"),
-                            notes=app_data.get("notes"),
-                            follow_up_deadline=_parse_dt(app_data.get("follow_up_deadline")),
-                            next_interview_at=_parse_dt(app_data.get("next_interview_at")),
-                            applied_at=_parse_dt(app_data.get("applied_at")),
-                            last_status_change_at=_parse_dt(app_data.get("last_status_change_at")) or datetime.now(timezone.utc),
-                            submitted_resume_snapshot=app_data.get("submitted_resume_snapshot"),
-                            submitted_cover_letter_snapshot=app_data.get("submitted_cover_letter_snapshot"),
-                            submitted_resume_sha256=app_data.get("submitted_resume_sha256"),
-                            submitted_cover_letter_sha256=app_data.get("submitted_cover_letter_sha256"),
-                            reviewed_resume_markdown=app_data.get("reviewed_resume_markdown"),
-                            reviewed_cover_letter_markdown=app_data.get("reviewed_cover_letter_markdown"),
-                            reviewed_at=_parse_dt(app_data.get("reviewed_at")),
-                            version=app_data.get("version", 1),
-                            created_at=_parse_dt(app_data.get("created_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_app)
-                        restored_counts["tracked_applications"] += 1
-
-            # 18. Application Status History
-            if "application_status_history" in existing_tables:
-                incoming_history = bundle.get("application_status_history") or []
-                new_history_ids = []
-                for h in incoming_history:
-                    if not isinstance(h, dict) or not h.get("id"):
-                        continue
-                    existing_h = existing_row(ApplicationStatusHistory, h["id"])
-                    if existing_h is not None:
-                        continue
-                    new_h = ApplicationStatusHistory(
-                        id=h["id"],
-                        application_id=h["application_id"],
-                        from_status=h.get("from_status"),
-                        to_status=h.get("to_status", "SAVED"),
-                        transition_reason=h.get("transition_reason"),
-                        created_at=_parse_dt(h.get("created_at")) or datetime.now(timezone.utc),
-                    )
-                    session.add(new_h)
-                    new_history_ids.append(new_h.id)
-                    restored_counts["application_status_history"] += 1
-                _advance_imported_serial_ids(session, ApplicationStatusHistory, new_history_ids)
-
-            # 19. Submission Plans
-            if "submission_plans" in existing_tables:
-                incoming_plans = bundle.get("submission_plans") or []
-                for pl in incoming_plans:
-                    if not isinstance(pl, dict) or not pl.get("id"):
-                        continue
-                    existing_pl = existing_row(SubmissionPlanModel, pl["id"])
-                    if existing_pl is not None:
-                        continue
-                    new_pl = SubmissionPlanModel(
-                        id=pl["id"],
-                        application_id=pl["application_id"],
-                        job_posting_id=pl["job_posting_id"],
-                        employer_handle=pl.get("employer_handle", "default"),
-                        target_role=pl.get("target_role", "Role"),
-                        resume_sha256=pl.get("resume_sha256", ""),
-                        cover_letter_sha256=pl.get("cover_letter_sha256", ""),
-                        packet_sha256=pl.get("packet_sha256", ""),
-                        answers_json=pl.get("answers_json", []),
-                        is_compensation_eligible=pl.get("is_compensation_eligible", False),
-                        is_cooldown_clear=pl.get("is_cooldown_clear", False),
-                        compensation_threshold_version=pl.get("compensation_threshold_version", 1),
-                        status=pl.get("status", "PREPARED"),
-                        created_at=_parse_dt(pl.get("created_at")) or datetime.now(timezone.utc),
-                    )
-                    session.add(new_pl)
-                    restored_counts["submission_plans"] += 1
-
-            # 20. Application Attempts
-            if "application_attempts" in existing_tables:
-                incoming_attempts = bundle.get("application_attempts") or []
-                for att in incoming_attempts:
-                    if not isinstance(att, dict) or not att.get("id"):
-                        continue
-                    existing_att = existing_row(ApplicationAttempt, att["id"])
-                    if existing_att is not None:
-                        if overwrite_existing and not _preserve_application_overlap(existing_att):
-                            existing_att.attempt_number = att.get("attempt_number", existing_att.attempt_number)
-                            existing_att.status = att.get("status", existing_att.status)
-                            existing_att.outcome = att.get("outcome", existing_att.outcome)
-                            existing_att.error_code = att.get("error_code", existing_att.error_code)
-                            existing_att.error_message = att.get("error_message", existing_att.error_message)
-                            existing_att.simulated_receipt = att.get("simulated_receipt", existing_att.simulated_receipt)
-                            existing_att.plan_sha256 = att.get("plan_sha256", existing_att.plan_sha256)
-                            existing_att.metadata_json = att.get("metadata_json", existing_att.metadata_json)
-                            existing_att.completed_at = _parse_dt(att.get("completed_at"))
-                            restored_counts["application_attempts"] += 1
-                    else:
-                        new_att = ApplicationAttempt(
-                            id=att["id"],
-                            application_id=att["application_id"],
-                            submission_plan_id=att.get("submission_plan_id", ""),
-                            attempt_number=att.get("attempt_number", 1),
-                            idempotency_key=att.get("idempotency_key", att["id"]),
-                            simulation_mode=att.get("simulation_mode", "SUCCESS"),
-                            plan_sha256=att.get("plan_sha256", ""),
-                            status=att.get("status", "NOT_DISPATCHED"),
-                            outcome=att.get("outcome", "PENDING"),
-                            error_code=att.get("error_code"),
-                            error_message=att.get("error_message"),
-                            simulated_receipt=att.get("simulated_receipt"),
-                            metadata_json=att.get("metadata_json", {}),
-                            started_at=_parse_dt(att.get("started_at")) or datetime.now(timezone.utc),
-                            completed_at=_parse_dt(att.get("completed_at")),
-                        )
-                        session.add(new_att)
-                        restored_counts["application_attempts"] += 1
-
-            for record in bundle.get("interview_attempts") or []:
-                fields = PortableInterviewAttempt.model_validate(record).model_dump()
-                existing_attempt = existing_row(InterviewAttempt, fields["id"])
-                if existing_attempt is None:
-                    session.add(InterviewAttempt(**fields))
-                elif overwrite_existing:
-                    for key, value in fields.items():
-                        setattr(existing_attempt, key, value)
-                else:
-                    continue
-                restored_counts["interview_attempts"] += 1
-
-            # 21. Audit Events
-            if "audit_events" in existing_tables:
-                incoming_events = bundle.get("audit_events") or []
-                for ev_data in incoming_events:
-                    if not isinstance(ev_data, dict) or not ev_data.get("id"):
-                        continue
-                    existing_ev = existing_row(AuditEvent, ev_data["id"])
-                    if (ev_data.get("event_type") == GITHUB_EVIDENCE_IMPORT_EVENT
-                            or existing_ev is not None and existing_ev.event_type == GITHUB_EVIDENCE_IMPORT_EVENT):
-                        continue
-                    if existing_ev is not None:
-                        if overwrite_existing:
-                            existing_ev.event_type = ev_data.get("event_type", existing_ev.event_type)
-                            existing_ev.entity_type = ev_data.get("entity_type", existing_ev.entity_type)
-                            existing_ev.entity_id = ev_data.get("entity_id", existing_ev.entity_id)
-                            existing_ev.actor_type = ev_data.get("actor_type", existing_ev.actor_type)
-                            existing_ev.actor_id = ev_data.get("actor_id", existing_ev.actor_id)
-                            existing_ev.payload_json = ev_data.get("payload_json", existing_ev.payload_json)
-                            restored_counts["audit_events"] += 1
-                    else:
-                        new_ev = AuditEvent(
-                            id=ev_data["id"],
-                            event_type=ev_data["event_type"],
-                            entity_type=ev_data.get("entity_type", "SYSTEM"),
-                            entity_id=ev_data.get("entity_id", "default"),
-                            actor_type=ev_data.get("actor_type", "USER"),
-                            actor_id=ev_data.get("actor_id", "default"),
-                            payload_json=ev_data.get("payload_json", {}),
-                            created_at=_parse_dt(ev_data.get("created_at")) or datetime.now(timezone.utc),
-                        )
-                        session.add(new_ev)
-                        restored_counts["audit_events"] += 1
-
-            # Detect database constraint failures before publishing any evidence files.
             session.flush()
             for data in pending_blob_bytes:
                 staged_blobs.append(storage.stage_binary(storage.temp_key(), data))
