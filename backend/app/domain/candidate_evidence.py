@@ -60,18 +60,23 @@ class ReservationState(StrEnum):
     PLACED = "PLACED"
 
 
+_FACT_TYPE_TERMS = (
+    (FactType.CERTIFICATION, r"certifications?|certificates?|certified|licen[cs]es?|credentials?"),
+    (FactType.PROJECT, r"projects?|portfolio"),
+    (FactType.EDUCATION, r"education|degrees?|universit(?:y|ies)|colleges?|bachelor|master|ph\.?d\.?|academic"),
+    (FactType.EMPLOYMENT, r"experience|employment|work history|job history|compan(?:y|ies)|roles?|titles?|employers?|positions?"),
+    (FactType.SKILL, r"skills?|technolog(?:y|ies)|proficienc(?:y|ies)|programming|languages?|tools?"),
+)
+_FACT_TYPE_PATTERNS = tuple((kind, re.compile(rf"\b(?:{terms})\b", re.IGNORECASE))
+                            for kind, terms in _FACT_TYPE_TERMS)
+
+
 def infer_suggested_fact_type(heading: str | None, text: str) -> str | None:
-    target = f"{heading or ''} {text}".lower()
-    if any(k in target for k in ["certificat", "license", "credential"]):
-        return FactType.CERTIFICATION.value
-    if any(k in target for k in ["project", "portfolio"]):
-        return FactType.PROJECT.value
-    if any(k in target for k in ["education", "degree", "university", "college", "bachelor", "master", "phd", "academic"]):
-        return FactType.EDUCATION.value
-    if any(k in target for k in ["experience", "employment", "work history", "job history", "company", "role", "title", "employer", "position"]):
-        return FactType.EMPLOYMENT.value
-    if any(k in target for k in ["skill", "technolog", "proficienc", "programming", "languages", "tool"]):
-        return FactType.SKILL.value
+    for candidate in (heading, text):
+        if candidate:
+            for kind, pattern in _FACT_TYPE_PATTERNS:
+                if pattern.search(candidate):
+                    return kind.value
     return None
 
 
