@@ -5,37 +5,37 @@ Audit baseline `76141ab679c6de11ccecbea279c72f88df889704`. This run starts at `2
 | Record | Priority | Status | Evidence or next step |
 |---|---|---|---|
 | HS-00 | P1 | FIXED_VERIFIED | Separate branch and baseline measurements. Original files preserved. |
-| HS-01 | P1 | CODE_COMPLETE_UNVERIFIED | 246 focused tests passed. Full release checks pending. |
-| HS-02 | P1 | CODE_COMPLETE_UNVERIFIED | 189 backend checks and 7 focused Vitest checks passed. Release suite pending. |
-| HS-03 | P2 | CODE_COMPLETE_UNVERIFIED | Public reference checks passed. Historical mDNS references remain restorable. |
-| HS-04 | P2 | CODE_COMPLETE_UNVERIFIED | 89 parser and upload checks passed. Release suite pending. |
-| HS-05 | P2 | CODE_COMPLETE_UNVERIFIED | 101 parser/API checks and 9 evidence UI tests passed. |
-| HS-06 | P2 | CODE_COMPLETE_UNVERIFIED | 30 synthetic reposts, 50 negatives, and mounted detail check passed. |
+| HS-01 | P1 | FIXED_VERIFIED | 64/64 held-out phone formats and 45/45 negative development examples. Provider calls are tracked under HS-12. |
+| HS-02 | P1 | FIXED_VERIFIED | 60/60 supported and 60/60 unsupported synthetic cases. UI and real Chromium paths verified. |
+| HS-03 | P2 | FIXED_VERIFIED | Public-reference and compatibility checks passed. No arbitrary destination fetching. |
+| HS-04 | P2 | CODE_COMPLETE_UNVERIFIED | 89 parser and upload checks passed. The explosive XML stress fixture remains unrun. |
+| HS-05 | P2 | FIXED_VERIFIED | 101 parser/API checks and 9 evidence UI tests passed. |
+| HS-06 | P2 | FIXED_VERIFIED | 30 synthetic reposts, 50 negatives, and mounted detail check passed. |
 | HS-07 | P2 | BLOCKED_OWNER | Synthetic benchmark available. Need 50 human-labeled queries and approved local corpus. |
 | HS-08 | P2 | NOT_A_DEFECT | Bound handoff rejects four missing gates. Manual record is a candidate attestation. |
-| HS-09 | P2 | CODE_COMPLETE_UNVERIFIED | Atomic import split. 34 focused checks passed. Other rank-F paths remain. |
-| HS-10 | P2 | IN_PROGRESS | Filelock resolved 30 advisories. Six affected packages remain. |
-| HS-11 | P1 | IN_PROGRESS | Existing service-container workflow can verify this branch. |
+| HS-09 | P2 | CODE_COMPLETE_UNVERIFIED | Atomic import split. 34 focused checks passed. Export and submission paths retain rank-F functions. |
+| HS-10 | P2 | BLOCKED_UPSTREAM | All four available fixes tested. Nine distinct IDs remain across three packages. |
+| HS-11 | P1 | FIXED_VERIFIED | Hosted PostgreSQL and Redis and 577 Chromium passes. Windows native discrepancy detailed below. |
 | HS-12 | P2 | BLOCKED_OWNER | Three live ATS reads passed. Approved AI calls, test inbox and Lever sandbox pending. |
 | HS-13 | P2 | CODE_COMPLETE_UNVERIFIED | 100 inert document boundary cases passed locally. |
-| HS-14 | P3 | CODE_COMPLETE_UNVERIFIED | Heading-first fact suggestions passed focused parser checks. |
-| HS-15 | P3 | TODO | Scanned-PDF error is actionable. Optional OCR execution remains open. |
-| HS-16 | P3 | CODE_COMPLETE_UNVERIFIED | PDF worker and alias checks passed. Redis verification pending. |
-| HS-17 | P3 | TODO | Reproduction pending |
+| HS-14 | P3 | FIXED_VERIFIED | Heading-first fact suggestions passed 56 focused checks. |
+| HS-15 | P3 | TODO | Scanned PDFs get an actionable OCR error. The optional in-app engine is still absent. |
+| HS-16 | P3 | FIXED_VERIFIED | PDF worker and alias checks passed. Hosted Redis-backed suite passed. |
+| HS-17 | P3 | IN_PROGRESS | Compensation mutation run and survivor-focused tests. Other survivors remain open. |
 | HS-18 | P3 | FIXED_VERIFIED | Engineering corpus labeled and candidate evidence benchmark executed. |
-| HS-19 | P3 | IN_PROGRESS | Baseline generated. Repaired-branch report pending. |
-| HS-20 | P3 | IN_PROGRESS | Source worktree isolated and artifacts excluded. Owner-local artifacts remain in place. |
+| HS-19 | P3 | FIXED_VERIFIED | Baseline and repaired branch evidence generated, with source metadata and reproducible commands. |
+| HS-20 | P3 | FIXED_VERIFIED | Checked the clean audit worktree and local inventory. Primary owner work is preserved. |
 
 ## HS-00 — Baseline and preservation
 
-- `git status --porcelain=v1 -uall --branch` found 19 untracked files and no tracked modifications or staged changes in the primary checkout. The audit's dirty source had already been committed in `4bd7559` and `2b930b4`. Existing untracked documentation and the reserved filename remain in the primary checkout.
+- `git status --porcelain=v1 -uall --branch` found 19 untracked files and no tracked modifications or staged changes in the primary checkout. The audit's dirty source had already been committed in `4bd7559` and `2b930b4`. Existing untracked documentation remains in the primary checkout. The reserved filename was moved intact.
 - A dedicated OS temporary backup holds the status, commit metadata, both binary diffs and exact copies of all 19 untracked files. The recovery location is provided privately. `git worktree add -b hs-audit-fixes test-results/hs-audit-fixes HEAD` exited 0.
-- `gitleaks git --log-opts=--all --redact=100` flagged four historical occurrences across 83 commits. Review identified two values repeated through history: a test-only environment placeholder and a fixed request idempotency key in an offline unit test. The source worktree scan found the same two test values. Raw reports stay outside Git. A final-source scan is still required.
+- `gitleaks git --log-opts=--all --redact=100` flagged four historical occurrences across 83 commits. Review identified two values repeated through history: a test-only environment placeholder and a fixed request idempotency key in an offline unit test. The source worktree scan found the same two test values. Raw reports stay outside Git. Final results appear under HS-20.
 - Checkpoint `ea973c9`. The generated baseline measured 1,812 offline passes, 1 platform skip, 157 deselected, and 86.99% line coverage. TypeScript, build, compilation, lockfile and 130 Vitest tests exited 0. Playwright listed 577 cases. `pip-audit` exited 1 with 57 advisories in seven packages. No lint or static Python checker is configured in the project metadata.
 
 ## HS-19 — Evidence generation
 
-The generator is initialized before product changes. Each invocation writes its actual command logs and rebuilds the evidence report from its own outputs. Baseline and final run artifacts remain separate.
+The generator is initialized before product changes. Each invocation writes its actual command logs and rebuilds the evidence report from its own outputs. Baseline and final run artifacts remain separate. [Original generated baseline](https://github.com/faais-k/Hire-Steward/blob/31a5df6ab44be6f03521535f19bc5ded58f196fb/docs/EVIDENCE.md).
 
 ## HS-01 — Phone redaction
 
@@ -118,8 +118,25 @@ The generator is initialized before product changes. Each invocation writes its 
 
 ## HS-10 — Dependencies
 
-- The baseline identified 57 advisories in seven packages. Upgrading only filelock from 4.2.12 to 4.7.0 reduced its reported advisories from 30 to zero. The next scan reported 27 across ChromaDB (5), opentelemetry-api (1), orjson (8), Pillow (1), pytest (2) and Starlette (10).
-- The first full run with filelock reported 2,223 passed, 6 failed, 1 skipped, and 157 deselected. The six failed cases involved historical URLs, URL error ordering and grounding vocabulary. Their focused reruns passed after compatibility remediation. Final suite results remain required.
+The package scan initially returned 57 findings, representing 46 distinct advisory IDs. The combined installed environment returned 14 findings, representing nine distinct IDs. Duplicate reports with the same ID are counted once here. Neither run skipped a package.
+
+| Dependency | Before | After | Distinct IDs before → after | Evidence or mitigation |
+|---|---:|---:|---:|---|
+| filelock | 4.2.12 | 4.7.0 | 30 → 0 | `65819b2`. The first full run identified six unrelated compatibility regressions. Restores and grounded vocabulary were repaired and rerun. |
+| Starlette | 0.52.1 | 1.3.1 | 5 → 0 | `41fe968`. 111 focused and 2,345 offline tests passed. |
+| pytest | 8.4.2 | 9.0.3 | 1 → 0 | `54a415a`. Isolated full offline selection passed 2,346 tests with one Windows permission-bit skip. |
+| OpenTelemetry API | 1.45.1 | 1.45.2 | 1 → 0 | `78073b3`. Isolated full offline selection passed 2,346 tests. The SDK and semantic conventions move with their version constraints. |
+| ChromaDB | 1.5.9 | 1.5.9 | 4 → 4 | No fix version reported. The app uses an in-process Rust-backed PersistentClient, no Chroma HTTP listener or dynamically loaded embedding provider. Keep Chroma unexposed. |
+| orjson | 3.13.0 | 3.13.0 | 4 → 4 | No fix version reported. Application HTTP and stored-data paths use framework JSON and the standard library. orjson remains installed through the locked transitive graph. |
+| Pillow | 13.0.0 | 13.0.0 | 1 → 1 | No fix version reported. Application code does not expose ImageMath. PDF intake uses its isolated extraction worker and enforces limits. |
+
+Existing deployment boundaries limit exposure. The affected transitive code remains installed. Re-run the advisory scan before any release. Remaining IDs are PYSEC-2026-311, PYSEC-2026-3813 through 3815, PYSEC-2026-4403 through 4406, and CVE-2026-137940.
+
+## HS-11 — Service-backed suites
+
+- Local Windows clean clone of `31a5df6` installed the lockfile and frontend packages. Native PostgreSQL passed 147 tests with eight skipped, five for a missing local Redis URL and three SQLite-only cases. Full Chromium passed 566, failed two and left nine serial cases unrun. The first hosted run reproduced the same assertions.
+- `ede3c2a` preserved both original questions as abstention checks and kept the separate grounding and citation assertions on an evidenced question. Focused local Chromium passed 32 tests. Hosted [50991625598](https://github.com/faais-k/Hire-Steward/actions/runs/50991625598), source `41fe968`, passed 2,480 Python tests with 23 skips, 133 Vitest, 577 Chromium, the browser and Chrome contracts, the loopback receipt and authenticated Compose recovery.
+- Hosted tests start disposable PostgreSQL 17 and Redis 7.4. The local 147-test run used isolated PostgreSQL 18 test databases. This proof covers isolated services and the loopback receiver. External delivery requires the owner-controlled destination in HS-12.
 
 ## HS-12 — External integration acceptance
 
@@ -139,3 +156,64 @@ The generator is initialized before product changes. Each invocation writes its 
 ## HS-16 — PDF and compatibility coverage
 
 - Direct worker tests exercised page records and the scanned-PDF error. Dynamic alias tests verified that legacy imports reuse the canonical singleton objects. Existing subprocess cases still run through the ordinary PDF adapter. The focused combined group passed 283 tests. Real Redis evidence remains part of HS-11.
+
+## HS-15 — Optional OCR
+
+Image-only documents still return OCR_REQUIRED. The evidence view offers a text-based export or a separately processed local OCR file. There is no integrated OCR engine or page-backed provenance for an OCR transcript yet. An adapter needs to preserve parser replay, text hashes and the PDF resource limits before it can be enabled.
+
+## HS-20 — Source hygiene
+
+- The oversized archive, reserved Windows filename and eight inactive PostgreSQL scratch directories were relocated intact to a sibling preservation directory. The file backup covers the original 19 untracked records. Reference repositories, owner documents and NTFS junctions were preserved.
+- The audited branch does not track credentials, dumps, databases, archives, backup folders or browser profiles. The measured source `78073b3` has 913 blobs totaling 9,537,302 bytes. The largest is `uv.lock` at 768,229 bytes. The full path and byte inventory is available locally.
+- Historical scanning found two repeated, reviewed test-only strings. The repeated full-history scan exited 1 for the same four historical test-fixture occurrences. The exact tracked-source scan flagged the same two known test values. The audit commit range and staged patches exited 0 under gitleaks. The primary branch retains the owner's untracked documentation.
+
+## Changed source by record
+
+| Record | Implementation or test locations | Checkpoint |
+|---|---|---|
+| HS-00 | `docs/LEDGER.md`, `scripts/audit_evidence.py`, `docs/EVIDENCE.md` | `ea973c9`, `31a5df6` |
+| HS-01 | `backend/app/evaluation/pii_mapper.py`, `test_audit_phone_redaction.py` | `56ea259` |
+| HS-02 | `backend/app/services/rag_retrieval.py`, `backend/app/api/routes/ai_router.py`, `frontend/src/views/AiView.tsx`, `test_audit_rag_grounding.py` | `ab73b0c`, `531e459`, `ede3c2a` |
+| HS-03 | `backend/app/domain/job_posting.py`, `test_audit_posting_reference_urls.py` | `449697d`, `05ffad3` |
+| HS-04 | `backend/app/services/document_parser.py`, `uv.lock`, `test_audit_office_archive.py` | `113e4a3` |
+| HS-05 | `document_parser.py`, `backend/app/api/routes/candidate_profile.py`, `frontend/src/components/EvidenceImportPanel.tsx`, `test_audit_empty_documents.py` | `3111145` |
+| HS-06 | `backend/app/services/job_identity.py`, `backend/app/api/job_schemas.py`, `backend/app/api/routes/job_discovery.py`, `frontend/src/views/OpportunitiesView.tsx`, `test_audit_cross_source_reposts.py` | `f64fa88` |
+| HS-07 and HS-18 | `scripts/evaluate_candidate_retrieval.py`, `scripts/evaluate-engineering-retrieval.py` | `7065cf3` |
+| HS-08 | `test_manual_handoff_fact_gates.py`, `test_application_tracking_api.py`, `docs/application-status-transitions.md` | `db91e05` |
+| HS-09 | `backend/app/services/data_portability.py`, `test_data_portability_remediation.py` | `9dd1288` |
+| HS-10 | `pyproject.toml`, `uv.lock` | `65819b2`, `41fe968`, `54a415a`, `78073b3` |
+| HS-11 | Existing `.github/workflows/ci.yml` and the repaired assertions in `frontend/tests/e2e` | `ede3c2a` |
+| HS-12 | `scripts/verify_public_boards.py`, `docs/VERIFICATION_CHECKLIST.md` | `f3a02da` |
+| HS-13 | `test_audit_untrusted_evidence.py` and the HS-01 sanitizer | `996ed3e` |
+| HS-14 | `backend/app/domain/candidate_evidence.py`, `test_audit_fact_suggestions.py` | `b34a60d` |
+| HS-15 | Prior `pdf_extraction_worker.py` failure path and the HS-05 UI message | `3111145` for UI only |
+| HS-16 | `test_modern_pdf_extraction.py`, `test_service_compatibility_imports.py` | `9cb3d7b` |
+| HS-17 | `test_compensation_mutation_boundaries.py`, `test_application_tracking.py` | `e84c604` |
+| HS-19 | `scripts/audit_evidence.py`, `docs/EVIDENCE.md`, `README.md`, `TEST_READY.md` | `ea973c9`, `b447ff8` |
+| HS-20 | `.gitignore`, local preservation and inventory | See HS-20 |
+
+## HS-17 — Mutation testing
+
+- Cosmic Ray 8.9.0 in a disposable clone generated 257 compensation mutations using the pure domain regression suite. It killed 209 and left 48 survivors. This suite differs from the auditor's, so the two initial percentages are separate measurements. A broader two-file baseline timed out at 20 seconds under concurrent load. The direct run passed 71 tests. The isolated pure-domain command ran with a 120-second worker timeout.
+- Replayed all 48 survivors against the old tests plus 16 new boundary cases. Twenty-two failed assertions and 26 survived. This accounts for 231/257 killed across the same mutation set. New cases check money precision and finiteness, valid and missing bounds, exact limits, period eligibility, range normalization and overflow. The business policy is unchanged.
+- Isolated `validate_status_transition` produced 33 mutations. Eight were killed, 22 survivors changed only postponed type annotations, and equality versus identity was equivalent for members of the same enum. The new raw-status error assertion killed the two previously surviving input-normalization mutations.
+- The locked focused project run passed 52 with exit 0. An initial sandboxed run reached 52 passes, then exited 1 because Windows denied cleanup of the test's temporary directory. The rerun allowed that directory cleanup. No assertions changed.
+- The copied exact-packet approval predicate killed 43/57 mutations against synthetic bindings. The copied duplicate-delivery hold query killed 31/65 query mutations with SQLite-backed synthetic records and a stubbed identity scope. These samples cover the specified predicates. Full-service mutation coverage and the remaining survivors stay open.
+
+## Verification passes and release gate
+
+- Functional runtime candidate `78073b3`: generated Windows report measured 2,346 passes, one POSIX-only skip, 157 deselected PostgreSQL or Redis cases, 87.32% line coverage and 133 Vitest passes. TypeScript, Vite, compilation and lock validation passed. The advisory command exited 1 with the remaining upstream findings in HS-10. Hosted [50994336596](https://github.com/faais-k/Hire-Steward/actions/runs/50994336596) passed 2,481 Python tests with 23 skips, 577 Chromium, 14 browser contracts, two loopback delivery scenarios, four Chrome contracts and Compose recovery.
+- Reviewed the audit diff for path boundaries, no approval or compensation changes, schema and API/UI wiring, rerun behavior, and staged secrets. Import restore phases retain the pre-existing order, savepoint and collision behavior. The candidate leaves the complexity, OCR, owner-labeled retrieval and external requirements listed above open.
+- Clean room: a fresh clone installed committed dependencies and migrated isolated PostgreSQL. Local and hosted Chromium exposed two unsupported question fixtures. After repair, both relevant local browser workflows passed and the fresh hosted check passed the full suite. The separate clean-room live receipt, authorized provider calls and any employer sandbox dispatch remain blocked pending owner details.
+- Remaining owner inputs are an exact test inbox and recipient for one reviewed-packet delivery and readback, an owner-controlled Lever requisition and local sandbox access, allowed hosted provider models and per-call cost caps, and at least 50 query labels over an approved local corpus. No mailbox was accessed and no employer submission or billable inference ran in this audit.
+
+### Final source verification
+
+- Tested source `e84c60496a0bdc3aa7add9d65ec6c9a2a8219e31`. The [generated report](EVIDENCE.md) records exact local commands and exits. Windows offline rose from 1,812 to 2,363 passes, from 86.99% to 87.32% coverage, and from 130 to 133 Vitest passes. The final offline selection had one POSIX-only skip, 157 PostgreSQL or Redis deselections, and eight dependency warnings. The report generator exits 1 because pip-audit found the known remaining advisory IDs. All other checks exited 0.
+- [Hosted CI 50996628647](https://github.com/faais-k/Hire-Steward/actions/runs/50996628647) completed successfully for the same commit. Python 2,498 passed, 23 skipped and 10 warnings. Vitest 133 passed, Chromium 577 passed. The browser rehearsal had 14 passes, the loopback receipt group had two, and the extension contracts had four. Authenticated Compose recovery passed. Linux skipped 20 Windows-specific checks and three SQLite variants of native PostgreSQL cases.
+- A second Windows clean-room clone installed the committed uv lock and ran offline npm ci for the frontend. The production build passed. Against fresh PostgreSQL 18.4, Chromium passed 89 selected full-stack tests, including the 26-step journey and independent bundle integrity and restore. The native suite exited 1 with 146 passes, eight skips and one failure. Five Redis cases required a local Redis URL and ran in hosted CI. Three SQLite variants were inapplicable to the PostgreSQL selection.
+- The full Windows native run returned `BROWSER_EXECUTOR_UNAVAILABLE` in the interactive revocation case, which expected `CANDIDATE_PLAN_APPROVAL_REQUIRED`. It recorded a rejected attempt, and read-only inspection of the isolated receiver database showed zero receipts. The exact single case passed on a separate PostgreSQL 18.4 cluster. The cause of the intermittent executor unavailability remains unconfirmed. Keep this failure in the release record even though hosted native PostgreSQL and the single-case rerun passed.
+- Alembic head `0037_browser_question_reviews`. The audit range adds no migrations. Both clean-room test databases used the committed graph.
+- The primary checkout remains at `2b930b4` on `codex/real-world-primary`, with zero tracked modifications and 18 preserved untracked paths. Evidence files, database state and the owner workspace were outside test execution.
+
+**NOT PRODUCTION READY.** The Windows clean-room discrepancy and the exact external test dispatch gate remain open. No merge into the primary branch was performed.

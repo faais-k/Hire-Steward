@@ -1,22 +1,23 @@
 # Hire-Steward verification evidence
 
-Run label `baseline`.
+Run label `final-tests`.
 
-Source HEAD `2b930b4379aee28ccb62842839f376fde180a812`. Tracked changes at report time: none.
+Source HEAD `e84c60496a0bdc3aa7add9d65ec6c9a2a8219e31`. Local source changes at start: none.
+Source snapshot after checks: unchanged.
 
 PostgreSQL, Redis, live provider calls and browser execution require separate acceptance runs.
 
 | Check | Exit code | Observed result |
 |---|---:|---|
-| offline | 0 | 1812 passed, 1 skipped, 157 deselected, 9 warnings, 86.99% line coverage (20930/24060) |
-| collection | 0 | 1970 tests collected |
+| offline | 0 | 2363 passed, 1 skipped, 157 deselected, 8 warnings, 87.32% line coverage (21158/24230) |
+| collection | 0 | 2521 tests collected |
 | typecheck | 0 |  |
-| vitest | 0 | 130 passed, 0 failed, 0 pending |
+| vitest | 0 | 133 passed, 0 failed, 0 pending |
 | build | 0 |  |
 | playwright-list | 0 | Total: 577 tests in 69 files |
 | lockfile | 0 |  |
 | compile | 0 |  |
-| pip-audit | 1 | 103 packages checked, 0 skipped. chromadb 1.5.9 (5), filelock 4.2.12 (30), opentelemetry-api 1.45.1 (1), orjson 3.13.0 (8), pillow 13.0.0 (1), pytest 8.4.2 (2), starlette 0.52.1 (10) |
+| pip-audit | 1 | 105 packages checked, 0 skipped. chromadb 1.5.9 (5), orjson 3.13.0 (8), pillow 13.0.0 (1) |
 | coverage | 0 |  |
 
 ## Regeneration

@@ -788,3 +788,7 @@ Managed and Chrome interventions can retain a private question and candidate ans
 Changing the configured Gmail draft mailbox now preserves the previous verified grant until the candidate explicitly revokes it. Settings indicates the previous mailbox and blocks new consent in the same token store until revocation. [Gmail setup](gmail-connection.md).
 
 An approved Auto Apply packet with a published email channel now exposes Gmail setup or draft review as Needs Action. A three-job controlled campaign retained one loopback receipt, a Chrome question handoff and a Gmail setup handoff across app recreation. The public Greenhouse HTML comparison confirms the existing metadata and manual handoff remain the supported path. [Channel acceptance](codex-execution/CANDIDATE_FIRST_CHANNEL_ACCEPTANCE.md).
+
+### 2026-12-22 Audit repair candidate
+
+The verified audit source `e84c604` includes scoped phone redaction, grounded answer abstention, bounded Office intake, public posting validation, duplicate hints, transaction-preserving restore phases and pinned dependency repairs. The generated Windows checks passed above the audit thresholds. Hosted PostgreSQL, Redis, Chromium and Compose checks passed. The Windows clean-room revocation discrepancy, unresolved advisories, owner-labeled retrieval and exact external delivery approval keep the release gate closed. [Audit ledger](LEDGER.md) and [generated evidence](EVIDENCE.md).
