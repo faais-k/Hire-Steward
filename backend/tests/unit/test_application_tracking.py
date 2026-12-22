@@ -515,3 +515,12 @@ def test_archiving_rejecting_withdrawing_preserves_status_history(sqlite_session
         ("APPLIED", "REJECTED"),
         ("REJECTED", "ARCHIVED"),
     ]
+
+
+def test_invalid_transition_from_raw_statuses_reports_both_statuses():
+    with pytest.raises(InvalidStateTransitionError) as error:
+        validate_status_transition("SAVED", "OFFER_RECEIVED")
+
+    assert error.value.from_status == "SAVED"
+    assert error.value.to_status == "OFFER_RECEIVED"
+    assert error.value.code == "INVALID_STATUS_TRANSITION"
