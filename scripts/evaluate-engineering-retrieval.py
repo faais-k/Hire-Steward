@@ -79,7 +79,8 @@ def main() -> None:
                 for left, right in zip(bm25, features, strict=True)]
     scoped = [list(dict.fromkeys([*(key for key, score in left if score > 0), *right]))
               for left, right in zip(lexical_matches, features, strict=True)]
-    result = {"queries": len(QUERIES), "bm25": metrics(bm25), "hashed": metrics(features), "hybrid": metrics(combined),
+    result = {"basis": "engineering source-code smoke corpus", "queries": len(QUERIES),
+              "bm25": metrics(bm25), "hashed": metrics(features), "hybrid": metrics(combined),
               "lexical_first": metrics(scoped),
               "base_query_ms": round((perf_counter() - start) * 1000, 1)}
     if opts.learned:
