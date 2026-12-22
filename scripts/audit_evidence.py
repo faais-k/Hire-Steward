@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+import sysconfig
 
 
 def run(name: str, command: list[str], root: Path, env: dict[str, str], artifacts: Path):
@@ -75,6 +76,7 @@ def main() -> int:
         JOBPILOT_E2E_DATABASE_URL="postgresql+psycopg://jobpilot@127.0.0.1:5432/jobpilot_e2e",
     )
     python = sys.executable
+    site_packages = sysconfig.get_path("purelib")
     npm = "npm.cmd" if os.name == "nt" else "npm"
     checks = {
         "offline": [python, "-m", "coverage", "run", "--source=backend/app", "-m", "pytest",
@@ -90,9 +92,7 @@ def main() -> int:
         "compile": [python, "-m", "compileall", "-q", "backend/app", "backend/migrations"],
     }
     if args.advisories:
-        checks["pip-audit"] = [python, "-m", "pip_audit", "--path",
-                               str(Path(sys.executable).parent.parent / ("Lib/site-packages" if os.name == "nt"
-                                                                        else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")),
+        checks["pip-audit"] = [python, "-m", "pip_audit", "--path", site_packages,
                                "--format", "json", "--output", str(artifacts / "pip-audit.json"),
                                "--progress-spinner", "off"]
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -120,7 +120,11 @@ def main() -> int:
                  "python scripts/audit_evidence.py --label local --artifacts test-results/evidence-local",
                  "```", "", "## Commands", ""])
     for name, command, _ in results:
-        parts = ["python" if part == python else part.replace(str(artifacts), "<artifacts>") for part in command]
+        parts = [
+            "python" if part == python else "<site-packages>" if part == site_packages
+            else part.replace(str(artifacts), "<artifacts>")
+            for part in command
+        ]
         rows.append(f"- {name} — `{shlex.join(parts)}`")
     output.write_text("\n".join(rows) + "\n", encoding="utf-8")
     return int(any(code for _, _, code in results))
