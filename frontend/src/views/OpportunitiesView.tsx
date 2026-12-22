@@ -447,6 +447,19 @@ export const OpportunitiesView: React.FC<OpportunitiesViewProps> = ({
             <div className="detail-body" style={{ padding: '20px' }}>
               {!currentDetail && <p role="status">Loading opportunity details…</p>}
               {currentDetail && !currentDetail.detail && <p role="alert">Opportunity details are unavailable.</p>}
+              {Boolean(currentDetail?.detail?.possible_reposts?.length) && (
+                <section aria-label="Possible duplicate postings">
+                  <h3>Possible repost</h3>
+                  <p>Another board lists the same employer, title and location with a similar description. Check the requisitions before applying.</p>
+                  <ul>
+                    {currentDetail?.detail?.possible_reposts?.map(repost => (
+                      <li key={repost.posting_id}>
+                        {repost.source_name} · {Math.round(repost.description_similarity * 100)}% description overlap
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
               {activeTab === 'assessment' && assessment && (
                 <div>
                   <p>{assessment.overall_explanation || 'No assessment summary is available.'}</p>

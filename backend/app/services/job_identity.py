@@ -5,6 +5,7 @@ from datetime import datetime
 from hashlib import sha256
 import json
 import re
+import unicodedata
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID, uuid5
 
@@ -12,7 +13,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from backend.app.db.models import CanonicalJob, EmployerSubscription, JobIdentityAlias, JobPosting, WorkspaceIdentity
+from backend.app.db.models import (
+    CanonicalJob, EmployerSubscription, JobIdentityAlias, JobPosting, JobPostingSnapshot, WorkspaceIdentity,
+)
 from backend.app.domain.job_posting import ASHBY_HANDLE_PATTERN, EMPLOYER_HANDLE_PATTERN
 from backend.app.domain.provider_capabilities import JobIdentityView
 
@@ -38,6 +41,61 @@ _HOSTS = {
     "job-boards.eu.greenhouse.io": ("greenhouse", "eu"),
 }
 _TRACKING = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "gh_src"})
+_ATS_PROVIDERS = frozenset(provider for provider, _ in _HOSTS.values())
+_REPOST_SIMILARITY = 0.8
+_REPOST_CANDIDATE_LIMIT = 200
+_REPOST_RESULT_LIMIT = 5
+
+
+def _normalized_words(value: str | None) -> tuple[str, ...]:
+    return tuple(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value or "").casefold()))
+
+
+def _description_shingles(text: str | None) -> set[tuple[str, ...]]:
+    tokens = _normalized_words((text or "")[:64_000])
+    return set(zip(tokens, tokens[1:], tokens[2:]))
+
+
+def possible_cross_source_reposts(
+    session: Session, posting: JobPosting, snapshot: JobPostingSnapshot, subscription: EmployerSubscription,
+) -> list[dict[str, str | float]]:
+    """Return advisory links without changing any identities or delivery records."""
+    if subscription.source_name not in _ATS_PROVIDERS or posting.lifecycle_status != "ACTIVE":
+        return []
+    company = _normalized_words(subscription.display_name or subscription.employer_handle)
+    title = _normalized_words(snapshot.title)
+    location = _normalized_words(snapshot.location)
+    reference = _description_shingles(snapshot.description_plain)
+    if not company or not title or not location or len(reference) < 10:
+        return []
+    other_boards = {
+        board.id: board.source_name for board in session.scalars(select(EmployerSubscription).where(
+            EmployerSubscription.source_name.in_(_ATS_PROVIDERS - {subscription.source_name}),
+        )) if _normalized_words(board.display_name or board.employer_handle) == company
+    }
+    if not other_boards:
+        return []
+    candidates = session.execute(
+        select(JobPosting, JobPostingSnapshot).join(
+            JobPostingSnapshot, (JobPostingSnapshot.posting_id == JobPosting.id)
+            & (JobPostingSnapshot.source_raw_hash == JobPosting.current_raw_hash),
+        ).where(
+            JobPosting.subscription_id.in_(other_boards),
+            JobPosting.lifecycle_status == "ACTIVE",
+        ).order_by(JobPosting.last_observed_at.desc(), JobPosting.id).limit(_REPOST_CANDIDATE_LIMIT)
+    )
+    clues = []
+    for candidate, detail in candidates:
+        if _normalized_words(detail.title) != title or _normalized_words(detail.location) != location:
+            continue
+        compared = _description_shingles(detail.description_plain)
+        similarity = len(reference & compared) / len(reference | compared)
+        if similarity >= _REPOST_SIMILARITY:
+            clues.append((similarity, candidate.id, other_boards[candidate.subscription_id]))
+    return [
+        {"posting_id": identifier, "source_name": source, "description_similarity": round(score, 3)}
+        for score, identifier, source in sorted(clues, key=lambda clue: (-clue[0], clue[1]))[:_REPOST_RESULT_LIMIT]
+    ]
 
 
 def identity_from_reference(value: str | None) -> PostingScope | None:

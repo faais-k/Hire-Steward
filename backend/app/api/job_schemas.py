@@ -126,6 +126,12 @@ class PublishedApplicationContact(BaseModel):
     observed_at: str
 
 
+class PossibleRepost(BaseModel):
+    posting_id: str
+    source_name: str
+    description_similarity: float
+
+
 class OpportunityDetail(BaseModel):
     posting: PostingDetail
     snapshot: SnapshotDetail
@@ -133,6 +139,7 @@ class OpportunityDetail(BaseModel):
     application_contact: PublishedApplicationContact | None = None
     candidate_application_url: str | None = None
     job_identity: JobIdentityView | None
+    possible_reposts: list[PossibleRepost]
     capabilities: list[CapabilityView]
 
 

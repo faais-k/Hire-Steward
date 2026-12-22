@@ -98,6 +98,7 @@ export interface JobDetail {
   candidate_application_url?: string | null;
   application_contact?: { address: string; source_url: string; observed_at: string } | null;
   job_identity?: PostingIdentityEvidence | null;
+  possible_reposts?: { posting_id: string; source_name: string; description_similarity: number }[];
   capabilities?: SourceCapability[];
   posting?: Pick<JobListItem, 'id' | 'source_name' | 'employer_name' | 'employer_handle' | 'last_observed_at'> & {
     source_verification_status: string;

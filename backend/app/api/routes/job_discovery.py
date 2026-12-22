@@ -45,7 +45,7 @@ from backend.app.domain.user_settings import (
 )
 from backend.app.services.application_preparation import prepare_application_draft
 from backend.app.services.job_discovery import create_user_job_intake, get_recent_public_observation
-from backend.app.services.job_identity import identity_view
+from backend.app.services.job_identity import identity_view, possible_cross_source_reposts
 from backend.app.services.source_permissions import capability_views, projections_enabled
 from backend.app.services.job_matching import (
     evaluate_job_posting_match,
@@ -448,6 +448,7 @@ def get_job_detail(
 
     return {
         "job_identity": identity_view(session, posting.id) if projections_enabled() else None,
+        "possible_reposts": possible_cross_source_reposts(session, posting, snapshot, sub) if sub else [],
         "application_contact": application_contact,
         "candidate_application_url": candidate_application_url,
         "capabilities": capability_views(
