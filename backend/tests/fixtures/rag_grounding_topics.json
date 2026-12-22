@@ -5,7 +5,7 @@
     ["Python data pipelines", "COBOL data pipelines", "Designed and maintained Python data pipelines for batch analytics."],
     ["OpenTelemetry tracing", "Zipkin tracing", "Used OpenTelemetry tracing to diagnose production latency."]
   ],
-  "evaluation": [
+  "regression": [
     ["FastAPI validation", "Spring validation", "Built FastAPI validation into a transaction service."],
     ["Redis caching", "Memcached caching", "Used Redis caching for product lookups."],
     ["Terraform modules", "Pulumi modules", "Designed Terraform modules for reproducible environments."],
@@ -18,5 +18,19 @@
     ["Svelte components", "Ember components", "Built Svelte components for a data explorer."],
     ["Go workers", "Erlang workers", "Maintained Go workers for queue processing."],
     ["Docker pipelines", "Podman pipelines", "Designed Docker pipelines for CI builds."]
+  ],
+  "test": [
+    ["Elasticsearch aggregations", "Splunk aggregations", "Developed Elasticsearch aggregations for service operations analysis."],
+    ["RabbitMQ routing", "ActiveMQ routing", "Maintained RabbitMQ routing for an inventory event system."],
+    ["GraphQL subscriptions", "Falcor subscriptions", "Implemented GraphQL subscriptions for an order status board."],
+    ["Ansible inventories", "Salt inventories", "Prepared Ansible inventories for a shared staging fleet."],
+    ["ClickHouse partitions", "Druid partitions", "Benchmarked ClickHouse partitions for time series retention."],
+    ["Django migrations", "Rails migrations", "Reviewed Django migrations for a reporting application."],
+    ["Sentry instrumentation", "Bugsnag instrumentation", "Introduced Sentry instrumentation to triage client errors."],
+    ["Fluent Bit collectors", "Vector collectors", "Configured Fluent Bit collectors for container output."],
+    ["Nginx proxies", "Caddy proxies", "Configured Nginx proxies for internal application routing."],
+    ["Kotlin coroutines", "Scala coroutines", "Used Kotlin coroutines to refresh a mobile catalogue."],
+    ["Helm charts", "Kustomize charts", "Maintained Helm charts for recurring service releases."],
+    ["Pandas joins", "Polars joins", "Optimized Pandas joins for offline billing analysis."]
   ]
 }

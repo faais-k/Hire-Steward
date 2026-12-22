@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import select
 
 from backend.app.db.models import DiscoveryRun, EmployerSubscription, JobPosting, JobPostingSnapshot
@@ -62,41 +63,55 @@ def test_discovery_detail_shows_a_non_merging_repost_hint():
         instance.cleanup()
 
 
-def test_repost_evaluation_covers_30_positives_and_50_negatives():
+@pytest.mark.parametrize("split", ["development", "test"])
+def test_repost_evaluation_covers_30_positives_and_50_negatives(split):
     corpus = json.loads(
         (Path(__file__).parents[1] / "fixtures" / "repost_evaluation.json").read_text(encoding="utf-8")
-    )
+    )[split]
     vocab = "Support the finance reporting team by reconciling vendor payments and recording invoice approvals."
-    instance = IsolatedInstance("repost_evaluation")
+    instance = IsolatedInstance(f"repost_{split}")
     try:
         evaluation = []
         with instance.factory.begin() as session:
             for index, (title, location, text) in enumerate(corpus):
                 name = f"North Coast {index}"
                 target = add_posting(session, "greenhouse", name, title, location, text)
+                nearby_description = vocab
+                variants = (
+                    text + " Read the careers page.",
+                    "See this opportunity. " + text,
+                    text.replace(" and ", " & ", 1).replace(". ", ".\n\n"),
+                )
+                if split == "test":
+                    first, _, second = text.partition(". ")
+                    variants = (text.casefold(), second + " " + first + ".", text + " Apply by Friday.")
+                    nearby_description = first + ". " + vocab
                 positives = {
                     add_posting(session, provider, name.upper(), title.upper(), location.replace(",", ""), variation)
-                    for provider, variation in (
-                        ("lever", text + " Read the careers page."),
-                        ("ashby", "See this opportunity. " + text),
-                        ("lever", text.replace(" and ", " & ", 1).replace(". ", ".\n\n")),
-                    )
+                    for provider, variation in zip(("lever", "ashby", "lever"), variants, strict=True)
                 }
                 negatives = {
                     add_posting(session, "ashby", name, "Lead " + title, location, text),
                     add_posting(session, "lever", name, title, "Other location", text),
-                    add_posting(session, "lever", name, title, location, vocab),
+                    add_posting(session, "lever", name, title, location, nearby_description),
                     add_posting(session, "lever", f"Unrelated employer {index}", title, location, text),
                     add_posting(session, "greenhouse", name, title, location, text),
                 }
                 evaluation.append((target, positives, negatives))
         with instance.factory() as session:
+            matched = false_positives = total_positives = total_negatives = 0
             for target, positives, negatives in evaluation:
                 job = session.get(JobPosting, target)
                 snapshot = session.scalar(select(JobPostingSnapshot).where(JobPostingSnapshot.posting_id == target))
                 board = session.get(EmployerSubscription, job.subscription_id)
                 found = {item["posting_id"] for item in possible_cross_source_reposts(session, job, snapshot, board)}
-                assert found >= positives
-                assert not found & negatives
+                matched += len(found & positives)
+                false_positives += len(found & negatives)
+                total_positives += len(positives)
+                total_negatives += len(negatives)
+        assert (total_positives, total_negatives) == (30, 50)
+        print(f"{split}: {matched}/{total_positives} reposts, {false_positives}/{total_negatives} false positives")
+        assert matched >= (total_positives if split == "development" else 24)
+        assert false_positives == 0
     finally:
         instance.cleanup()

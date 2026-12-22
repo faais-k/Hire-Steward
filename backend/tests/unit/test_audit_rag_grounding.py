@@ -26,13 +26,14 @@ QUESTIONS = (
 
 
 @pytest.fixture(scope="module")
-def corpus(tmp_path_factory):
+def corpus(request, tmp_path_factory):
+    split = request.param
     engine = create_migrated_sqlite_engine()
-    store = PersistentVectorStore(storage_dir=tmp_path_factory.mktemp("grounding-evaluation"))
+    store = PersistentVectorStore(storage_dir=tmp_path_factory.mktemp(f"grounding-{split}"))
     try:
         with Session(engine) as session:
             evidence = {}
-            for supported, _, text in TOPICS["development"] + TOPICS["evaluation"]:
+            for supported, _, text in TOPICS[split]:
                 fact = create_fact(session, "PROJECT", {"name": supported, "description": text})
                 seed_legacy_verified_fact(session, fact.id)
                 evidence[supported] = fact.id
@@ -47,13 +48,13 @@ def parameters():
     for split, examples in TOPICS.items():
         for index, (supported, unsupported, _) in enumerate(examples, 1):
             for pattern_id, pattern in enumerate(QUESTIONS, 1):
-                yield pytest.param(pattern.format(supported), supported,
+                yield pytest.param(split, pattern.format(supported), supported,
                                    id=f"{split}-answerable-{index:02}-{pattern_id}")
-                yield pytest.param(pattern.format(unsupported), None,
+                yield pytest.param(split, pattern.format(unsupported), None,
                                    id=f"{split}-unanswerable-{index:02}-{pattern_id}")
 
 
-@pytest.mark.parametrize(("question", "supported"), parameters())
+@pytest.mark.parametrize(("corpus", "question", "supported"), parameters(), indirect=["corpus"])
 def test_query_requires_support_for_named_topic(corpus, question, supported):
     session, rag, evidence = corpus
     response = rag.query_and_synthesize(session, question)
