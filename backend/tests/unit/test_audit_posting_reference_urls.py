@@ -2,7 +2,7 @@
 
 import pytest
 
-from backend.app.domain.job_posting import InvalidPostingPayloadError, validate_safe_https_url
+from backend.app.domain.job_posting import InvalidPostingPayloadError, validate_reference_url, validate_safe_https_url
 
 
 @pytest.mark.parametrize("host", [
@@ -23,3 +23,11 @@ def test_public_ats_reference_rejects_non_public_destinations(host, path):
 ])
 def test_public_ats_reference_retains_an_https_posting_link(url):
     assert validate_safe_https_url(url, "canonical_url") == url
+
+
+def test_workspace_reference_stays_restorable_without_becoming_a_public_ats_link():
+    url = "https://archive.local/jobs/example"
+    assert validate_reference_url(url) == url
+    with pytest.raises(InvalidPostingPayloadError) as error:
+        validate_safe_https_url(url, "canonical_url")
+    assert error.value.code == "LOCAL_REFERENCE_URL"

@@ -346,8 +346,6 @@ def validate_reference_url(
         return None
     if len(stripped) > 2048:
         raise InvalidJobIntakeError(f"{field_name} exceeds maximum length of 2048 characters", "URL_TOO_LONG")
-    if any(ord(c) <= 32 or ord(c) == 127 or c in "<>\"'\\" for c in stripped):
-        raise InvalidJobIntakeError(f"{field_name} contains invalid characters", "INVALID_URL_CHARACTERS")
     try:
         parts = urlsplit(stripped)
         # Access the port so urlsplit also checks its syntax and bounds.
@@ -359,6 +357,8 @@ def validate_reference_url(
         raise InvalidJobIntakeError(f"{field_name} must use HTTPS", "INSECURE_URL_SCHEME")
     if parts.scheme not in {"http", "https"}:
         raise InvalidJobIntakeError(f"{field_name} must use HTTP or HTTPS", "INVALID_URL_SCHEME")
+    if any(ord(c) <= 32 or ord(c) == 127 or c in "<>\"'\\" for c in stripped):
+        raise InvalidJobIntakeError(f"{field_name} contains invalid characters", "INVALID_URL_CHARACTERS")
     if not parts.hostname:
         raise InvalidJobIntakeError(f"{field_name} must have a valid hostname", "MISSING_HOSTNAME")
     if parts.username is not None or parts.password is not None:
@@ -376,7 +376,10 @@ def validate_reference_url(
         address = ip_address(hostname)
     except ValueError:
         last_label = hostname.rsplit(".", 1)[-1]
-        is_local = hostname == "localhost" or hostname.endswith((".localhost", ".local"))
+        is_local = hostname == "localhost" or hostname.endswith(".localhost")
+        # Historical workspace references may contain mDNS names. Public ATS
+        # adapters never publish them as external application destinations.
+        is_local = is_local or (https_only and hostname.endswith(".local"))
         if is_local or re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", last_label):
             raise InvalidJobIntakeError(f"{field_name} requires a public destination", "LOCAL_REFERENCE_URL") from None
     else:
