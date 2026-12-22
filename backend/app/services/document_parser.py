@@ -31,6 +31,9 @@ import zlib
 from dataclasses import dataclass
 from typing import Any
 
+from defusedxml import ElementTree as SafeET
+from defusedxml.common import DefusedXmlException
+
 from backend.app.services.latex_evidence import LatexEvidenceError, extract_latex_markdown
 
 DOCUMENT_EXTRACTOR_V1 = "hire-steward-doc-parser-v1"
@@ -43,6 +46,9 @@ MAX_FILE_BYTES = MAX_DOCUMENT_SIZE_BYTES  # Specification alias
 MAX_UNCOMPRESSED_DOCX_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_DECOMPRESSED_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_UNCOMPRESSED_XLSX_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_OFFICE_ARCHIVE_ENTRIES = 4096
+MAX_OFFICE_COMPRESSION_RATIO = 500
+OFFICE_RATIO_MIN_BYTES = 64 * 1024
 
 MAX_CSV_ROWS = 10_000
 MAX_CSV_COLUMNS = 100
@@ -247,6 +253,16 @@ def parse_markdown(content: str, filename: str = "document.md") -> ParsedDocumen
     )
 
 
+def _check_office_archive(archive: zipfile.ZipFile, max_bytes: int) -> None:
+    entries = archive.infolist()
+    if len(entries) > MAX_OFFICE_ARCHIVE_ENTRIES or sum(entry.file_size for entry in entries) > max_bytes:
+        raise DocumentParserError("Office archive exceeds extraction limits", code="DECOMPRESSION_BOMB_DETECTED")
+    for entry in entries:
+        if (entry.file_size >= OFFICE_RATIO_MIN_BYTES
+                and entry.file_size > MAX_OFFICE_COMPRESSION_RATIO * max(1, entry.compress_size)):
+            raise DocumentParserError("Office archive exceeds compression ratio limit", code="DECOMPRESSION_BOMB_DETECTED")
+
+
 def parse_docx(content_bytes: bytes, filename: str = "document.docx") -> ParsedDocumentResult:
     """Parse DOCX XML structure via zipfile, extracting paragraphs, tables, and styles."""
     if len(content_bytes) > MAX_DOCUMENT_SIZE_BYTES:
@@ -254,13 +270,10 @@ def parse_docx(content_bytes: bytes, filename: str = "document.docx") -> ParsedD
 
     try:
         with zipfile.ZipFile(io.BytesIO(content_bytes)) as docx_zip:
-            total_uncompressed = sum(info.file_size for info in docx_zip.infolist())
-            if total_uncompressed > MAX_UNCOMPRESSED_DOCX_BYTES:
-                raise DocumentParserError(
-                    "DOCX uncompressed size exceeds 20MB limit (decompression bomb protection)",
-                    code="DECOMPRESSION_BOMB_DETECTED",
-                )
-            xml_content = docx_zip.read("word/document.xml")
+            _check_office_archive(docx_zip, MAX_UNCOMPRESSED_DOCX_BYTES)
+            xml_content = _safe_read_zip_entry(
+                docx_zip, "word/document.xml", MAX_UNCOMPRESSED_DOCX_BYTES, invalid_code="INVALID_DOCX",
+            )
     except DocumentParserError:
         raise
     except Exception as exc:
@@ -268,9 +281,9 @@ def parse_docx(content_bytes: bytes, filename: str = "document.docx") -> ParsedD
 
     namespaces = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     try:
-        tree = ET.fromstring(xml_content)
-    except Exception as exc:
-        raise DocumentParserError(f"Invalid XML in DOCX: {exc}", code="INVALID_DOCX_XML") from exc
+        tree = SafeET.fromstring(xml_content, forbid_dtd=True)
+    except (ET.ParseError, DefusedXmlException) as exc:
+        raise DocumentParserError("Invalid or prohibited XML in DOCX", code="INVALID_DOCX_XML") from exc
 
     raw_paragraphs: list[tuple[str, str, str | None]] = []  # (text, section_type, heading)
     current_heading: str | None = None
@@ -739,7 +752,7 @@ def parse_csv(content_bytes: bytes, filename: str = "document.csv") -> ParsedDoc
     )
 
 
-def _safe_read_zip_entry(zf: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
+def _safe_read_zip_entry(zf: zipfile.ZipFile, name: str, max_bytes: int, *, invalid_code: str = "INVALID_XLSX") -> bytes:
     """Read a ZIP entry with bounded streaming to prevent decompression bombs."""
     try:
         with zf.open(name) as f:
@@ -753,7 +766,7 @@ def _safe_read_zip_entry(zf: zipfile.ZipFile, name: str, max_bytes: int) -> byte
     except DocumentParserError:
         raise
     except Exception as exc:
-        raise DocumentParserError(f"Failed to read ZIP entry '{name}': {exc}", code="INVALID_XLSX") from exc
+        raise DocumentParserError("Failed to read Office archive entry", code=invalid_code) from exc
 
 
 def _extract_cell_value(cell_elem: ET.Element, cell_type: str, shared_strings: list[str]) -> str:
@@ -818,13 +831,7 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
         raise DocumentParserError(f"Corrupt or invalid XLSX file: {exc}", code="INVALID_XLSX") from exc
 
     with zf:
-        infolist = zf.infolist()
-        total_uncompressed = sum(info.file_size for info in infolist)
-        if total_uncompressed > MAX_UNCOMPRESSED_XLSX_BYTES:
-            raise DocumentParserError(
-                "XLSX uncompressed size exceeds 20MB limit (decompression bomb protection)",
-                code="DECOMPRESSION_BOMB_DETECTED",
-            )
+        _check_office_archive(zf, MAX_UNCOMPRESSED_XLSX_BYTES)
 
         namelist = set(zf.namelist())
 
@@ -833,7 +840,7 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
         if "xl/sharedStrings.xml" in namelist:
             try:
                 sst_data = _safe_read_zip_entry(zf, "xl/sharedStrings.xml", MAX_UNCOMPRESSED_XLSX_BYTES)
-                sst_root = ET.fromstring(sst_data)
+                sst_root = SafeET.fromstring(sst_data, forbid_dtd=True)
                 for elem in sst_root.iter():
                     tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
                     if tag == "si":
@@ -853,7 +860,7 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
         if "xl/workbook.xml" in namelist and "xl/_rels/workbook.xml.rels" in namelist:
             try:
                 wb_rels_data = _safe_read_zip_entry(zf, "xl/_rels/workbook.xml.rels", MAX_UNCOMPRESSED_XLSX_BYTES)
-                wb_rels_root = ET.fromstring(wb_rels_data)
+                wb_rels_root = SafeET.fromstring(wb_rels_data, forbid_dtd=True)
                 rid_to_target: dict[str, str] = {}
                 for rel in wb_rels_root.iter():
                     rtag = rel.tag.split("}")[-1] if "}" in rel.tag else rel.tag
@@ -867,7 +874,7 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
                             rid_to_target[rid] = clean_target
 
                 wb_data = _safe_read_zip_entry(zf, "xl/workbook.xml", MAX_UNCOMPRESSED_XLSX_BYTES)
-                wb_root = ET.fromstring(wb_data)
+                wb_root = SafeET.fromstring(wb_data, forbid_dtd=True)
                 for sheet_elem in wb_root.iter():
                     stag = sheet_elem.tag.split("}")[-1] if "}" in sheet_elem.tag else sheet_elem.tag
                     if stag == "sheet":
@@ -882,7 +889,7 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
                         if rid not in rid_to_target or rid_to_target[rid] not in namelist:
                             raise DocumentParserError("Worksheet relationship is missing", code="INVALID_XLSX")
                         sheet_targets.append((name, rid_to_target[rid]))
-            except ET.ParseError as exc:
+            except (ET.ParseError, DefusedXmlException) as exc:
                 raise DocumentParserError("Invalid workbook metadata", code="INVALID_XLSX_XML") from exc
 
         if not sheet_targets:
@@ -898,7 +905,7 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
         for sheet_name, sheet_path in sheet_targets[:MAX_XLSX_SHEETS]:
             try:
                 ws_data = _safe_read_zip_entry(zf, sheet_path, MAX_UNCOMPRESSED_XLSX_BYTES)
-                ws_root = ET.fromstring(ws_data)
+                ws_root = SafeET.fromstring(ws_data, forbid_dtd=True)
             except DocumentParserError:
                 raise
             except Exception as exc:
