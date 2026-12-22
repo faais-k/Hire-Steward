@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 _QUESTION_FRAMING = STOPWORDS | set(
     "about can could describe did do done explain framework frameworks example examples me "
     "my please tell us use used using what which work would project projects programming "
-    "involved how skill".split()
+    "involved how skill know".split()
 )
 _TECHNOLOGY_CATEGORY = re.compile(r"\b(?:front|back)[ -]?end frameworks?\b", re.IGNORECASE)
 _TOKEN_PATTERN = re.compile(r"[^\W_][\w+#.]*")
@@ -49,8 +49,17 @@ _TOKEN_PATTERN = re.compile(r"[^\W_][\w+#.]*")
 
 def _terms(text: str) -> set[str]:
     text = _TECHNOLOGY_CATEGORY.sub(" ", text)
-    return {word for token in _TOKEN_PATTERN.findall(text.casefold())
-            if (word := token.strip(".")) and word not in _QUESTION_FRAMING}
+    terms = set()
+    for token in _TOKEN_PATTERN.findall(text):
+        token = token.strip(".")
+        word = token.casefold()
+        if not word or word in _QUESTION_FRAMING:
+            continue
+        acronym_plural = token.endswith("s") and token[:-1].isupper()
+        if acronym_plural or (len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is"))):
+            word = word[:-1]
+        terms.add(word)
+    return terms
 
 
 def _values_as_text(value: Any) -> str:
