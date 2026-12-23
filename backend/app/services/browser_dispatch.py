@@ -1,13 +1,14 @@
 """Review and settle one browser delivery through the approved HTML form contract."""
 
 from base64 import b64decode, b64encode
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -291,6 +292,21 @@ def _append_executor_trace(diagnostics: list[str], captured: bytearray) -> None:
         diagnostics.append("stage=node_module category=module_load_failed")
 
 
+@contextmanager
+def _executor_scratch() -> Iterator[str]:
+    directory = TemporaryDirectory(prefix="hire-steward-browser-")
+    try:
+        yield directory.name
+    finally:
+        try:
+            directory.cleanup()
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "Browser cleanup failed: exception=%s errno=%s winerror=%s path_category=executor_scratch",
+                type(exc).__name__, exc.errno, getattr(exc, "winerror", None),
+            )
+
+
 def _run(
     packet: BrowserPacket,
     form_sha256: str | None = None,
@@ -308,7 +324,7 @@ def _run(
     category = "protocol_unavailable"
     process: subprocess.Popen[bytes] | None = None
     try:
-        with TemporaryDirectory(prefix="hire-steward-browser-") as scratch, ExitStack() as resources:
+        with _executor_scratch() as scratch, ExitStack() as resources:
             env = {name: value for name, value in os.environ.items() if name.upper() in _EXECUTOR_ENV}
             env.update(TMPDIR=scratch, TEMP=scratch, TMP=scratch)
             if captured is not None:

@@ -46,6 +46,30 @@ _QUESTION_FRAMING = STOPWORDS | set(
 _TECHNOLOGY_CATEGORY = re.compile(r"\b(?:front|back)[ -]?end frameworks?\b", re.IGNORECASE)
 _TOKEN_PATTERN = re.compile(r"[^\W_][\w+#.]*")
 
+# Only wording equivalents. An alias must not imply experience, an action, or a
+# different technology. Normalize the corpus and query the same way.
+_GROUNDING_ALIASES = (
+    (re.compile(r"\bpostgres\b", re.I), "postgresql"),
+    (re.compile(r"\bk8s\b", re.I), "kubernetes"),
+    (re.compile(r"\binfrastructure[- ]as[- ]code\b", re.I), "iac"),
+    (re.compile(r"\bcontinuous integration\b", re.I), "ci"),
+    (re.compile(r"\bsingle[- ]sign[- ]on\b", re.I), "sso"),
+    (re.compile(r"\b(?:automated tests|test automation)\b", re.I), "automatedtesting"),
+    (re.compile(r"\b(?:fault tolerance|fault[- ]tolerant)\b", re.I), "faulttolerance"),
+    (re.compile(r"\b(?:load balancing|load balanc(?:e|er|ers))\b", re.I), "loadbalancing"),
+)
+_QUERY_FRAMING = re.compile(
+    r"\b(?:are you familiar with|can you speak to|what experience do you have with|"
+    r"which of your projects involved|could you give an overview of|in your past work)\b", re.I
+)
+
+
+def _canonical_wording(text: str) -> str:
+    for pattern, equivalent in _GROUNDING_ALIASES:
+        text = pattern.sub(equivalent, text)
+    return text
+
+
 
 def _terms(text: str) -> set[str]:
     text = _TECHNOLOGY_CATEGORY.sub(" ", text)
@@ -78,6 +102,8 @@ def _grounded_texts(
     Corpus frequencies reduce the influence of generic terms. A word missing
     from the entire permitted corpus has the greatest information weight.
     """
+    question = _canonical_wording(_QUERY_FRAMING.sub(" ", question))
+    corpus = {key: _canonical_wording(text) for key, text in corpus.items()}
     terms = _terms(question)
     if not terms or not corpus:
         return [], terms
@@ -227,7 +253,7 @@ def _load_provenance(session: Session, fact_ids: list[str]) -> list[dict[str, An
 class CandidateTruthRAG:
     """RAG retriever and claim synthesizer grounded strictly in verified candidate facts."""
 
-    def __init__(self, store: PersistentVectorStore | None = None, *, minimum_coverage: float = 0.8) -> None:
+    def __init__(self, store: PersistentVectorStore | None = None, *, minimum_coverage: float = 0.75) -> None:
         if not 0 < minimum_coverage <= 1:
             raise ValueError("Grounding coverage must be between zero and one")
         self.vector_store = store or vector_store

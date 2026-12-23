@@ -42,7 +42,7 @@ _HOSTS = {
 }
 _TRACKING = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "gh_src"})
 _ATS_PROVIDERS = frozenset(provider for provider, _ in _HOSTS.values())
-_REPOST_SIMILARITY = 0.8
+_REPOST_SIMILARITY = 0.95
 _REPOST_CANDIDATE_LIMIT = 200
 _REPOST_RESULT_LIMIT = 5
 
@@ -51,9 +51,42 @@ def _normalized_words(value: str | None) -> tuple[str, ...]:
     return tuple(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value or "").casefold()))
 
 
-def _description_shingles(text: str | None) -> set[tuple[str, ...]]:
-    tokens = _normalized_words((text or "")[:64_000])
-    return set(zip(tokens, tokens[1:], tokens[2:]))
+_TITLE_EQUIVALENTS = {"developer": "engineer", "sr": "senior", "jr": "junior"}
+_DESCRIPTION_EQUIVALENTS = {
+    "develop": "build", "developing": "build", "implement": "build", "builds": "build",
+    "maintaining": "maintain", "maintains": "maintain", "improving": "improve",
+    "operate": "maintain", "operating": "maintain", "operates": "maintain",
+}
+_DESCRIPTION_GLUE = frozenset(
+    "a an and are at be by for from in is of on or our that the this to using we with will you your".split()
+)
+_APPLICATION_COPY = re.compile(r"^(?:apply\b|read the careers? page\b|see this opportunity\b)", re.I)
+
+
+def _repost_title(text: str | None) -> tuple[str, ...]:
+    return tuple(sorted(_TITLE_EQUIVALENTS.get(word, word) for word in _normalized_words(text)))
+
+
+def _repost_terms(text: str | None) -> set[str]:
+    pieces = re.split(r"[.!?\n]+", (text or "")[:64_000])
+    return {
+        _DESCRIPTION_EQUIVALENTS.get(word, word)
+        for piece in pieces if not _APPLICATION_COPY.match(piece.strip())
+        for word in _normalized_words(piece) if word not in _DESCRIPTION_GLUE
+    }
+
+
+def _repost_similarity(reference: set[str], compared: set[str]) -> float:
+    return len(reference & compared) / len(reference | compared) if reference or compared else 0.0
+
+
+def _role_metadata_conflicts(reference: JobPostingSnapshot, candidate: JobPostingSnapshot) -> bool:
+    for attribute in ("team", "department", "level", "commitment", "workplace_type"):
+        left = _normalized_words(getattr(reference, attribute))
+        right = _normalized_words(getattr(candidate, attribute))
+        if left and right and left != right:
+            return True
+    return False
 
 
 def possible_cross_source_reposts(
@@ -63,9 +96,9 @@ def possible_cross_source_reposts(
     if subscription.source_name not in _ATS_PROVIDERS or posting.lifecycle_status != "ACTIVE":
         return []
     company = _normalized_words(subscription.display_name or subscription.employer_handle)
-    title = _normalized_words(snapshot.title)
+    title = _repost_title(snapshot.title)
     location = _normalized_words(snapshot.location)
-    reference = _description_shingles(snapshot.description_plain)
+    reference = _repost_terms(snapshot.description_plain)
     if not company or not title or not location or len(reference) < 10:
         return []
     other_boards = {
@@ -86,10 +119,11 @@ def possible_cross_source_reposts(
     )
     clues = []
     for candidate, detail in candidates:
-        if _normalized_words(detail.title) != title or _normalized_words(detail.location) != location:
+        if (_repost_title(detail.title) != title or _normalized_words(detail.location) != location
+                or _role_metadata_conflicts(snapshot, detail)):
             continue
-        compared = _description_shingles(detail.description_plain)
-        similarity = len(reference & compared) / len(reference | compared)
+        compared = _repost_terms(detail.description_plain)
+        similarity = _repost_similarity(reference, compared)
         if similarity >= _REPOST_SIMILARITY:
             clues.append((similarity, candidate.id, other_boards[candidate.subscription_id]))
     return [

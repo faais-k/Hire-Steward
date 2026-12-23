@@ -537,7 +537,7 @@ def test_fr38_four_gates_replay_invalidation_and_anti_stale_success(db_session, 
     review_frozen_plan(db_session, plan_model.id, plan_model.packet_sha256)
     approve_submission_plan_and_application(db_session, plan_model.id, application_id=app.id)
 
-    idemp_key = "idemp_4gate_adversarial"
+    idemp_key = "replay-case-01"
 
     # 1. Baseline Success
     r1 = execute_simulation(

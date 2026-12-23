@@ -796,3 +796,7 @@ The verified audit source `e84c604` includes scoped phone redaction, grounded an
 ### 2026-12-22 Audit follow-up
 
 Archive characterization on PostgreSQL exposed a foreign-key ordering issue. The repair flushes dependency groups within the existing restore transaction. Frozen-threshold evaluations use separate corpora, and the benign Office DTD check runs with a subprocess resource fence. The mutation discrepancy reproduced as a test-selection difference. The Windows revocation runs isolated an intermittent post-launch executor failure without establishing its exact operation. [Audit follow-up](LEDGER.md#audit-follow-up).
+
+## Audit fix round 2
+
+Preserved the audit branch and calibrated advisory repost and grounded retrieval changes on new synthetic development groups. The [evaluation and regression ledger](codex-execution/FIX_ROUND_2.md) records the frozen test scores separately. Scratch cleanup no longer masks a denied browser permit. Archive export, handoff and rehearsal refactors preserve the existing gates.

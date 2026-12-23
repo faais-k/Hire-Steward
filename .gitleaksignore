@@ -1,0 +1,5 @@
+# Reviewed historical synthetic values: a denied-provider placeholder and replay fixture key.
+475f875b1d8d24866f661cecb5a30c0c0fb24714:backend/tests/unit/test_ai_gateway.py:generic-api-key:548
+475f875b1d8d24866f661cecb5a30c0c0fb24714:backend/tests/unit/test_challenger_m4_adversarial.py:generic-api-key:516
+bdd2d760fd03515dab142d59685ebd23a1ca42b7:backend/tests/unit/test_ai_gateway.py:generic-api-key:612
+bdd2d760fd03515dab142d59685ebd23a1ca42b7:backend/tests/unit/test_challenger_m4_adversarial.py:generic-api-key:540

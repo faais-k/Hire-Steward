@@ -65,3 +65,49 @@ def test_heldout_numbering_plan_examples(number):
     result = PIICoordinateMapper().mask_text(f"Office: {number}; backup unavailable.")
     assert result.sanitized_text == "Office: [PHONE_REDACTED]; backup unavailable."
     assert result.segments[0].orig_text == number
+
+
+@pytest.mark.parametrize("region", ["GB", "US", "IN"])
+def test_bare_number_requires_contact_context_in_prose(region):
+    from phonenumbers import national_significant_number
+
+    number = national_significant_number(example_number_for_type(region, PhoneNumberType.MOBILE))
+    mapper = PIICoordinateMapper(default_region=region)
+    narrative = f"The export recorded {number} in yesterday's tally."
+    assert mapper.mask_text(narrative).sanitized_text == narrative
+    assert mapper.mask_text(f"Call the candidate at {number}.").sanitized_text == (
+        "Call the candidate at [PHONE_REDACTED]."
+    )
+
+
+@pytest.mark.parametrize("prefix", "6789")
+@pytest.mark.parametrize("style", ("bare", "separators", "country_code", "pipe_fields"))
+def test_unlabeled_indian_mobile_in_resume_header(prefix, style):
+    # Synthetic parser inputs. The test never dials or transmits them.
+    digits = prefix + "123450123"
+    number = {
+        "bare": digits,
+        "separators": f"{digits[:5]}-{digits[5:]}",
+        "country_code": f"+91 {digits}",
+        "pipe_fields": digits,
+    }[style]
+    header = (f"Example Candidate | {number} | applicant@example.test"
+              if style == "pipe_fields" else f"Example Candidate\n{number}")
+    result = PIICoordinateMapper(default_region="IN").mask_text(f"{header}\n\nExperience")
+    phones = [segment for segment in result.segments if segment.entity_type == "PHONE"]
+    assert [segment.orig_text for segment in phones] == [number]
+    assert number not in result.sanitized_text
+
+
+def test_numeric_string_negative_set_in_prose():
+    mapper = PIICoordinateMapper(default_region="IN")
+    contexts = (
+        "The ledger shows {} at closing.", "Order ID: {}", "The batch produced {} units.",
+        "Yesterday's total was {}.", "Revenue: {}", "Spreadsheet row {} is complete.",
+        "Inventory report included {} pieces.", "Internal reference {}", "Dataset key {}", "Batch result {}",
+    )
+    cases = [template.format(str(600_000_000 + index * 10_000_000 + 467))
+             for index, template in enumerate(contexts)]
+    cases += [template.format(prefix + "123450123") for template in contexts for prefix in "6789"]
+    assert len(cases) == 50
+    assert sum(any(s.entity_type == "PHONE" for s in mapper.mask_text(text).segments) for text in cases) == 0

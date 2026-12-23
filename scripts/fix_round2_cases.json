@@ -1,0 +1,336 @@
+{
+  "development": {
+    "reposts": [
+      [
+        "Transit Release Engineer",
+        "Release Developer Transit",
+        "Dublin",
+        "Build deployment workflows and maintain train telemetry staging, canary promotion, and rollback playbooks.",
+        "Implement rollback playbooks, canary promotion and deployment workflows. Maintain train telemetry staging.",
+        "Validate train telemetry billing, reconcile fare output, and monitor refunds and payment exceptions.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Water Reliability Engineer",
+        "Reliability Developer Water",
+        "Ghent",
+        "Develop pump control backups and maintain restoration drills for pressure sensors, inlet monitors, and reservoirs.",
+        "Maintain restoration drills for reservoirs, inlet monitors, and pressure sensors. Build pump control backups.",
+        "Maintain pressure sensors, inlet monitors, and reservoirs. Build water chemistry dashboards and laboratory sample alerts.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Library Search Engineer",
+        "Search Developer Library",
+        "Cork",
+        "Build archival search ranking for author catalogs and maintain relevance judgements, indexing schedules, and record deduplication.",
+        "Maintain indexing schedules, record deduplication and relevance judgements. Implement archival search ranking for author catalogs.",
+        "Build archive checkout reporting for reader accounts and maintain billing reminders, inventory records and digital license renewals.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Warehouse Mapping Engineer",
+        "Mapping Developer Warehouse",
+        "Porto",
+        "Build route planning for picker aisles and improve graph topology, distance costs, and forklift congestion scoring.",
+        "Improve forklift congestion scoring, graph topology and distance costs. Develop route planning for picker aisles.",
+        "Build route planning for truck bays and improve shipment assignments, vehicle dispatch and trailer arrival scoring.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Grid Observability Engineer",
+        "Observability Developer Grid",
+        "Turin",
+        "Build power meter metrics and maintain voltage alert routing for substations, transformers, and circuits.",
+        "Maintain voltage alert routing for circuits, transformers and substations. Develop power meter metrics.",
+        "Maintain voltage alert routing for circuits, transformers and substations. Build technician assignment forecasts.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Media Encoding Engineer",
+        "Encoding Developer Media",
+        "Leeds",
+        "Develop audio compression tooling and maintain segment alignment, jitter analysis, and codec benchmark dashboards.",
+        "Maintain codec benchmark dashboards, jitter analysis and segment alignment. Implement audio compression tooling.",
+        "Develop subtitle ingestion tooling and maintain translation reviews, region coverage, and language benchmark dashboards.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Claims Workflow Engineer",
+        "Workflow Developer Claims",
+        "Basel",
+        "Build claim triage workflows and improve attachment routing, audit handoffs, and duplicate investigation tooling.",
+        "Improve duplicate investigation tooling, audit handoffs and attachment routing. Implement claim triage workflows.",
+        "Build authorisation workflows and improve attachment routing, audit handoffs, and supervisor approval tooling.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Weather Data Engineer",
+        "Data Developer Weather",
+        "Lyon",
+        "Build station data feeds and maintain radar harmonization, observation time windows, and forecast archive checks.",
+        "Maintain forecast archive checks, radar harmonization and observation time windows. Develop station data feeds.",
+        "Build climate projection tools and maintain scenario blending, seasonal aggregates, and indicator archive checks.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ]
+    ],
+    "rag": [
+      [
+        "PostgreSQL partition auditing and physical backup checks",
+        [
+          "Could you give an overview of Postgres partition auditing?",
+          "Partition auditing with Postgres?",
+          "PostgreSQL backup checks during rollout?"
+        ],
+        [
+          "Postgres backup encryption?",
+          "Postgres cloud migration?"
+        ]
+      ],
+      [
+        "Kubernetes rollout controls for municipal signals",
+        [
+          "Are you familiar with k8s rollout controls?",
+          "Rollout controls for k8s?"
+        ],
+        [
+          "K8s rollout automation for drone fleets?",
+          "Kubernetes registry signing?"
+        ]
+      ],
+      [
+        "Single sign-on and identity session rotation",
+        [
+          "Could you give an overview of SSO session rotation?",
+          "Session rotation and SSO?"
+        ],
+        [
+          "SSO hardware-key rollout?",
+          "SSO certificate issuance?"
+        ]
+      ],
+      [
+        "Automated tests and continuous integration for chart exports",
+        [
+          "Can you speak to test automation?",
+          "Chart exports and CI?",
+          "Continuous integration for chart exports with rollout?"
+        ],
+        [
+          "Did you design an unrelated pipeline for exports?",
+          "Integration with geospatial satellite imagery?"
+        ]
+      ],
+      [
+        "Infrastructure as code for fault-tolerant archival storage",
+        [
+          "Are you familiar with IaC for archival storage?",
+          "Fault tolerance for archival storage?"
+        ],
+        [
+          "IaC for medical telemetry?",
+          "Fault tolerance via optical networking?"
+        ]
+      ],
+      [
+        "Load balancing for reverse proxy health checks",
+        [
+          "Reverse proxy health checks and load balancers?",
+          "Which of your projects involved load balancing?"
+        ],
+        [
+          "Load balancing for GPU inference?",
+          "Proxy-based protocol auditing?"
+        ]
+      ],
+      [
+        "Incident documentation and invoice exception reconciliation",
+        [
+          "Invoice exception reconciliation?",
+          "Incident documentation with reconciliation?"
+        ],
+        [
+          "Unrelated fraud adjudication?",
+          "Are you familiar with bulk invoice payment?"
+        ]
+      ],
+      [
+        "Backup schedules and rollout planning for local builds",
+        [
+          "Rollout planning for local builds?",
+          "Local builds and backup schedules?"
+        ],
+        [
+          "Backup schedules for production Kubernetes?",
+          "Did you design pipelines using aviation telemetry?"
+        ]
+      ]
+    ]
+  },
+  "test": {
+    "reposts": [
+      [
+        "Hospital Build Engineer",
+        "Build Developer Hospital",
+        "Bergen",
+        "Develop build caching, maintain package signing for medication services, and improve repeatability of test executions.",
+        "Improve repeatability of test executions. Build build caching and maintain package signing for medication services.",
+        "Develop build caching and maintain package signing for imaging services. Triage vulnerability upgrade schedules.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Harbour Analytics Engineer",
+        "Analytics Developer Harbour",
+        "Brest",
+        "Build vessel queue analytics and maintain berth scheduling, anchorage estimates, and tug utilization reporting.",
+        "Maintain tug utilization reporting and anchorage estimates. Build vessel queue analytics and berth scheduling.",
+        "Build vessel fuel analytics and maintain consumption forecasting, battery health, and shore power utilization reporting.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "School Identity Engineer",
+        "Identity Developer School",
+        "Aarhus",
+        "Implement staff authentication, maintain device registration, and improve session controls for examination systems.",
+        "Maintain device registration and implement staff authentication. Improve examination systems session controls.",
+        "Implement staff authentication and maintain device registration for the cafeteria. Improve meal voucher settlement.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Orchard Ingestion Engineer",
+        "Ingestion Developer Orchard",
+        "Grenoble",
+        "Build image annotation ingestion for crop disease labels and maintain greenhouse sampling, chart calibration, and metadata validation.",
+        "Maintain chart calibration and metadata validation. Develop image annotation ingestion for crop disease labels and greenhouse sampling.",
+        "Build image export for harvesting labels and maintain tractor routing, container barcode validation and storage inventory.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Rural Fleet Engineer",
+        "Fleet Developer Rural",
+        "Bath",
+        "Build charging depot scheduling and maintain outlet utilization, battery telemetry links, and reservation reconciliation.",
+        "Maintain battery telemetry links, outlet utilization and reservation reconciliation. Develop charging depot scheduling.",
+        "Develop tyre replacement scheduling and maintain mileage records, garage staffing, and invoice reconciliation.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Studio Playback Engineer",
+        "Playback Developer Studio",
+        "Utrecht",
+        "Implement video playback buffers and maintain timestamp normalization, cue synchronization, and adaptive bitrate thresholds.",
+        "Maintain cue synchronization, adaptive bitrate thresholds and timestamp normalization. Build video playback buffers.",
+        "Build video upload buffers and maintain source clock normalization, footage indexing, and transfer quota thresholds.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Waste Routing Engineer",
+        "Routing Developer Waste",
+        "Trieste",
+        "Build collection route simulation and maintain winding street constraints, bin pickup calendars, and truck weight checks.",
+        "Maintain truck weight checks and bin pickup calendars. Develop collection route simulation and winding street constraints.",
+        "Build warehouse route simulation and maintain package pickup calendars, pallet weight checks, and container loading bays.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ],
+      [
+        "Museum Climate Engineer",
+        "Climate Developer Museum",
+        "Malmo",
+        "Develop exhibit humidity alerts and maintain particulate readings, humidity baselines, and gallery sensor calibration.",
+        "Maintain gallery sensor calibration, humidity baselines and particulate readings. Build exhibit humidity alerts.",
+        "Develop exhibit visitor alerts and maintain attendance baselines, occupancy readings, and gallery ticket calibration.",
+        "Coordinate quarterly release planning, document decisions in the handbook, review incidents with product and support teams, and maintain clear operational records for each change."
+      ]
+    ],
+    "rag": [
+      [
+        "PostgreSQL foreign key validation and statement timeout tuning",
+        [
+          "Foreign key validation in Postgres?",
+          "Can you speak to Postgres statement timeout tuning?"
+        ],
+        [
+          "Postgres sharding administration?",
+          "Did you design archival triggers in Postgres?"
+        ]
+      ],
+      [
+        "Kubernetes pod lifecycle and service readiness checks",
+        [
+          "Service readiness checks for k8s?",
+          "Are you familiar with the pod lifecycle in k8s?"
+        ],
+        [
+          "K8s spot node management?",
+          "Kubernetes quotas for GPU inference?"
+        ]
+      ],
+      [
+        "Single sign-on for festival volunteer schedules",
+        [
+          "Volunteer schedules and SSO?",
+          "Could you give an overview of SSO for festival schedules?"
+        ],
+        [
+          "SSO identity federation for government services?",
+          "SSO for automated invoice reconciliation?"
+        ]
+      ],
+      [
+        "Continuous integration and automated tests for book pricing quotes",
+        [
+          "Book pricing quotes and CI?",
+          "Are you familiar with test automation for pricing quotes?"
+        ],
+        [
+          "Designing pipelines for digital asset trading?",
+          "CI for artwork encryption?"
+        ]
+      ],
+      [
+        "Infrastructure as code for mountain shelter booking failover",
+        [
+          "Booking failover for mountain shelters using IaC?",
+          "Which of your projects involved shelter booking and IaC?"
+        ],
+        [
+          "IaC for vehicle bay monitoring?",
+          "Infrared thermal imaging using IaC?"
+        ]
+      ],
+      [
+        "Fault-tolerant alert delivery and clinic logging",
+        [
+          "Fault tolerance for alert delivery?",
+          "Clinic logging and fault tolerance?"
+        ],
+        [
+          "Fault tolerance via active-active billing ledgers?",
+          "Alert delivery for mining equipment?"
+        ]
+      ],
+      [
+        "Load balancing and certificate rotation for coastal weather services",
+        [
+          "Load balancer certificate rotation?",
+          "Certificate rotation for coastal weather services?"
+        ],
+        [
+          "Load balancing for video transcoding?",
+          "Postgres authentication rotation for coastal weather services?"
+        ]
+      ],
+      [
+        "Hardware repair logs and schematic cross-reference validation",
+        [
+          "Schematic cross-reference validation?",
+          "Could you give an overview of schematic validation for hardware repair logs?"
+        ],
+        [
+          "Hardware diagnostics for submarine sonar?",
+          "Are you familiar with test automation for electronics refurbishment?"
+        ]
+      ]
+    ]
+  }
+}

@@ -131,3 +131,51 @@ def test_response_loss_after_permit_keeps_uncertain_status(monkeypatch, tmp_path
     result = browser_dispatch._run(_PACKET, "f" * 64, lambda: 1, diagnostics=diagnostics)
     assert result == {"status": "CONFIRMATION_UNKNOWN", "reason": "BROWSER_EXECUTOR_UNAVAILABLE"}
     assert any("stage=read_receipt category=process_exit_before_response" in event for event in diagnostics)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node subprocess diagnostics")
+def test_denial_survives_scratch_cleanup_failure(monkeypatch, tmp_path, caplog):
+    executor = tmp_path / "denied.mjs"
+    executor.write_text(
+        "import {createInterface} from 'node:readline';\n"
+        "const channel = createInterface({input: process.stdin});\n"
+        "const input = channel[Symbol.asyncIterator]();\n"
+        "await input.next();\n"
+        "console.log(JSON.stringify({status: 'READY_TO_POST'}));\n"
+        "if (!(await input.next()).done) throw new Error('unexpected permit');\n",
+        encoding="utf-8",
+    )
+    directory = browser_dispatch.TemporaryDirectory
+
+    class FailingCleanup:
+        def __init__(self, *args, **kwargs):
+            self.directory = directory(*args, **kwargs)
+            self.name = self.directory.name
+
+        def cleanup(self):
+            self.directory.cleanup()
+            raise PermissionError(13, "fixture cleanup error", "private-fixture-value")
+
+        def __enter__(self):
+            return self.name
+
+        def __exit__(self, *args):
+            self.cleanup()
+
+    calls = []
+
+    def deny():
+        calls.append("permit")
+        raise browser_dispatch.BrowserDispatchError("CANDIDATE_PLAN_APPROVAL_REQUIRED")
+
+    monkeypatch.setattr(browser_dispatch, "_EXECUTOR", executor)
+    monkeypatch.setattr(browser_dispatch, "TemporaryDirectory", FailingCleanup)
+    diagnostics = []
+    assert browser_dispatch._run(_PACKET, "f" * 64, deny, diagnostics=diagnostics) == {
+        "status": "ACTION_NEEDED", "reason": "CANDIDATE_PLAN_APPROVAL_REQUIRED",
+    }
+    assert calls == ["permit"]
+    assert any("category=authorization_denied" in line for line in diagnostics)
+    assert "exception=PermissionError errno=13" in caplog.text
+    assert "path_category=executor_scratch" in caplog.text
+    assert "private-fixture-value" not in caplog.text

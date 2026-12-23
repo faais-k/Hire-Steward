@@ -781,6 +781,58 @@ def get_manual_handoff_packet(
     return _build_manual_handoff_packet(session, _get_application_or_404(session, application_id))
 
 
+def _handoff_materials(session: Session, app: TrackedApplication, posting: JobPosting) -> tuple[str, str]:
+    # Load tailored materials or prepare fresh draft
+    resume = app.reviewed_resume_markdown or app.submitted_resume_snapshot
+    cover_letter = app.reviewed_cover_letter_markdown or app.submitted_cover_letter_snapshot
+    if (not resume or not cover_letter) and automatic_tailoring_enabled(session):
+        try:
+            draft = prepare_application_draft(session, posting.id)
+            resume = resume or draft.resume_markdown
+            cover_letter = cover_letter or draft.cover_letter_markdown
+        except ApplicationPreparationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"APPLICATION_MATERIALS_INCOMPLETE: Cannot prepare application draft: {exc.message}",
+            )
+
+    if not resume or not cover_letter:
+        raise HTTPException(
+            status_code=422,
+            detail="APPLICATION_MATERIALS_INCOMPLETE: Tailored resume and cover letter are required.",
+        )
+    return resume, cover_letter
+
+
+def _review_handoff_materials(
+    session: Session, app: TrackedApplication, posting: JobPosting, resume: str, cover_letter: str,
+    unresolved_gates: list[str], *, lock_evidence: bool,
+) -> tuple[SubmissionPlanModel | None, str, str, str, list[dict[str, str]]]:
+    reviewed = bool(app.reviewed_at and app.reviewed_resume_markdown and app.reviewed_cover_letter_markdown)
+    material_status = "REVIEWED_PENDING_APPROVAL" if reviewed else "GENERATED_UNREVIEWED"
+    plan = session.get(SubmissionPlanModel, app.approved_submission_plan_id) if app.approved_submission_plan_id else None
+    answers: list[dict[str, str]] = []
+    if plan is None or not has_explicit_plan_approval(app, plan):
+        unresolved_gates.append("CANDIDATE_PLAN_APPROVAL_REQUIRED" if reviewed else "CANDIDATE_MATERIAL_REVIEW_REQUIRED")
+    else:
+        try:
+            if not plan.resume_markdown or not plan.cover_letter_markdown:
+                raise SimulationMaterialsError("APPLICATION_MATERIALS_INCOMPLETE", "Missing frozen materials.")
+            verify_plan_integrity(plan, current_resume_text=resume, current_cover_letter_text=cover_letter)
+            verify_recorded_review(plan, app, posting)
+            verify_reviewed_facts(session, plan, lock=lock_evidence)
+        except (SimulationIntegrityError, SimulationMaterialsError, SimulationPolicyError) as exc:
+            unresolved_gates.append(exc.code)
+        else:
+            answers, answer_error = _consented_handoff_answers(session, plan, lock_evidence=lock_evidence)
+            if answer_error:
+                unresolved_gates.append(answer_error)
+            else:
+                material_status = "VERIFIED_APPROVED"
+                resume, cover_letter = plan.resume_markdown, plan.cover_letter_markdown
+    return plan, material_status, resume, cover_letter, answers
+
+
 def _build_manual_handoff_packet(
     session: Session, app: TrackedApplication, *, lock_evidence: bool = False,
 ) -> dict[str, Any]:
@@ -814,25 +866,7 @@ def _build_manual_handoff_packet(
         destination_url = None
         unresolved_gates.append("INVALID_DESTINATION_REFERENCE")
 
-    # Load tailored materials or prepare fresh draft
-    resume = app.reviewed_resume_markdown or app.submitted_resume_snapshot
-    cover_letter = app.reviewed_cover_letter_markdown or app.submitted_cover_letter_snapshot
-    if (not resume or not cover_letter) and automatic_tailoring_enabled(session):
-        try:
-            draft = prepare_application_draft(session, posting.id)
-            resume = resume or draft.resume_markdown
-            cover_letter = cover_letter or draft.cover_letter_markdown
-        except ApplicationPreparationError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"APPLICATION_MATERIALS_INCOMPLETE: Cannot prepare application draft: {exc.message}",
-            )
-
-    if not resume or not cover_letter:
-        raise HTTPException(
-            status_code=422,
-            detail="APPLICATION_MATERIALS_INCOMPLETE: Tailored resume and cover letter are required.",
-        )
+    resume, cover_letter = _handoff_materials(session, app, posting)
 
     compensation = evaluate_compensation_eligibility(session, posting, require_trusted_provenance=True)
     if not compensation.is_eligible:
@@ -851,28 +885,9 @@ def _build_manual_handoff_packet(
     if not can_record:
         unresolved_gates.append("APPLICATION_NOT_OPEN_FOR_SUBMISSION")
 
-    reviewed = bool(app.reviewed_at and app.reviewed_resume_markdown and app.reviewed_cover_letter_markdown)
-    material_status = "REVIEWED_PENDING_APPROVAL" if reviewed else "GENERATED_UNREVIEWED"
-    plan = session.get(SubmissionPlanModel, app.approved_submission_plan_id) if app.approved_submission_plan_id else None
-    answers: list[dict[str, str]] = []
-    if plan is None or not has_explicit_plan_approval(app, plan):
-        unresolved_gates.append("CANDIDATE_PLAN_APPROVAL_REQUIRED" if reviewed else "CANDIDATE_MATERIAL_REVIEW_REQUIRED")
-    else:
-        try:
-            if not plan.resume_markdown or not plan.cover_letter_markdown:
-                raise SimulationMaterialsError("APPLICATION_MATERIALS_INCOMPLETE", "Missing frozen materials.")
-            verify_plan_integrity(plan, current_resume_text=resume, current_cover_letter_text=cover_letter)
-            verify_recorded_review(plan, app, posting)
-            verify_reviewed_facts(session, plan, lock=lock_evidence)
-        except (SimulationIntegrityError, SimulationMaterialsError, SimulationPolicyError) as exc:
-            unresolved_gates.append(exc.code)
-        else:
-            answers, answer_error = _consented_handoff_answers(session, plan, lock_evidence=lock_evidence)
-            if answer_error:
-                unresolved_gates.append(answer_error)
-            else:
-                material_status = "VERIFIED_APPROVED"
-                resume, cover_letter = plan.resume_markdown, plan.cover_letter_markdown
+    plan, material_status, resume, cover_letter, answers = _review_handoff_materials(
+        session, app, posting, resume, cover_letter, unresolved_gates, lock_evidence=lock_evidence,
+    )
 
     if not can_record:
         instructions = "The application is closed to new submissions. Keep this packet for your records."

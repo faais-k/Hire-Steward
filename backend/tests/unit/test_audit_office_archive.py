@@ -52,8 +52,12 @@ def test_valid_office_document_keeps_text_and_citation_coordinates():
     assert parsed.raw_text.encode()[section.byte_start:section.byte_end] == b"Engineering background"
 
 
-def test_bounded_parser_rejects_an_inert_doctype():
-    archive = package({"word/document.xml": b"<!DOCTYPE document>" + _DOCX})
+@pytest.mark.parametrize("declaration", [
+    b"<!DOCTYPE document>",
+    b'<!DOCTYPE document [<!ENTITY unused "sample">]>',
+], ids=["inert-doctype", "unused-literal-entity"])
+def test_bounded_parser_rejects_prohibited_declarations(declaration):
+    archive = package({"word/document.xml": declaration + _DOCX})
     worker = """
 import sys
 
@@ -73,3 +77,43 @@ else:
         [sys.executable, "-c", worker], input=archive, capture_output=True, check=True, timeout=8,
     )
     assert subprocess_result.stdout.strip() == b"INVALID_DOCX_XML"
+
+_WORKSHEET = b'<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Cell</t></is></c></row></sheetData></worksheet>'
+_SHEET_PART = "xl/worksheets/sheet1.xml"
+
+
+@pytest.mark.parametrize("guard,limit,expected", [
+    ("MAX_DOCUMENT_SIZE_BYTES", 32, "FILE_TOO_LARGE"),
+    ("MAX_UNCOMPRESSED_XLSX_BYTES", 64, "DECOMPRESSION_BOMB_DETECTED"),
+    ("MAX_OFFICE_ARCHIVE_ENTRIES", 1, "DECOMPRESSION_BOMB_DETECTED"),
+    ("MAX_OFFICE_COMPRESSION_RATIO", 1, "DECOMPRESSION_BOMB_DETECTED"),
+])
+def test_manifest_free_xlsx_still_obeys_archive_limits(monkeypatch, guard, limit, expected):
+    monkeypatch.setattr(document_parser, guard, limit)
+    monkeypatch.setattr(document_parser, "OFFICE_RATIO_MIN_BYTES", 16)
+    content = package({_SHEET_PART: _WORKSHEET, "metadata": b"ordinary metadata " * 30})
+    with pytest.raises(document_parser.DocumentParserError) as exc:
+        document_parser.parse_xlsx(content)
+    assert exc.value.code == expected
+
+
+@pytest.mark.parametrize("worksheet", [
+    b"<worksheet>" + b"<layer>" * 64 + b"</layer>" * 64 + b"</worksheet>",
+    b"<worksheet><sheetData>",
+    b"<other/>",
+])
+def test_manifest_free_xlsx_rejects_invalid_or_deep_worksheet(worksheet):
+    with pytest.raises(document_parser.DocumentParserError) as exc:
+        document_parser.parse_xlsx(package({_SHEET_PART: worksheet}))
+    assert exc.value.code == "INVALID_XLSX_XML"
+
+
+def test_manifest_free_xlsx_rejects_duplicate_worksheet_entries():
+    output = BytesIO()
+    with ZipFile(output, mode="w") as archive:
+        archive.writestr(_SHEET_PART, _WORKSHEET)
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr(_SHEET_PART, _WORKSHEET)
+    with pytest.raises(document_parser.DocumentParserError) as exc:
+        document_parser.parse_xlsx(output.getvalue())
+    assert exc.value.code == "INVALID_XLSX"

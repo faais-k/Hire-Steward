@@ -289,10 +289,7 @@ def _portable_profile(profile: dict[str, Any]) -> dict[str, Any]:
     return profile
 
 
-def export_dataset(session: Session, storage_root: Path | None = None) -> dict[str, Any]:
-    """Assemble application state, strip secrets, and package with a checksum manifest."""
-    existing_tables = _get_existing_tables(session)
-
+def _export_profile_and_sources(session: Session, existing_tables: set[str]) -> dict[str, Any]:
     # 1. Candidate Profile
     prof_dict = None
     if "candidate_profiles" in existing_tables:
@@ -420,7 +417,18 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
         }
         for sn in snapshots_rows
     ]
+    return {
+        "candidate_profile": prof_dict,
+        "user_settings": settings_dict,
+        "job_sources": job_sources,
+        "employer_subscriptions": subscriptions,
+        "discovery_runs": runs,
+        "job_postings": postings,
+        "job_posting_snapshots": snapshots,
+    }
 
+
+def _export_compensation(session: Session, existing_tables: set[str]) -> dict[str, Any]:
     # 8. Compensation Preferences
     comp_prefs = []
     if "compensation_preferences" in existing_tables:
@@ -490,7 +498,14 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
         }
         for ca in comp_assessments_rows
     ]
+    return {
+        "compensation_preferences": comp_prefs,
+        "compensation_preference_audits": comp_audits,
+        "compensation_assessments": comp_assessments,
+    }
 
+
+def _export_candidate_evidence(session: Session, existing_tables: set[str], storage_root: Path | None) -> dict[str, Any]:
     # 11. Candidate Documents
     docs_rows = _safe_query_all(session, CandidateDocument, existing_tables)
     candidate_documents = [
@@ -598,7 +613,17 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
             }
             for a in answers_rows
         ]
+    return {
+        "candidate_documents": candidate_documents,
+        "candidate_document_blobs": candidate_document_blobs,
+        "candidate_document_versions": candidate_document_versions,
+        "candidate_facts": candidate_facts,
+        "candidate_fact_evidence": candidate_fact_evidence,
+        "answer_bank_items": answers,
+    }
 
+
+def _export_application_history(session: Session, existing_tables: set[str]) -> dict[str, Any]:
     # 17. Tracked Applications
     apps_rows = _safe_query_all(session, TrackedApplication, existing_tables)
     apps = [
@@ -716,30 +741,29 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
         for a in audit_rows
         if a.event_type != GITHUB_EVIDENCE_IMPORT_EVENT
     ]
-
-    bundle_body: dict[str, Any] = {
-        "candidate_profile": prof_dict,
-        "user_settings": settings_dict,
-        "job_sources": job_sources,
-        "employer_subscriptions": subscriptions,
-        "discovery_runs": runs,
-        "job_postings": postings,
-        "job_posting_snapshots": snapshots,
-        "compensation_preferences": comp_prefs,
-        "compensation_preference_audits": comp_audits,
-        "compensation_assessments": comp_assessments,
-        "candidate_documents": candidate_documents,
-        "candidate_document_blobs": candidate_document_blobs,
-        "candidate_document_versions": candidate_document_versions,
-        "candidate_facts": candidate_facts,
-        "candidate_fact_evidence": candidate_fact_evidence,
-        "answer_bank_items": answers,
+    return {
         "tracked_applications": apps,
         "application_status_history": app_history,
         "submission_plans": submission_plans,
         "application_attempts": application_attempts,
         "interview_attempts": interview_attempts,
         "audit_events": audit_events,
+    }
+
+
+def export_dataset(session: Session, storage_root: Path | None = None) -> dict[str, Any]:
+    """Assemble application state, strip secrets, and package with a checksum manifest."""
+    existing_tables = _get_existing_tables(session)
+
+    bundle_body = {
+        **_export_profile_and_sources(session, existing_tables),
+        **_export_compensation(session, existing_tables),
+        **_export_candidate_evidence(session, existing_tables, storage_root),
+        **_export_application_history(session, existing_tables),
+    }
+    record_counts = {
+        key: len(value) if isinstance(value, list) else int(bool(value))
+        for key, value in bundle_body.items()
     }
 
     # Scrub any secrets
@@ -752,31 +776,6 @@ def export_dataset(session: Session, storage_root: Path | None = None) -> dict[s
 
     # Assemble manifest
     now_iso = datetime.now(timezone.utc).isoformat()
-    record_counts = {
-        "candidate_profile": 1 if prof_dict else 0,
-        "user_settings": 1 if settings_dict else 0,
-        "job_sources": len(job_sources),
-        "employer_subscriptions": len(subscriptions),
-        "discovery_runs": len(runs),
-        "job_postings": len(postings),
-        "job_posting_snapshots": len(snapshots),
-        "compensation_preferences": len(comp_prefs),
-        "compensation_preference_audits": len(comp_audits),
-        "compensation_assessments": len(comp_assessments),
-        "candidate_documents": len(candidate_documents),
-        "candidate_document_blobs": len(candidate_document_blobs),
-        "candidate_document_versions": len(candidate_document_versions),
-        "candidate_facts": len(candidate_facts),
-        "candidate_fact_evidence": len(candidate_fact_evidence),
-        "answer_bank_items": len(answers),
-        "tracked_applications": len(apps),
-        "application_status_history": len(app_history),
-        "submission_plans": len(submission_plans),
-        "application_attempts": len(application_attempts),
-        "interview_attempts": len(interview_attempts),
-        "audit_events": len(audit_events),
-    }
-
     manifest = {
         "format_version": EXPORT_FORMAT_VERSION,
         "product": "hire-steward",

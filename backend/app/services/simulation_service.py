@@ -311,6 +311,76 @@ def require_dry_run_enabled(session: Session) -> None:
         )
 
 
+def _simulation_posting_hashes(
+    session: Session, plan_model: SubmissionPlanModel, application_id: str, idempotency_key: str | None,
+) -> tuple[str | None, str | None]:
+    plan_raw_hash = getattr(plan_model, "job_posting_raw_hash", None)
+    prior_recorded_hash = None
+    if idempotency_key:
+        prior_attempt = session.scalar(
+            select(ApplicationAttempt).where(
+                ApplicationAttempt.application_id == application_id,
+                ApplicationAttempt.idempotency_key == idempotency_key,
+            )
+        )
+        if prior_attempt is not None and isinstance(prior_attempt.metadata_json, dict):
+            prior_recorded_hash = prior_attempt.metadata_json.get("posting_raw_hash")
+    else:
+        prior_success = session.scalar(
+            select(ApplicationAttempt)
+            .where(
+                ApplicationAttempt.submission_plan_id == plan_model.id,
+                ApplicationAttempt.status.in_(("COMPLETED", "SIMULATED_SUCCESS")),
+                ApplicationAttempt.outcome == "SUCCESS",
+            )
+            .order_by(ApplicationAttempt.started_at.desc())
+            .limit(1)
+        )
+        if prior_success is not None and isinstance(prior_success.metadata_json, dict):
+            prior_recorded_hash = prior_success.metadata_json.get("posting_raw_hash")
+    return plan_raw_hash, prior_recorded_hash
+
+
+def _simulation_answer_failure(
+    session: Session, plan_model: SubmissionPlanModel,
+) -> tuple[str, str, dict[str, Any]] | None:
+    if not isinstance(plan_model.answers_json, list):
+        return "INVALID_PLAN_ANSWERS", "The frozen answers are invalid.", {}
+    referenced_fact_ids: set[str] = set()
+    for answer in plan_model.answers_json:
+        if not isinstance(answer, dict) or answer.get("reuse_consent") is not True:
+            return "ANSWER_CONSENT_REVOKED", "Reuse consent for a frozen answer is unavailable.", {}
+        answer_id = answer.get("answer_id")
+        if not isinstance(answer_id, str) or not answer_id:
+            return "ANSWER_REAPPROVAL_REQUIRED", "Regenerate and approve the packet to verify its Answer Bank entries.", {}
+        bank_item = session.get(AnswerBankItem, answer_id, populate_existing=True)
+        if bank_item is None or bank_item.is_revoked or not bank_item.reuse_consent:
+            return "ANSWER_CONSENT_REVOKED", "A frozen answer is missing or no longer approved for reuse.", {"answer_id": answer_id}
+        fact_ids = answer.get("fact_ids", [])
+        if (
+            (answer.get("question"), answer.get("answer"), answer.get("category", "general"))
+            != (bank_item.question, bank_item.answer, bank_item.category)
+            or fact_ids != (bank_item.fact_ids or [])
+        ):
+            return "ANSWER_CHANGED_AFTER_APPROVAL", "A frozen answer changed. Regenerate and approve the packet.", {"answer_id": answer_id}
+        referenced_fact_ids.update(str(fact_id) for fact_id in fact_ids if fact_id)
+
+    if referenced_fact_ids:
+        facts = list(session.scalars(select(CandidateFact).where(CandidateFact.id.in_(referenced_fact_ids))).all())
+        fact_map = {f.id: f for f in facts}
+        for fid in referenced_fact_ids:
+            fact = fact_map.get(fid)
+            if fact is None or fact.verification_state not in (
+                FactVerificationState.USER_VERIFIED,
+                FactVerificationState.DOCUMENT_SUPPORTED,
+            ):
+                err_code = "FACT_VERIFICATION_INVALID"
+                v_state = fact.verification_state if fact else "NOT_FOUND"
+                err_msg = f"Candidate fact '{fid}' verification state is invalid ('{v_state}')."
+                return err_code, err_msg, {"fact_id": fid, "verification_state": v_state}
+    return None
+
+
 def execute_simulation(
     session: Session,
     *,
@@ -778,37 +848,13 @@ def execute_simulation(
         )
 
     # 8.3 Posting Content Raw Hash Drift Pre-flight Check
-    plan_raw_hash = getattr(plan_model, "job_posting_raw_hash", None)
-    is_hash_drifted = False
-    prior_recorded_hash = None
-    if idempotency_key:
-        prior_attempt = session.scalar(
-            select(ApplicationAttempt).where(
-                ApplicationAttempt.application_id == app.id,
-                ApplicationAttempt.idempotency_key == idempotency_key,
-            )
-        )
-        if prior_attempt is not None and isinstance(prior_attempt.metadata_json, dict):
-            prior_recorded_hash = prior_attempt.metadata_json.get("posting_raw_hash")
-    else:
-        prior_success = session.scalar(
-            select(ApplicationAttempt)
-            .where(
-                ApplicationAttempt.submission_plan_id == plan_model.id,
-                ApplicationAttempt.status.in_(("COMPLETED", "SIMULATED_SUCCESS")),
-                ApplicationAttempt.outcome == "SUCCESS",
-            )
-            .order_by(ApplicationAttempt.started_at.desc())
-            .limit(1)
-        )
-        if prior_success is not None and isinstance(prior_success.metadata_json, dict):
-            prior_recorded_hash = prior_success.metadata_json.get("posting_raw_hash")
-
-    if plan_raw_hash and posting.current_raw_hash and plan_raw_hash != posting.current_raw_hash:
-        is_hash_drifted = True
-    elif prior_recorded_hash and posting.current_raw_hash and prior_recorded_hash != posting.current_raw_hash:
-        is_hash_drifted = True
-
+    plan_raw_hash, prior_recorded_hash = _simulation_posting_hashes(
+        session, plan_model, app.id, idempotency_key,
+    )
+    is_hash_drifted = bool(posting.current_raw_hash and (
+        (plan_raw_hash and plan_raw_hash != posting.current_raw_hash)
+        or (prior_recorded_hash and prior_recorded_hash != posting.current_raw_hash)
+    ))
     if is_hash_drifted:
         err_code = "JOB_POSTING_CONTENT_DRIFT"
         err_msg = (
@@ -827,56 +873,10 @@ def execute_simulation(
         )
 
     # 8.4 Candidate Fact Integrity & Answer Consent Pre-flight Check
-    if not isinstance(plan_model.answers_json, list):
-        return _fail_preflight("INVALID_PLAN_ANSWERS", "The frozen answers are invalid.", is_blocked=True)
-    referenced_fact_ids: set[str] = set()
-    for answer in plan_model.answers_json:
-        if not isinstance(answer, dict) or answer.get("reuse_consent") is not True:
-            return _fail_preflight(
-                "ANSWER_CONSENT_REVOKED", "Reuse consent for a frozen answer is unavailable.", is_blocked=True,
-            )
-        answer_id = answer.get("answer_id")
-        if not isinstance(answer_id, str) or not answer_id:
-            return _fail_preflight(
-                "ANSWER_REAPPROVAL_REQUIRED", "Regenerate and approve the packet to verify its Answer Bank entries.",
-                is_blocked=True,
-            )
-        bank_item = session.get(AnswerBankItem, answer_id, populate_existing=True)
-        if bank_item is None or bank_item.is_revoked or not bank_item.reuse_consent:
-            return _fail_preflight(
-                "ANSWER_CONSENT_REVOKED", "A frozen answer is missing or no longer approved for reuse.",
-                extra_meta={"answer_id": answer_id}, is_blocked=True,
-            )
-        fact_ids = answer.get("fact_ids", [])
-        if (
-            (answer.get("question"), answer.get("answer"), answer.get("category", "general"))
-            != (bank_item.question, bank_item.answer, bank_item.category)
-            or fact_ids != (bank_item.fact_ids or [])
-        ):
-            return _fail_preflight(
-                "ANSWER_CHANGED_AFTER_APPROVAL", "A frozen answer changed. Regenerate and approve the packet.",
-                extra_meta={"answer_id": answer_id}, is_blocked=True,
-            )
-        referenced_fact_ids.update(str(fact_id) for fact_id in fact_ids if fact_id)
-
-    if referenced_fact_ids:
-        facts = list(session.scalars(select(CandidateFact).where(CandidateFact.id.in_(referenced_fact_ids))).all())
-        fact_map = {f.id: f for f in facts}
-        for fid in referenced_fact_ids:
-            fact = fact_map.get(fid)
-            if fact is None or fact.verification_state not in (
-                FactVerificationState.USER_VERIFIED,
-                FactVerificationState.DOCUMENT_SUPPORTED,
-            ):
-                err_code = "FACT_VERIFICATION_INVALID"
-                v_state = fact.verification_state if fact else "NOT_FOUND"
-                err_msg = f"Candidate fact '{fid}' verification state is invalid ('{v_state}')."
-                return _fail_preflight(
-                    err_code,
-                    err_msg,
-                    extra_meta={"fact_id": fid, "verification_state": v_state},
-                    is_blocked=True,
-                )
+    answer_failure = _simulation_answer_failure(session, plan_model)
+    if answer_failure is not None:
+        code, message, metadata = answer_failure
+        return _fail_preflight(code, message, extra_meta=metadata or None, is_blocked=True)
 
     if plan_model.review_evidence is not None:
         try:

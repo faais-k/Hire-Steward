@@ -285,7 +285,7 @@ def parse_docx(content_bytes: bytes, filename: str = "document.docx") -> ParsedD
 
     namespaces = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     try:
-        tree = SafeET.fromstring(xml_content, forbid_dtd=True)
+        tree = SafeET.fromstring(xml_content, forbid_dtd=True, forbid_entities=True, forbid_external=True)
     except (ET.ParseError, DefusedXmlException) as exc:
         raise DocumentParserError("Invalid or prohibited XML in DOCX", code="INVALID_DOCX_XML") from exc
 
@@ -826,6 +826,24 @@ def _extract_cell_value(cell_elem: ET.Element, cell_type: str, shared_strings: l
     return ""
 
 
+def _parse_xlsx_worksheet(data: bytes) -> ET.Element:
+    depth = 0
+    parser = SafeET.iterparse(
+        io.BytesIO(data), events=("start", "end"),
+        forbid_dtd=True, forbid_entities=True, forbid_external=True,
+    )
+    for event, element in parser:
+        if event == "start":
+            depth += 1
+            if depth == 1 and element.tag.rsplit("}", 1)[-1] != "worksheet":
+                raise DocumentParserError("Invalid worksheet root", code="INVALID_XLSX_XML")
+            if depth > 64:
+                raise DocumentParserError("Worksheet XML nesting exceeds 64 levels", code="INVALID_XLSX_XML")
+        else:
+            depth -= 1
+    return parser.root
+
+
 def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedDocumentResult:
     """Parse XLSX workbook via native zipfile and xml.etree with provenance tracking."""
     if len(content_bytes) > MAX_DOCUMENT_SIZE_BYTES:
@@ -898,6 +916,12 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
             except (ET.ParseError, DefusedXmlException) as exc:
                 raise DocumentParserError("Invalid workbook metadata", code="INVALID_XLSX_XML") from exc
 
+        if not sheet_targets and not {"xl/workbook.xml", "xl/_rels/workbook.xml.rels"} & namelist:
+            # Some minimal producers omit the workbook manifest. Recover a single
+            # conventional worksheet without guessing names or relationships.
+            worksheets = [name for name in zf.namelist() if re.fullmatch(r"xl/worksheets/sheet[1-9]\d*\.xml", name)]
+            if len(worksheets) == 1:
+                sheet_targets.append(("Sheet", worksheets[0]))
         if not sheet_targets:
             raise DocumentParserError("No worksheets found in XLSX archive", code="INVALID_XLSX")
         if len({name.casefold() for name, _ in sheet_targets}) != len(sheet_targets):
@@ -911,7 +935,7 @@ def parse_xlsx(content_bytes: bytes, filename: str = "document.xlsx") -> ParsedD
         for sheet_name, sheet_path in sheet_targets[:MAX_XLSX_SHEETS]:
             try:
                 ws_data = _safe_read_zip_entry(zf, sheet_path, MAX_UNCOMPRESSED_XLSX_BYTES)
-                ws_root = SafeET.fromstring(ws_data, forbid_dtd=True)
+                ws_root = _parse_xlsx_worksheet(ws_data)
             except DocumentParserError:
                 raise
             except Exception as exc:

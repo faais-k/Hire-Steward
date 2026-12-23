@@ -52,7 +52,7 @@ For a cooperating hosted form approved under `hosted-screening-v1`, open **Manag
 Start the real-candidate profile from the primary checkout. Keep its workspace name when you restart.
 
 ```powershell
-Set-Location -LiteralPath 'C:\projects\Personal\AI-ML\AI-ML\Autonomous-Job-Search-Agent'
+Set-Location -LiteralPath (git rev-parse --show-toplevel)
 ./start-manual-e2e.ps1 -Mode Manual -Workspace owner-candidate-primary -Setup
 ```
 

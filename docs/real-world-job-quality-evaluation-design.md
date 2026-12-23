@@ -556,7 +556,7 @@ To prevent overclaiming statistical confidence on safety properties, the allocat
 ## 3. Operationalized Metrics, Label Mappings & Directional Accuracy
 
 ### 3.1 Domain Enums vs. Evaluation Conventions
-In [`backend/app/domain/job_matching.py`](file:///c:/projects/Personal/AI-ML/AI-ML/Autonomous-Job-Search-Agent/backend/app/domain/job_matching.py), the domain model computes:
+In [`backend/app/domain/job_matching.py`](../backend/app/domain/job_matching.py), the domain model computes:
 - `FitTier`: `STRONG_MATCH`, `PARTIAL_MATCH`, `WEAK_MATCH`, `BLOCKED_OR_CONTRADICTED`, `INSUFFICIENT_DATA`.
 - `submission_eligible`: `True` | `False`.
 

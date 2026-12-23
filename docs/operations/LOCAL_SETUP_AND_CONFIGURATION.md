@@ -38,7 +38,7 @@ DATABASE_URL=postgresql+psycopg://jobpilot:local_dev_only@127.0.0.1:5432/jobpilo
 JOBPILOT_TEST_DATABASE_URL=postgresql+psycopg://jobpilot:local_dev_only@127.0.0.1:5432/jobpilot_test
 
 # Evidence Storage Root
-EVIDENCE_STORAGE_ROOT=C:\Users\<YourUser>\AppData\Local\HireSteward\workspace\evidence
+# EVIDENCE_STORAGE_ROOT is optional. Set an absolute path outside the checkout to override the user-data default.
 
 # Background Services
 ENABLE_BACKGROUND_SERVICES=true

@@ -609,7 +609,7 @@ def test_ai_gateway_service_not_run_when_unconfigured_and_no_fallback() -> None:
 
 def test_ai_gateway_service_not_authorized_when_unapproved_and_no_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify that requesting a paid provider without reservation token with allow_fallback=False returns NOT_AUTHORIZED (403)."""
-    monkeypatch.setenv("HIRE_STEWARD_GROQ_API_KEY", "gsk_test_key_1234567890abcdef")
+    monkeypatch.setenv("HIRE_STEWARD_GROQ_API_KEY", "synthetic")
     service = AIGatewayService(budget_cap_usd=5.0)
 
     payload = TaskPayload(

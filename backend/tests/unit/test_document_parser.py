@@ -685,3 +685,29 @@ def test_parsed_document_aliases() -> None:
     assert res.extracted_metadata["format"] == "csv"
 
 
+
+
+@pytest.mark.parametrize("sheets", [1, 2])
+def test_xlsx_without_workbook_metadata_requires_unambiguous_sheet(sheets):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    archive = BytesIO()
+    with ZipFile(archive, "w") as zf:
+        for ordinal in range(1, sheets + 1):
+            zf.writestr(f"xl/worksheets/sheet{ordinal}.xml",
+                        '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr">'
+                        '<is><t>Verified sample</t></is></c></row></sheetData></worksheet>')
+    if sheets == 1:
+        assert "Verified sample" in parse_document_file("minimal.xlsx", archive.getvalue()).raw_text
+    else:
+        with pytest.raises(DocumentParserError) as err:
+            parse_document_file("ambiguous.xlsx", archive.getvalue())
+        assert err.value.code == "INVALID_XLSX"
+
+
+@pytest.mark.parametrize("data", [b"", b" \t\r\n", b"\xef\xbb\xbf \n"])
+def test_text_without_evidence_is_rejected(data):
+    with pytest.raises(DocumentParserError) as err:
+        parse_document_file("blank.txt", data)
+    assert err.value.code == "EMPTY_DOCUMENT"

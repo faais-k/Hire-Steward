@@ -34,17 +34,52 @@ _NON_PHONE_LABEL = re.compile(
     re.IGNORECASE,
 )
 _CONTACT_LABEL = re.compile(r"\b(?:phone|mobile|telephone|tel|cell|fax)[ \t:=]*$", re.IGNORECASE)
+_PHONE_CUE = re.compile(
+    r"\b(?:call|dial|reach|contact|text)(?:[ \t]+[^\W\d_]+){0,4}[ \t:=]*$",
+    re.IGNORECASE,
+)
 _DATE_OR_DECIMAL = re.compile(
     r"(?:19|20)\d{2}[ .\-/]?(?:0[1-9]|1[0-2])[ .\-/]?(?:0[1-9]|[12]\d|3[01])"
     r"|[-+]?\d{1,3}\.\d{4,}(?:[ \t]+[-+]?\d{1,3}\.\d{4,})?",
 )
 
 
+def _resume_header_phone(text: str, start: int, end: int) -> bool:
+    # Treat a 10-digit mobile-shaped value in a header field as private even
+    # when the resume has no "phone" label or regional allocation is unknown.
+    if end > len(text):
+        return False
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    before = text[line_start:start].rstrip()
+    after = text[end:line_end].lstrip()
+    if (before and before[-1] not in "|•·") or (after and after[0] not in "|•·"):
+        return False
+    first_line = text.split("\n", 1)[0]
+    if RE_EMAIL.search(text) or RE_URL.search(text):
+        return True
+    return bool(line_start and re.fullmatch(r"[^\W\d_]+(?:[ '-][^\W\d_]+){1,4}",
+                                             first_line.strip())
+                and all(word.istitle() for word in first_line.split()))
+
+
 def _phone_spans(text: str, default_region: str | None) -> Iterator[tuple[int, int]]:
+    header = "\n".join(text[:1024].split("\n", 6)[:6])
     for match in RE_PHONE.finditer(text):
         candidate = match.group()
         prefix = text[max(0, match.start() - 40):match.start()]
         if _NON_PHONE_LABEL.search(prefix) or _DATE_OR_DECIMAL.fullmatch(candidate):
+            continue
+        digits = "".join(character for character in candidate if character.isdecimal())
+        if (len(digits) == 10 and digits[0] in "6789"
+                and _resume_header_phone(header, *match.span())):
+            yield match.span()
+            continue
+        # A valid numbering plan alone cannot classify bare numbers embedded in prose.
+        if (candidate.isdecimal() and text.strip() != candidate
+                and not (_CONTACT_LABEL.search(prefix) or _PHONE_CUE.search(prefix))):
             continue
         regions = (None,) if candidate.startswith("+") else tuple(
             dict.fromkeys((default_region, *_PHONE_REGIONS))

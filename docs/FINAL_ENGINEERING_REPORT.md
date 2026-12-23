@@ -118,7 +118,7 @@ The original report below is retained for provenance. Its completion ratings, ru
 **Publication Date:** 2026-11-18
 **Target Product:** Hire-Steward (Machine-safe distribution metadata: `hire-steward`)
 **Lead Authors:** Multi-Role Autonomous Engineering & Verification Team
-**Repository Working Directory:** `c:\projects\Personal\AI-ML\AI-ML\Autonomous-Job-Search-Agent`
+Run commands from the root of your local Hire-Steward checkout.
 **Baseline Git Commit:** `bb285bc038f178eb829c08c2257fc9e1c40f46ad` (`bb285bc`)
 **Previous Teamwork report verdict, 2026-11-18:** Historical acceptance claim. The following report sections describe that snapshot.
 
